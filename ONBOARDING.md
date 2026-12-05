@@ -41,7 +41,7 @@ $env:PEPSI_CODE_MODEL_MODE = "mock"
 - 连接或鉴权错误：运行 `--validate-config`，核对服务商地址、模型和凭据来源，勿直接发送配置全文。
 - 检查被拒绝、用量未知或任务未完成：查看具体原因及 [任务验收说明](docs/architecture/task-orchestration.md)，不要把进程退出当成行为已验证。
 
-开发构建身份、成品验证与剩余限制见 [项目问题清单](docs/development/project-issues.md) 和 [执行边界](docs/architecture/harness-boundaries.md)。
+开发构建身份、成品验证与剩余限制见 [发布候选](docs/development/release-candidate.md) 和 [执行边界](docs/architecture/harness-boundaries.md)。
 
 ## QQ 私聊入口
 

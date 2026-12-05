@@ -10,6 +10,6 @@
 | 添加自动化或扩展 | [Hooks](guides/hooks.md) · [Skills、MCP 与自定义命令](guides/extensions.md) |
 | 修改项目并验证 | [设计与开发](development/development.md) · [贡献指南](development/CONTRIBUTING.md) · [任务评测](development/task-evaluations.md) |
 | 理解内核行为 | [执行边界](architecture/harness-boundaries.md) · [任务编排与验收](architecture/task-orchestration.md) |
-| 核对发布状态 | [发布候选](development/release-candidate.md) · [已知问题](development/project-issues.md) |
+| 核对发布状态 | [发布候选](development/release-candidate.md) |
 
-按日期归档的验证证据见[验收记录](../reports/README.md)，性能脚本和结果见 [benchmarks](../benchmarks/)。
+性能基准脚本和结果见 [benchmarks](../benchmarks/)。

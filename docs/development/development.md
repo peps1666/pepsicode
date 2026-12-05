@@ -40,8 +40,6 @@ python -m pepsicode.evals --mode real --runs 3
 
 用户任务另有独立的状态、修订号与验收证据：实现类任务需要具体验收条件，运行中的需求变更会使旧证据失效；输入队列、Todo 和澄清问题随会话保存。处理流程及限制见[任务生命周期与验收](../architecture/task-orchestration.md)。
 
-后续修改按[Harness 修改清单](harness-improvement-plan.md)持续跟踪：完成项以 `[x]` 标记，记录实现和回归证据；待真实评测及平台验证的项目保持未完成。
-
 Hooks v2 专项测试：
 
 ```bash
@@ -79,9 +77,8 @@ pepsicode-client/        Electron 桌面客户端
     sidebar/             会话列表与项目选择
     stores/              Zustand 状态管理（session / connection）
     theme/               白色主题设计令牌
-docs/                    guides / architecture / development / archive
+docs/                    guides / architecture / development
 tests/                   按模块分组的 Python 测试
-reports/validation/      按任务归档的验收证据
 benchmarks/              性能基准脚本与结果
 ```
 

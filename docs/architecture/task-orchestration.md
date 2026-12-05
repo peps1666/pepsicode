@@ -1,6 +1,6 @@
 # 用户任务的生命周期与验收
 
-这次改动参考了本机 dsh 的输入、轮次、目标与续行边界，沿用 Pepsicode 的 Python 执行器和有界验证循环。源码比较和改造前的离线探针见[审查记录](../archive/task-orchestration-review.md)。
+PepsiCode 将用户输入、执行轮次、任务目标、修订号和验收证据分别建模，沿用 Python 执行器和有界验证循环。
 
 ## 从用户输入到任务结束
 

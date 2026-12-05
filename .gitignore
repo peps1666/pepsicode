@@ -35,6 +35,8 @@ pepsicode-client/release/
 .evals/
 .coverage
 htmlcov/
+.mypy_cache/
+.ruff_cache/
 
 # OS
 .DS_Store
@@ -70,8 +72,14 @@ session-log.txt
 # it must never be collected into the frozen desktop backend.
 pepsicode/.pepsi-code/
 
-# Internal development plans (keep local, don't publish)
+# Internal development plans, checklists, and local validation logs (keep local, don't publish)
 docs/superpowers/
+*修改清单*.md
+docs/archive/
+docs/development/harness-improvement-plan.md
+docs/development/project-issues.md
+reports/
+benchmarks/results/harness-baseline-12fd294.txt
 .pepsi-code/plans/
 .pepsi-code/tool-results/
 .pepsi-code/executions/
