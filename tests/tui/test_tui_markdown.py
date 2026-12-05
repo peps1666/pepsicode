@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import subprocess
@@ -108,3 +109,54 @@ def test_inline_code_colors_and_no_color(no_color):
     assert ("\x1b[32m" in result.stdout) is not no_color
     assert ("\x1b[38;5;117m" in result.stdout) is not no_color
     assert "\x1b[48;5;236m" not in result.stdout
+
+
+@pytest.mark.parametrize("no_color", [False, True])
+def test_fenced_code_blocks_have_lightweight_syntax_highlighting_and_uniform_width(no_color):
+    environment = os.environ.copy()
+    environment.update(CLICOLOR_FORCE="1", TERM="xterm", PYTHONIOENCODING="utf-8")
+    if no_color:
+        environment["NO_COLOR"] = "1"
+    else:
+        environment.pop("NO_COLOR", None)
+    snippet = (
+        '```python\n# if return comment\ndef greet(name):\n    return "def if 42"\n```\n\n'
+        '```json\n{"enabled": true, "count": 12}\n```\n\n'
+        "```diff\n@@ -1 +1 @@\n-old\n+new\n```"
+    )
+    code = (
+        "import json; "
+        "from pepsicode.tui.chrome import string_display_width, strip_ansi; "
+        "from pepsicode.tui.markdown import render_markdownish; "
+        "from pepsicode.tui.theme import CYAN, GREEN, MAGENTA, RED, SUBTLE, YELLOW; "
+        f"out = render_markdownish({snippet!r}, width=46); "
+        "lines = out.splitlines(); "
+        "print(json.dumps({'out': out, 'lines': lines, 'plain': strip_ansi(out), "
+        "'widths': [string_display_width(x) for x in lines], "
+        "'colors': {'cyan': CYAN, 'green': GREEN, 'magenta': MAGENTA, 'red': RED, 'subtle': SUBTLE, 'yellow': YELLOW}}))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", env=environment, check=True
+    )
+    data = json.loads(result.stdout)
+    assert "def greet(name):" in data["plain"]
+    assert '"enabled": true' in data["plain"]
+    assert all(w <= 46 for w in data["widths"])
+    if no_color:
+        assert "\x1b[35m" not in data["out"] and "\x1b[32m" not in data["out"]
+    else:
+        # Python block (first 5 lines: top border + 3 code + bottom border) keeps uniform width when CODE_BG is active
+        assert len(set(data["widths"][:5])) == 1
+        colors = data["colors"]
+        assert colors["cyan"] in data["out"]
+        assert colors["magenta"] in data["out"]
+        assert colors["green"] in data["out"]
+        assert colors["subtle"] in data["out"]
+        assert colors["yellow"] in data["out"]
+        assert colors["red"] in data["out"]
+        # Keyword inside comment (`# if return comment`) is colored as comment, not magenta keyword
+        comment_row = next(line for line in data["lines"] if "comment" in line)
+        assert colors["magenta"] not in comment_row
+        # Keyword inside string (`"def if 42"`) stays green string, not magenta/cyan keyword
+        return_row = next(line for line in data["lines"] if "42" in line)
+        assert f'{colors["green"]}"def if 42"' in return_row

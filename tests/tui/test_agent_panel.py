@@ -117,3 +117,62 @@ def test_status_text_preserves_report_and_deduplicates_old_limit_errors():
     assert "failed" not in output
     manager.set_persistence_error("disk unavailable")
     assert "保存失败" in format_trace_view(trace_view(manager, {}, offset=10))
+
+
+def test_sidebar_renders_todos_and_toggles_manually_via_ctrl_b_and_panel_command(terminal, monkeypatch):
+    from pepsicode.tui.input_parser import TerminalInputDecoder
+
+    args, state, frames = terminal
+    state.is_busy = False
+    monkeypatch.setattr(app, "_get_terminal_size", lambda: (132, 30))
+
+    # Empty auto mode hides sidebar
+    app._render_stream_screen(args, state)
+    assert state.agent_panel_start_col is None
+    assert "Todo" not in strip_ansi("\n".join(frames[-1]))
+
+    # Ctrl+B opens sidebar manually even before Todos or sub-agents exist
+    for event in TerminalInputDecoder().feed(b"\x02"):
+        app._handle_normal_mode_event(args, state, event, lambda: None)
+    assert state.sidebar_mode == "open"
+    app._render_stream_screen(args, state)
+    assert state.agent_panel_start_col is not None
+    assert "侧边栏" in strip_ansi("\n".join(frames[-1]))
+
+    # Adding Todos displays Todo section in sidebar and keeps sub-agent click actions working
+    state.session.task_control["todos"] = [
+        {"id": "t1", "content": "编写 TDD 失败测试", "status": "completed"},
+        {"id": "t2", "content": "实现核心逻辑", "status": "in_progress"},
+        {"id": "t3", "content": "运行全量回归", "status": "pending"},
+    ]
+    node = add_worker(state.session.agent_traces)
+    app._render_stream_screen(args, state)
+    panel_text = strip_ansi("\n".join(frames[-1]))
+    assert "Todo" in panel_text and "1/3 完成" in panel_text
+    assert "编写 TDD 失败测试" in panel_text and "实现核心逻辑" in panel_text
+    assert "子 Agent" in panel_text
+    assert ("detail", node.trace_id) in state.agent_panel_actions.values()
+
+    # Ctrl+B collapses the active sidebar to reclaim full transcript width
+    for event in TerminalInputDecoder().feed(b"\x02"):
+        app._handle_normal_mode_event(args, state, event, lambda: None)
+    assert state.sidebar_mode == "closed"
+    app._render_stream_screen(args, state)
+    assert state.agent_panel_start_col is None
+    assert "编写 TDD 失败测试" not in strip_ansi("\n".join(frames[-1]))
+
+    # /panel auto restores automatic visibility (works even while busy)
+    state.is_busy = True
+    app._handle_input(args, state, lambda: None, "/panel auto")
+    assert state.sidebar_mode == "auto"
+    app._render_stream_screen(args, state)
+    assert state.agent_panel_start_col is not None
+
+    # Narrow terminal (<110 cols) shows compact Todo strip unless closed
+    monkeypatch.setattr(app, "_get_terminal_size", lambda: (80, 24))
+    app._render_stream_screen(args, state)
+    narrow_text = strip_ansi("\n".join(frames[-1]))
+    assert "Todo · 1/3 · 实现核心逻辑" in narrow_text
+    app._handle_input(args, state, lambda: None, "/panel off")
+    app._render_stream_screen(args, state)
+    assert "Todo · 1/3" not in strip_ansi("\n".join(frames[-1]))

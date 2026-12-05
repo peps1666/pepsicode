@@ -24,6 +24,7 @@ from .chrome import (
     paint_row,
     string_display_width,
     strip_ansi,
+    style_diff_lines,
     truncate_plain,
     wrap_text,
 )
@@ -202,6 +203,12 @@ def _output_style(name: str, line: str) -> tuple[str, str]:
     return "", ""
 
 
+def _looks_like_diff_lines(lines: list[str]) -> bool:
+    has_header = any(line.startswith(("--- ", "+++ ", "@@ ")) for line in lines)
+    has_hunk = any(line.startswith(("+", "-")) and not line.startswith(("+++", "---")) for line in lines)
+    return has_header and has_hunk
+
+
 def render_tool_activity(entry: TranscriptEntry, cols: int) -> list[str]:
     """Render a tool call as a compact header plus a left-railed output well."""
     cols = max(8, cols)
@@ -217,17 +224,20 @@ def render_tool_activity(entry: TranscriptEntry, cols: int) -> list[str]:
     content_width = max(1, cols - 5)
     rail = BRIGHT_RED if failed else BORDER
 
-    def row(prefix: str, text: str, style: str = "", bg: str = "") -> str:
-        text = truncate_plain(strip_ansi(text).expandtabs(4), content_width)
-        if not text:
+    def row(prefix: str, text: str, style: str = "", bg: str = "", *, prestyled: bool = False) -> str:
+        if prestyled:
+            text = truncate_plain(text, content_width)
+        else:
+            text = truncate_plain(strip_ansi(text).expandtabs(4), content_width)
+        if not strip_ansi(text):
             return f"  {rail}{prefix}{RESET}"
-        styled = f"{style}{text}{RESET}" if style else text
+        styled = text if prestyled else (f"{style}{text}{RESET}" if style else text)
         if bg:
             styled = paint_row(styled, content_width, bg)
         return f"  {rail}{prefix}{RESET} {styled}"
 
-    def body_row(text: str, style: str = "", bg: str = "") -> str:
-        return row("│", text, style, bg)
+    def body_row(text: str, style: str = "", bg: str = "", *, prestyled: bool = False) -> str:
+        return row("│", text, style, bg, prestyled=prestyled)
 
     def close_row(text: str, style: str = SUBTLE) -> str:
         return row("╰", text, style)
@@ -255,21 +265,35 @@ def render_tool_activity(entry: TranscriptEntry, cols: int) -> list[str]:
 
     # Bound physical rows, including a single very long line on a narrow screen.
     max_rows = 8 if failed else 6
-    output: list[tuple[str, str, str]] = []
+    clean_lines = [strip_ansi(raw).expandtabs(4) for raw in raw_lines]
+    is_diff = name in _DIFF_TOOLS or _looks_like_diff_lines(clean_lines)
+    output: list[tuple[str, str, str, bool]] = []
     truncated = False
-    for raw in raw_lines:
-        style, bg = _output_style(name, raw)
-        parts = wrap_text(strip_ansi(raw).expandtabs(4), content_width).split("\n")
-        for part in parts:
-            if len(output) >= max_rows:
-                truncated = True
+
+    if is_diff:
+        for styled_line, bg in style_diff_lines(clean_lines):
+            parts = wrap_text(styled_line, content_width).split("\n")
+            for part in parts:
+                if len(output) >= max_rows:
+                    truncated = True
+                    break
+                output.append((part, "", bg, True))
+            if truncated:
                 break
-            output.append((part, style, bg))
-        if truncated:
-            break
+    else:
+        for raw in clean_lines:
+            style, bg = _output_style(name, raw)
+            parts = wrap_text(raw, content_width).split("\n")
+            for part in parts:
+                if len(output) >= max_rows:
+                    truncated = True
+                    break
+                output.append((part, style, bg, False))
+            if truncated:
+                break
 
     lines = [header]
-    lines.extend(body_row(part, style or SUBTLE, bg) for part, style, bg in output)
+    lines.extend(body_row(part, style or SUBTLE, bg, prestyled=prestyled) for part, style, bg, prestyled in output)
     if truncated:
         hint = "… output continues · /transcript-save <path>" if content_width > 3 else "…"
         lines.append(close_row(hint))

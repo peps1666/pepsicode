@@ -432,12 +432,20 @@ class PermissionManager:
             }
         if outcome.decision == ApprovalDecision.ALLOW_ONCE:
             self.mode = self.previous_mode
-            self._plan_followup = f"The plan has been approved. Execute it now:\n\n{content}"
+            self._plan_followup = (
+                "The plan has been approved. Execute it now "
+                "(if the plan includes a TDD test plan, write and run the failing tests first before implementing the changes):\n\n"
+                f"{content}"
+            )
             return {"status": "approved", "message": "Plan approved. Exiting Plan mode."}
         if outcome.decision == ApprovalDecision.DENY_WITH_FEEDBACK:
             feedback = outcome.feedback
             if feedback:
-                self._plan_followup = f"Revise the plan using this feedback:\n\n{feedback}"
+                self._plan_followup = (
+                    "Revise the plan and TDD test cases in the plan file using this feedback, "
+                    "then call exit_plan_mode again for review:\n\n"
+                    f"{feedback}"
+                )
                 return {"status": "feedback", "message": "Plan changes requested."}
         return {"status": "pending", "message": "Plan was not approved; Plan mode remains active."}
 

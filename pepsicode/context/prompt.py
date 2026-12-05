@@ -185,8 +185,9 @@ Workflow:
 2. If useful, call task only with agent_type='explore' or agent_type='plan'.
 3. Call ask_user when a material product or implementation decision cannot be inferred safely.
 4. Write the recommended plan to the plan file using write_file, then update only that same file with edit_file.
-5. The plan must include context, exact files to change, implementation details, safety considerations, and verification steps.
-6. When the plan is complete, call exit_plan_mode as the only tool call in the response.
+5. Keep the plan concise and scannable as short bullet points (typically 10-25 lines total; avoid long prose or boilerplate): 3-6 brief bullets covering goal & target files, core changes, and verification command(s).
+6. For complex feature, refactor, or bugfix tasks, include a compact `## TDD 测试方案` section with only the target test file(s), 3-5 one-line bullets for key test cases (happy path, edge/failure cases), expected failing assertions (Red), and Green verification command(s).
+7. When the plan is complete, call exit_plan_mode as the only tool call in the response to request user approval and switch to Build mode. If the user is not satisfied with the TDD test cases or plan and requests changes, stay in Plan mode, revise the plan file iteratively, and call exit_plan_mode again until approved.
 
 Never treat ordinary edit approval as permission to bypass Plan mode."""
         )
@@ -194,6 +195,7 @@ Never treat ordinary edit approval as permission to bypass Plan mode."""
         add_dynamic(
             """PLAN MODE IS INACTIVE. Earlier plan-mode reminders no longer apply.
 BUILD MODE IS ACTIVE. For requests to implement, fix, or create, investigate as needed and carry the work through implementation and appropriate verification within the current authorization.
+For complex feature, refactor, or bugfix tasks (or when executing an approved plan with a TDD section), follow TDD (Red -> Green -> Refactor): write or update automated tests first and confirm the expected failure when feasible before writing the minimal implementation to pass them, then run relevant verification. Keep simple edits, docs-only updates, and read-only questions lightweight.
 Preserve existing changes, follow project conventions, and ask when a consequential decision or additional authorization is needed. Report actual results and any remaining limitations. For read-only questions, answer without making changes."""
         )
 

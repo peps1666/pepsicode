@@ -211,3 +211,64 @@ def test_restore_plan_state_rejects_path_outside_workspace(tmp_path: Path) -> No
     permissions.restore_plan_state("plan", str(valid))
     assert permissions.mode == PermissionMode.PLAN
     assert permissions.plan_file_path == str(valid.resolve())
+
+
+def test_plan_and_build_prompts_enforce_tdd_while_plan_stays_read_only(tmp_path: Path) -> None:
+    permissions = PermissionManager(str(tmp_path))
+    plan_path = permissions.enter_plan_mode()
+    plan_prompt = build_system_prompt(
+        str(tmp_path),
+        permissions.get_summary(),
+        {"planMode": True, "planFilePath": plan_path},
+    )
+    assert "PLAN MODE IS ACTIVE" in plan_prompt
+    assert "TDD 测试方案" in plan_prompt
+    assert "10-25 lines" in plan_prompt
+    assert "stay in Plan mode" in plan_prompt
+    assert "exit_plan_mode" in plan_prompt
+
+    # Plan mode still strictly blocks writing test files or running commands
+    registry = create_default_tool_registry(str(tmp_path))
+    context = ToolContext(cwd=str(tmp_path), permissions=permissions)
+    test_file = tmp_path / "tests" / "test_feature.py"
+    denied_write = registry.execute("write_file", {"path": str(test_file), "content": "def test_x(): pass\n"}, context)
+    assert denied_write.ok is False
+    assert not test_file.exists()
+    denied_cmd = registry.execute("run_command", {"command": "pytest"}, context)
+    assert denied_cmd.ok is False
+
+    build_prompt = build_system_prompt(
+        str(tmp_path),
+        permissions.get_summary(),
+        {"planMode": False},
+    )
+    assert "BUILD MODE IS ACTIVE" in build_prompt
+    assert "TDD" in build_prompt and "Red -> Green -> Refactor" in build_prompt
+
+
+def test_plan_tdd_iterative_feedback_then_approve_to_build(tmp_path: Path) -> None:
+    decisions = iter(
+        [
+            {"decision": "deny_with_feedback", "feedback": "补充边界条件和失败测试用例"},
+            {"decision": "allow_once"},
+        ]
+    )
+    permissions = PermissionManager(str(tmp_path), prompt=lambda _req: next(decisions))
+    plan_path = Path(permissions.enter_plan_mode())
+    plan_path.parent.mkdir(parents=True)
+    plan_path.write_text("# Plan\n## TDD 测试方案\n- test_happy_path", encoding="utf-8")
+    registry = create_default_tool_registry(str(tmp_path))
+    ctx = ToolContext(cwd=str(tmp_path), permissions=permissions)
+
+    first = registry.execute("exit_plan_mode", {}, ctx)
+    assert first.ok is True
+    assert permissions.is_plan_mode is True
+    revise = permissions.consume_plan_followup() or ""
+    assert revise.startswith("Revise the plan") and "补充边界条件" in revise
+
+    plan_path.write_text("# Plan\n## TDD 测试方案\n- test_happy_path\n- test_edge_case", encoding="utf-8")
+    second = registry.execute("exit_plan_mode", {}, ctx)
+    assert second.ok is True
+    assert permissions.is_plan_mode is False
+    approved = permissions.consume_plan_followup() or ""
+    assert "test_edge_case" in approved and "failing tests first" in approved

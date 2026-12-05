@@ -18,7 +18,9 @@
 
 ## 开发与验证
 
-Plan 与 Build 共用基础指令，并在每次模型请求前按当前模式刷新专属指令。Plan 用于调查和制定方案；内置工具的执行边界拒绝普通文件修改及进程执行，仅允许写入当前计划文件。Build 面向实施和验证，仍受当前访问权限与审批约束。具体边界和限制见 [Harness 执行边界](../architecture/harness-boundaries.md)。
+Plan 与 Build 共用基础指令，并在每次模型请求前按当前模式刷新专属指令。Plan 用于调查和制定方案；内置工具的执行边界拒绝普通文件修改及进程执行，仅允许写入当前计划文件。面对复杂任务时，Plan 在计划文件中编写 `## TDD 测试方案`（测试用例、预期失败点与验证命令），用户不满意可在 Plan 内反复反馈修改，批准后再切换 Build 按“先测试（红灯）后实现（绿灯）”执行；Build 模式面对复杂任务同样优先编写测试再实现。Build 仍受当前访问权限与审批约束。具体边界和限制见 [Harness 执行边界](../architecture/harness-boundaries.md)。
+
+TUI 对话界面提供可手动开关的右侧边栏（快捷键 `Ctrl+B` 或斜杠命令 `/panel [on|off|auto]`），在 `auto` 模式下于存在 Todo 列表或子 Agent 轨迹时自动展示 Todo 进度与子 Agent 状态（窄终端以顶部/底部紧凑条展示）。
 
 ```bash
 python -m ruff check pepsicode tests

@@ -228,23 +228,30 @@ def test_stream_footer_shows_trusted_mode_during_plan(monkeypatch, capsys):
 @pytest.mark.parametrize("transcript", [False, True])
 @pytest.mark.parametrize("cols", [32, 80, 120])
 def test_composer_status_is_compact_and_keeps_trust_warning(monkeypatch, capsys, transcript, cols):
+    from pepsicode.context.context_manager import ContextManager
     from pepsicode.tui import app, chrome
 
     monkeypatch.setattr(app, "_get_terminal_size", lambda: (cols, 18))
     monkeypatch.setattr(chrome, "_cached_terminal_size", lambda: (cols, 18))
+    cm = ContextManager(model="test-model", messages=[{"role": "user", "content": "hello"}]) if transcript else None
     args = SimpleNamespace(
         runtime={"model": "test-model"},
         cwd="D:/小论文/1014",
         permissions=SimpleNamespace(is_plan_mode=False, access_mode=SimpleNamespace(value="trust_commands")),
+        context_manager=cm,
+        messages=cm.messages if cm else [],
     )
     state = app.ScreenState(transcript=[TranscriptEntry(id=1, kind="user", body="hello")] if transcript else [])
     app._render_stream_screen(args, state)
-    lines = _initial_frame_text(capsys.readouterr().out).splitlines()
-    assert "BUILD trust_commands 高风险" in lines[-2]
-    assert "1014" in lines[-1]
-    prompt_row = lines[-3] if cols < 36 else lines[-4]
-    assert "Ask anything..." in prompt_row
+    frame = _initial_frame_text(capsys.readouterr().out)
+    lines = frame.splitlines()
+    assert "BUILD trust_commands 高风险" in "\n".join(lines[-2:])
+    assert "1014" in frame
+    assert any("Ask anything..." in line for line in lines[-4:])
     assert all(chrome.string_display_width(line) <= cols for line in lines)
     if cols >= 80:
-        assert "test-model" in lines[-2]
-        assert "上下文" in lines[-1]
+        assert "test-model" in frame
+        if transcript:
+            assert "上下文" in lines[-1]
+        else:
+            assert "上下文" not in lines[-1] and "未提供" not in frame

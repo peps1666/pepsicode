@@ -463,7 +463,7 @@ def render_progress_bar(percent: float, width: int = 8) -> str:
     width = max(2, width)
     clamped = max(0.0, min(100.0, percent))
     total_eighths = width * 8
-    units = 0 if clamped <= 0.0 else min(total_eighths, max(1, round(clamped / 100.0 * total_eighths)))
+    units = 0 if clamped < 1.0 else min(total_eighths, max(1, round(clamped / 100.0 * total_eighths)))
     full, rem = divmod(units, 8)
     partial = _BAR_BLOCKS[rem]
     if clamped >= 85.0:
@@ -850,17 +850,27 @@ def classify_diff_line(line: str) -> str:
     return "context"
 
 
-def compute_changed_range(removed: str, added: str) -> tuple[int, int] | None:
-    """Word-level emphasis ranges."""
+def compute_changed_ranges(removed: str, added: str) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+    """Word-level emphasis ranges for a removed/added line pair."""
     if not removed or not added:
-        return None
+        return None, None
     p = 0
     while p < len(removed) and p < len(added) and removed[p] == added[p]:
         p += 1
     s = 0
     while s < (len(removed) - p) and s < (len(added) - p) and removed[-(s + 1)] == added[-(s + 1)]:
         s += 1
-    return (p, len(added) - s) if p < (len(added) - s) else None
+    rem_end = len(removed) - s
+    add_end = len(added) - s
+    return (
+        (p, rem_end) if p < rem_end else None,
+        (p, add_end) if p < add_end else None,
+    )
+
+
+def compute_changed_range(removed: str, added: str) -> tuple[int, int] | None:
+    """Word-level emphasis range for the added line."""
+    return compute_changed_ranges(removed, added)[1]
 
 
 def apply_word_emphasis(content: str, color: str, emphasis_range: tuple[int, int] | None = None, bg: str = "") -> str:
@@ -869,6 +879,52 @@ def apply_word_emphasis(content: str, color: str, emphasis_range: tuple[int, int
         return f"{bg}{color}{content}{RESET}"
     s, e = emphasis_range
     return f"{bg}{color}{content[:s]}{BOLD}{REVERSE}{content[s:e]}{RESET}{bg}{color}{content[e:]}{RESET}"
+
+
+def style_diff_lines(raw_lines: list[str]) -> list[tuple[str, str]]:
+    """Return ``(styled_line, bg_style)`` pairs with look-ahead word-level diff emphasis."""
+    res: list[tuple[str, str]] = []
+    i = 0
+    while i < len(raw_lines):
+        line = raw_lines[i]
+        if line.startswith(("--- ", "+++ ", "@@ ")):
+            res.append((f"{CYAN}{line}{RESET}", ""))
+            i += 1
+            continue
+        if line.startswith("-"):
+            removals: list[str] = []
+            while i < len(raw_lines) and raw_lines[i].startswith("-") and not raw_lines[i].startswith("--- "):
+                removals.append(raw_lines[i][1:])
+                i += 1
+            additions: list[str] = []
+            while i < len(raw_lines) and raw_lines[i].startswith("+") and not raw_lines[i].startswith("+++ "):
+                additions.append(raw_lines[i][1:])
+                i += 1
+            paired = min(len(removals), len(additions))
+            for j in range(paired):
+                rem_range, add_range = compute_changed_ranges(removals[j], additions[j])
+                res.append(
+                    (f"{RED}-{RESET}" + apply_word_emphasis(removals[j], RED, rem_range, DIFF_DEL_BG), DIFF_DEL_BG)
+                )
+                res.append(
+                    (f"{GREEN}+{RESET}" + apply_word_emphasis(additions[j], GREEN, add_range, DIFF_ADD_BG), DIFF_ADD_BG)
+                )
+            for j in range(paired, len(removals)):
+                res.append((f"{RED}-{removals[j]}{RESET}", DIFF_DEL_BG))
+            for j in range(paired, len(additions)):
+                res.append((f"{GREEN}+{additions[j]}{RESET}", DIFF_ADD_BG))
+            continue
+        if line.startswith("+"):
+            res.append((f"{GREEN}{line}{RESET}", DIFF_ADD_BG))
+            i += 1
+            continue
+        if line.lstrip().startswith(("ERROR:", "Error:", "error:")):
+            res.append((f"{BRIGHT_RED}{line}{RESET}", ""))
+            i += 1
+            continue
+        res.append((f"{SUBTLE}{line}{RESET}", ""))
+        i += 1
+    return res
 
 
 def colorize_unified_diff_block(block: str) -> str:
@@ -893,10 +949,12 @@ def colorize_unified_diff_block(block: str) -> str:
                 i += 1
             paired = min(len(removals), len(additions))
             for j in range(paired):
-                emphasis = compute_changed_range(removals[j], additions[j])
-                res.append(f"{DIFF_DEL_BG}{RED}-{RESET}" + apply_word_emphasis(removals[j], RED, emphasis, DIFF_DEL_BG))
+                rem_range, add_range = compute_changed_ranges(removals[j], additions[j])
                 res.append(
-                    f"{DIFF_ADD_BG}{GREEN}+{RESET}" + apply_word_emphasis(additions[j], GREEN, emphasis, DIFF_ADD_BG)
+                    f"{DIFF_DEL_BG}{RED}-{RESET}" + apply_word_emphasis(removals[j], RED, rem_range, DIFF_DEL_BG)
+                )
+                res.append(
+                    f"{DIFF_ADD_BG}{GREEN}+{RESET}" + apply_word_emphasis(additions[j], GREEN, add_range, DIFF_ADD_BG)
                 )
             for j in range(paired, len(removals)):
                 res.append(f"{DIFF_DEL_BG}{RED}-{removals[j]}{RESET}")
@@ -922,9 +980,12 @@ def colorize_edit_permission_details(details: list[str]) -> list[str]:
     return [colorize_unified_diff_block(d) if _looks_like_diff_block(d) else d for d in details]
 
 
+_AUTO_EXPAND_PERMISSION_KINDS = frozenset({"command", "plan"})
+
+
 def get_permission_prompt_max_scroll_offset(request: dict[str, Any], expanded: bool = False) -> int:
     """Calculate max scroll offset for permission details."""
-    if not expanded and request.get("kind") != "command":
+    if not expanded and request.get("kind") not in _AUTO_EXPAND_PERMISSION_KINDS:
         return 0
     flat = _permission_detail_lines(request)
     _, rows = _cached_terminal_size()
@@ -941,7 +1002,7 @@ def _permission_detail_lines(request: dict[str, Any]) -> list[str]:
     if request.get("kind") == "command" and request.get("scope"):
         details.append(f"scope: {request['scope']}")
     flat = flatten_detail_lines(details)
-    if request.get("kind") != "command":
+    if request.get("kind") not in _AUTO_EXPAND_PERMISSION_KINDS:
         return flat
     width, _ = _cached_terminal_size()
     box_width = max(8, width - 1)
@@ -981,8 +1042,10 @@ def render_permission_prompt(
     width = max(8, cols - 1)
     content_w = max(4, width - 4) if width >= 10 else width
     is_command = request.get("kind") == "command"
-    border_color = YELLOW if is_command else BORDER_ACTIVE
-    title_color = YELLOW if is_command else ACCENT
+    is_plan = request.get("kind") == "plan"
+    auto_expand = is_command or is_plan
+    border_color = YELLOW if is_command else PLAN_ACCENT if is_plan else BORDER_ACTIVE
+    title_color = YELLOW if is_command else PLAN_ACCENT if is_plan else ACCENT
 
     lines: list[str] = []
     if feedback_mode:
@@ -1001,7 +1064,7 @@ def render_permission_prompt(
         details = request.get("details", [])
         if details:
             flat = _permission_detail_lines(request)
-            if not expanded and not is_command:
+            if not expanded and not auto_expand:
                 lines.append(
                     f"{SUBTLE}  {ICON_ARROW} {len(flat)} lines hidden · {RESET}{DIM}press 'v' or Ctrl+O to expand{RESET}"
                 )
@@ -1020,7 +1083,11 @@ def render_permission_prompt(
                 lines.append(paint_row(truncate_plain(row_txt, content_w), content_w, HIGHLIGHT_BG))
             else:
                 lines.append(f"  {SUBTLE}[{key}]{RESET} {TEXT}{label}{RESET}")
-        footer_hint = f"{SUBTLE}↑/↓ 选择 · Enter 确认 · v 详情{RESET}"
+        footer_hint = (
+            f"{SUBTLE}↑/↓ 选择 · Enter 确认 · PgUp/PgDn/滚轮翻页{RESET}"
+            if auto_expand
+            else f"{SUBTLE}↑/↓ 选择 · Enter 确认 · v/Ctrl+O 详情{RESET}"
+        )
 
     wrapped_lines: list[str] = []
     for line in lines:
@@ -1029,7 +1096,13 @@ def render_permission_prompt(
         else:
             wrapped_lines.extend(wrap_panel_body_line(line, max(8, width)))
 
-    right_tag = f"{YELLOW}Command{RESET}" if is_command else f"{SUBTLE}Permission{RESET}"
+    right_tag = (
+        f"{YELLOW}Command{RESET}"
+        if is_command
+        else f"{PLAN_ACCENT}Plan{RESET}"
+        if is_plan
+        else f"{SUBTLE}Permission{RESET}"
+    )
     boxed = render_box(
         wrapped_lines,
         width,

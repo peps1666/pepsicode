@@ -121,6 +121,7 @@ from pepsicode.tui.chrome import (
     render_tool_panel,
     spinner_char,
     strip_ansi,
+    truncate_path_middle,
     truncate_plain,
     wrap_text,
 )
@@ -129,7 +130,12 @@ from pepsicode.tui.clipboard_image import read_clipboard_image
 from pepsicode.tui.command_picker import CommandOption, CommandPicker, render_command_picker
 from pepsicode.tui.idle_sharks import IdleSharks, can_render
 from pepsicode.tui.image_input import image_message, pasted_image_path
-from pepsicode.tui.input import render_input_prompt
+from pepsicode.tui.input import (
+    line_edge_offset,
+    move_cursor_vertical,
+    render_input_prompt,
+    render_multiline_input,
+)
 from pepsicode.tui.input_parser import (
     KeyEvent,
     MouseEvent,
@@ -164,7 +170,7 @@ from pepsicode.tui.transcript import (
 )
 from pepsicode.tui.types import TranscriptEntry
 from pepsicode.types import ChatMessage, ModelAdapter, StreamToken
-from pepsicode.usage import format_usage_status, usage_snapshot
+from pepsicode.usage import usage_snapshot
 from pepsicode.version import DISPLAY_VERSION
 from pepsicode.workspace import resolve_tool_path
 
@@ -327,6 +333,8 @@ class ScreenState:
     input: str = ""
     pending_images: list[dict[str, str]] = field(default_factory=list)
     cursor_offset: int = 0
+    composer_scroll_row: int = 0
+    composer_prompt_width: int = 0
     transcript: list[TranscriptEntry] = field(default_factory=list)
     transcript_scroll_offset: int = 0
     transcript_total_lines: int = 0
@@ -403,6 +411,7 @@ class ScreenState:
     agent_panel_live_ids: set[str] = field(default_factory=set)
     agent_panel_start_col: int | None = None
     agent_panel_actions: dict[int, tuple[str, Any]] = field(default_factory=dict)
+    sidebar_mode: str = "auto"
 
 
 # ---------------------------------------------------------------------------
@@ -1082,7 +1091,7 @@ def _reset_scroll_if_needed(state: ScreenState) -> None:
 
 def _scroll_pending_approval_by(state: ScreenState, delta: int) -> bool:
     pending = state.pending_approval
-    if not pending or (not pending.details_expanded and pending.request.get("kind") != "command"):
+    if not pending or (not pending.details_expanded and pending.request.get("kind") not in {"command", "plan"}):
         return False
     max_offset = get_permission_prompt_max_scroll_offset(pending.request, expanded=True)
     next_offset = max(0, min(max_offset, pending.details_scroll_offset + delta))
@@ -1094,7 +1103,7 @@ def _scroll_pending_approval_by(state: ScreenState, delta: int) -> bool:
 
 def _toggle_pending_approval_expand(state: ScreenState) -> bool:
     pending = state.pending_approval
-    if not pending or pending.request.get("kind") != "edit":
+    if not pending or not pending.request.get("details") or pending.request.get("kind") in {"command", "plan"}:
         return False
     pending.details_expanded = not pending.details_expanded
     pending.details_scroll_offset = 0
@@ -1120,6 +1129,7 @@ def _history_up(state: ScreenState) -> bool:
     state.history_index -= 1
     state.input = state.history[state.history_index] if state.history_index < len(state.history) else ""
     state.cursor_offset = len(state.input)
+    state.composer_scroll_row = 0
     return True
 
 
@@ -1133,6 +1143,7 @@ def _history_down(state: ScreenState) -> bool:
         else (state.history[state.history_index] if state.history_index < len(state.history) else "")
     )
     state.cursor_offset = len(state.input)
+    state.composer_scroll_row = 0
     return True
 
 
@@ -1284,10 +1295,27 @@ def _render_home_input_card(state: ScreenState, model: str, provider: str, cols:
     ]
 
 
-def _render_home_brand(cols: int, rows: int, model: str = "", effort: str = "", folder: str = "") -> list[str]:
+def _style_path(raw_path: str, max_width: int, leaf_color: str = TEXT) -> str:
+    display_path = truncate_path_middle(raw_path, max(1, max_width))
+    sep_idx = max(display_path.rfind("/"), display_path.rfind("\\"))
+    if sep_idx >= 0 and sep_idx + 1 < len(display_path):
+        parent = display_path[: sep_idx + 1]
+        leaf = display_path[sep_idx + 1 :]
+        return f"{SUBTLE}{parent}{RESET}{leaf_color}{leaf}{RESET}"
+    return f"{leaf_color}{display_path}{RESET}"
+
+
+def _render_home_brand(
+    cols: int, rows: int, model: str = "", effort: str = "", folder: str = "", cwd: str = ""
+) -> list[str]:
     """Render a side-by-side PepsiCode hero aligned with the pixel terminal identity."""
     if rows >= 16 and cols >= 54:
         mark = terminal_mark()
+        dir_text = (
+            _style_path(cwd, max(12, cols - 20), leaf_color=CYAN)
+            if cwd
+            else (f"{CYAN}{folder}{RESET}" if folder else "")
+        )
         right: list[str] = [
             f"{BRIGHT_WHITE}{BOLD}pepsi{BRAND_LIME}code{RESET}  {SUBTLE}{DISPLAY_VERSION}{RESET}",
             f"{SUBTLE}本地终端编程代理{RESET}",
@@ -1295,7 +1323,7 @@ def _render_home_brand(cols: int, rows: int, model: str = "", effort: str = "", 
             (f"{TEXT_FAINT}模型{RESET}  {TEXT}{model}{RESET}" + (f"  {SUBTLE}· {effort}{RESET}" if effort else ""))
             if model
             else f"{TEXT_FAINT}终端编程搭档{RESET}",
-            f"{TEXT_FAINT}目录{RESET}  {CYAN}{folder}{RESET}" if folder else "",
+            f"{TEXT_FAINT}目录{RESET}  {dir_text}" if dir_text else "",
         ]
         hero: list[str] = []
         for idx, mark_row in enumerate(mark):
@@ -1375,18 +1403,31 @@ def _render_composer_block(
     """Render the shared composer box (with compact hairline fallback on tiny terminals)."""
     use_box = rows >= 11 and cols >= 36 and block_width >= 20
     prompt_width = max(4, block_width - 4) if use_box else block_width
-    prompt_line = render_input_prompt(state.input, state.cursor_offset, width=prompt_width)
+    state.composer_prompt_width = prompt_width
     pending_image_count = len(getattr(state, "pending_images", []))
     is_busy = getattr(state, "is_busy", False)
     spin = spinner_char(getattr(state, "_animation_frame", 0))
     phase_label = _busy_phase_label(state) if is_busy else ""
 
     if use_box:
-        body = [prompt_line]
+        max_input_lines = max(1, min(6, (rows - 6) // 3))
+        prompt_lines, state.composer_scroll_row, cursor_row, total_rows = render_multiline_input(
+            state.input,
+            state.cursor_offset,
+            width=prompt_width,
+            max_lines=max_input_lines,
+            scroll_row=state.composer_scroll_row,
+        )
+        body = list(prompt_lines)
         if pending_image_count:
             body.append(f" {CYAN}[图片 ×{pending_image_count}]{RESET} {SUBTLE}· Ctrl+G 删除最近一张{RESET}")
         top_title = f"{BRAND_LIME}{spin}{RESET} {YELLOW}{BOLD}{phase_label}{RESET}" if is_busy else ""
-        top_right = f"{SUBTLE}Ctrl+C stop{RESET}" if is_busy else ""
+        if is_busy:
+            top_right = f"{SUBTLE}Ctrl+C stop{RESET}"
+        elif total_rows > len(prompt_lines):
+            top_right = f"{SUBTLE}第 {cursor_row + 1}/{total_rows} 行{RESET}"
+        else:
+            top_right = ""
         lines = render_box(
             body,
             block_width,
@@ -1401,6 +1442,8 @@ def _render_composer_block(
             )
         return lines
 
+    state.composer_scroll_row = 0
+    prompt_line = render_input_prompt(state.input, state.cursor_offset, width=prompt_width)
     lines = [f"{BORDER}{'─' * block_width}{RESET}", prompt_line]
     if pending_image_count:
         lines.append(f"  {CYAN}[图片 ×{pending_image_count}]{RESET} {SUBTLE}· Ctrl+G 删除最近一张{RESET}")
@@ -1411,42 +1454,87 @@ def _render_composer_block(
     return lines
 
 
-def _composer_status_lines(args: TtyAppArgs, state: ScreenState, model: str, cols: int) -> list[str]:
-    """Keep the active mode prominent and fit secondary details around it."""
-    width = max(1, cols - 4)
-    mode = _permission_mode_label(args)
-    remaining = width - _visible_width(mode) - 3
-    first = mode
-    if remaining > 0:
-        first += f" {SUBTLE}· {truncate_plain(model, remaining)}{RESET}"
-    hint = "Tab 切换"
+def _active_subagent_summary(state: ScreenState) -> str | None:
     if state.is_busy and state.session and state.session.agent_traces.has_records():
         rows = session_trace_view(state.session, limit=4)["records"]
         agent = next((row for row in rows if not row["historical"] and row["activities"]), None)
         if agent:
-            first += f" {SUBTLE}· {agent['name']} · {agent['activities'][-1]['summary']}{RESET}"
+            return f"{agent['name']} · {agent['activities'][-1]['summary']}"
+    return None
+
+
+def _composer_status_lines(
+    args: TtyAppArgs,
+    state: ScreenState,
+    model: str,
+    cols: int,
+    *,
+    show_context_meta: bool = True,
+) -> list[str]:
+    """Keep the active mode prominent and avoid duplicating top-bar metadata."""
+    width = max(1, cols - 4)
+    mode = _permission_mode_label(args)
+    subagent = _active_subagent_summary(state)
+    hint = "Tab 切换"
+
+    if not show_context_meta:
+        if state.exit_requested_at is not None:
+            return ["  " + truncate_plain(f"{YELLOW}Press Ctrl+C again to exit{RESET}", width)]
+        left_base = mode + (f" {SUBTLE}· {subagent}{RESET}" if subagent else "")
+        left_with_hint = f"{left_base} {SUBTLE}· {hint}{RESET}" if not state.is_busy else left_base
+
+        if state.selection_notice:
+            right = f"{ACCENT}{truncate_plain(state.selection_notice, width)}{RESET}"
+        else:
+            usage_budget = max(18, width - _visible_width(mode) - 2)
+            right = _render_usage_status(args, state, usage_budget)
+            if not right and not state.is_busy and not state.transcript:
+                multiline_hint = "Shift+Enter / Alt+Enter 换行"
+                if _visible_width(left_with_hint) + 2 + _visible_width(multiline_hint) <= width:
+                    right = f"{TEXT_FAINT}{multiline_hint}{RESET}"
+
+        for candidate_left in (left_with_hint, left_base):
+            right_w = _visible_width(right) if right else 0
+            need = _visible_width(candidate_left) + (2 + right_w if right else 0)
+            if need <= width:
+                if not right:
+                    return ["  " + truncate_plain(candidate_left, width)]
+                gap = width - _visible_width(candidate_left) - right_w
+                return ["  " + truncate_plain(f"{candidate_left}{' ' * gap}{right}", width)]
+
+        if right:
+            fallback_left = left_with_hint if _visible_width(left_with_hint) <= width else left_base
+            return [
+                "  " + truncate_plain(fallback_left, width),
+                "  " + truncate_plain(right, width),
+            ]
+        return ["  " + truncate_plain(left_base, width)]
+
+    remaining = width - _visible_width(mode) - 3
+    first = mode
+    if remaining > 0:
+        first += f" {SUBTLE}· {truncate_plain(model, remaining)}{RESET}"
+    if subagent:
+        first += f" {SUBTLE}· {subagent}{RESET}"
     if not state.is_busy and _visible_width(first) + _visible_width(hint) + 3 <= width:
         first += f" {SUBTLE}· {hint}{RESET}"
 
     if state.exit_requested_at is not None:
         second = f"{YELLOW}Press Ctrl+C again to exit{RESET}"
+    elif state.selection_notice:
+        second = f"{ACCENT}{truncate_plain(state.selection_notice, width)}{RESET}"
     else:
         raw_path = str(args.cwd)
         if _visible_width(raw_path) > width // 2:
             raw_path = Path(args.cwd).name or raw_path
-        raw_path = truncate_plain(raw_path, width)
-        sep_idx = max(raw_path.rfind("/"), raw_path.rfind("\\"))
-        if sep_idx >= 0 and sep_idx + 1 < len(raw_path):
-            parent = raw_path[: sep_idx + 1]
-            leaf = raw_path[sep_idx + 1 :]
-            path_styled = f"{SUBTLE}{parent}{RESET}{TEXT}{leaf}{RESET}"
-        else:
-            path_styled = f"{TEXT}{raw_path}{RESET}"
-        free = width - _visible_width(raw_path) - 2
+        path_styled = _style_path(raw_path, width, leaf_color=TEXT)
+        path_w = _visible_width(path_styled)
+        free = width - path_w - 2
         second = path_styled
         if free >= 18:
             usage = _render_usage_status(args, state, free)
-            second += " " * max(2, width - _visible_width(raw_path) - _visible_width(usage)) + usage
+            if usage:
+                second += " " * max(2, width - path_w - _visible_width(usage)) + usage
     return ["  " + truncate_plain(first, width), "  " + truncate_plain(second, width)]
 
 
@@ -1486,17 +1574,18 @@ def _render_home_screen(args: TtyAppArgs, state: ScreenState, cols: int, rows: i
     visible_commands = _get_visible_commands(state.input, args.cwd)
     block_width = max(4, cols - 4)
     margin = "  "
-    content = _render_home_brand(cols, rows, model=model_name, effort=effort, folder=folder_name)
+    hero_has_meta = rows >= 16 and cols >= 54
+    content = _render_home_brand(cols, rows, model=model_name, effort=effort, folder=folder_name, cwd=str(args.cwd))
     if rows < 10:
         content = content[:1]
     if rows >= 20 and not state.input.startswith("/"):
         content += [
             "",
             f"{BRIGHT_WHITE}{BOLD}快速开始{RESET}  {SUBTLE}输入需求，或使用常用命令{RESET}",
-            f"{BRAND_LIME}·{RESET} {TEXT}/provider{RESET} {SUBTLE}配置模型{RESET}  {BRAND_LIME}·{RESET} {TEXT}/resume{RESET} {SUBTLE}继续对话{RESET}  {BRAND_LIME}·{RESET} {TEXT}Tab{RESET} {SUBTLE}切换 Plan/Build{RESET}",
+            f"{BRAND_LIME}·{RESET} {TEXT}/provider{RESET} {SUBTLE}配置模型{RESET}  {BRAND_LIME}·{RESET} {TEXT}/resume{RESET} {SUBTLE}继续对话{RESET}  {BRAND_LIME}·{RESET} {TEXT}/help{RESET} {SUBTLE}全部命令{RESET}",
         ]
     composer = _render_composer_block(args, state, cols, rows, block_width)
-    status_lines = _composer_status_lines(args, state, model, cols)
+    status_lines = _composer_status_lines(args, state, model, cols, show_context_meta=not hero_has_meta)
     menu: list[str] = []
     if visible_commands and state.input:
         # Expand upward so opening/filtering the menu does not move the input.
@@ -1534,8 +1623,17 @@ def _render_home_screen(args: TtyAppArgs, state: ScreenState, cols: int, rows: i
 
 def _render_usage_status(args: TtyAppArgs, state: ScreenState, width: int) -> str:
     manager = getattr(args, "context_manager", None)
+    messages = getattr(args, "messages", [])
+    has_user_turn = any(m.get("role") == "user" for m in messages) or any(
+        entry.kind == "user" for entry in state.transcript
+    )
+    has_actual_tokens = manager is not None and (
+        getattr(manager, "actual_input_tokens", 0) > 0 or getattr(manager, "actual_output_tokens", 0) > 0
+    )
+    if state.latest_usage is None and not state.is_busy and not has_user_turn and not has_actual_tokens:
+        return ""
     if manager is not None and not state.is_busy:
-        manager.messages = list(args.messages)
+        manager.messages = list(messages)
     key = (id(state.latest_usage),)
     if manager is not None:
         key += (
@@ -1551,15 +1649,30 @@ def _render_usage_status(args: TtyAppArgs, state: ScreenState, width: int) -> st
         state.usage_stats = usage_snapshot(manager, state.latest_usage)
         state.usage_stats_key = key
     snapshot = state.usage_stats
-    label = format_usage_status(snapshot)
-    context = snapshot["context"]
+    rate = snapshot.get("cache_hit_percentage")
+    context = snapshot.get("context")
+
+    parts: list[str] = []
+    if rate is not None:
+        cache_txt = f"缓存命中 {rate:.1f}%"
+        if snapshot.get("cache_read") is not None and snapshot.get("input_total") is not None:
+            cache_txt += f"（{snapshot['cache_read']:,}/{snapshot['input_total']:,}）"
+        parts.append(cache_txt)
+    if context and context.get("max_tokens"):
+        prefix = "约" if context.get("is_estimate") or context.get("window_is_estimate") else ""
+        parts.append(f"上下文 {prefix}{context['usage_percentage']:.1f}%")
+    if not parts:
+        return ""
+
+    label = " · ".join(parts)
     if _visible_width(label) > width:
-        rate = snapshot["cache_hit_percentage"]
-        cache = f"{rate:.0f}%" if rate is not None else "--"
-        percent = f"{context['usage_percentage']:.0f}%" if context else "--"
-        estimated = "~" if context and (context["is_estimate"] or context["window_is_estimate"]) else ""
-        label = f"Cache {cache} · Ctx {estimated}{percent}"
-        return f"{SUBTLE}{truncate_plain(label, width)}{RESET}"
+        compact_parts: list[str] = []
+        if rate is not None:
+            compact_parts.append(f"Cache {rate:.0f}%")
+        if context and context.get("max_tokens"):
+            estimated = "~" if context["is_estimate"] or context["window_is_estimate"] else ""
+            compact_parts.append(f"Ctx {estimated}{context['usage_percentage']:.0f}%")
+        return f"{SUBTLE}{truncate_plain(' · '.join(compact_parts), width)}{RESET}"
     styled = f"{SUBTLE}{label}{RESET}"
     if context and context.get("max_tokens") and _visible_width(label) + 8 <= width:
         bar = render_progress_bar(context["usage_percentage"], width=6)
@@ -1971,11 +2084,10 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
             menu_lines = [margin + line for line in menu.splitlines()]
         input_lines = menu_lines + [margin + line for line in composer]
 
-    status_lines = _composer_status_lines(args, state, model_name, cols)
-    if state.selection_notice and state.exit_requested_at is None:
-        status_lines[-1] = f"  {ACCENT}{truncate_plain(state.selection_notice, max(1, cols - 4))}{RESET}"
+    has_top_header = rows >= 14
+    status_lines = _composer_status_lines(args, state, model_name, cols, show_context_meta=not has_top_header)
 
-    top_header = [_render_stream_header(args, state, cols)] if rows >= 14 else []
+    top_header = [_render_stream_header(args, state, cols)] if has_top_header else []
     header_height = len(top_header)
     reserved = header_height + len(input_lines) + len(status_lines)
     transcript_height = rows - reserved
@@ -2001,10 +2113,13 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
     if live_ids - state.agent_panel_live_ids:
         state.agent_panel_offset = 0
     state.agent_panel_live_ids = live_ids
-    sidebar_width = panel_width(cols, transcript_height) if agent_view else 0
+    todos = list(state.session.task_control.get("todos", [])) if state.session else []
+    has_panel_data = bool(agent_view) or bool(todos)
+    want_panel = state.sidebar_mode == "open" or (state.sidebar_mode == "auto" and has_panel_data)
+    sidebar_width = panel_width(cols, transcript_height) if want_panel else 0
     strip = []
-    if agent_view and not sidebar_width and transcript_height >= 5:
-        strip = render_agent_strip(agent_view, cols)
+    if state.sidebar_mode != "closed" and has_panel_data and not sidebar_width and transcript_height >= 5:
+        strip = render_agent_strip(agent_view, cols, todos=todos)
         transcript_height -= len(strip)
     base_content_cols = cols - sidebar_width - 4 if sidebar_width else cols
 
@@ -2076,7 +2191,11 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         ]
     if sidebar_width:
         sidebar, raw_actions = render_agent_panel(
-            agent_view, sidebar_width, transcript_height, state.agent_panel_offset
+            agent_view,
+            sidebar_width,
+            transcript_height,
+            state.agent_panel_offset,
+            todos=todos,
         )
         state.agent_panel_start_col = base_content_cols + 3
         state.agent_panel_actions = {row + header_height: action for row, action in raw_actions.items()}
@@ -2622,6 +2741,35 @@ def _handle_command_picker_event(
     rerender()
 
 
+def _toggle_sidebar(state: ScreenState, mode: str | None = None) -> str:
+    if mode is not None:
+        normalized = mode.strip().lower()
+        mapping = {"on": "open", "open": "open", "off": "closed", "closed": "closed", "auto": "auto"}
+        target = mapping.get(normalized)
+        if target is None:
+            return "Usage: /panel [on|off|auto]"
+        state.sidebar_mode = target
+    elif state.sidebar_mode == "open":
+        state.sidebar_mode = "closed"
+    elif state.sidebar_mode == "closed":
+        state.sidebar_mode = "open"
+    else:
+        has_data = bool(
+            state.agent_panel_start_col is not None
+            or (
+                state.session
+                and (
+                    state.session.agent_traces.has_records()
+                    or state.session.agent_traces.persistence_error
+                    or bool(state.session.task_control.get("todos"))
+                )
+            )
+        )
+        state.sidebar_mode = "closed" if has_data else "open"
+    labels = {"open": "右侧面板：已展开", "closed": "右侧面板：已收起", "auto": "右侧面板：自动显示"}
+    return labels[state.sidebar_mode]
+
+
 def _handle_input(
     args: TtyAppArgs,
     state: ScreenState,
@@ -2633,6 +2781,15 @@ def _handle_input(
     _collect_agent_result(args, state)
     input_text = (submitted_raw_input if submitted_raw_input is not None else state.input).strip()
     command, _, command_args = input_text.partition(" ")
+    if command == "/panel":
+        parts = command_args.split()
+        if len(parts) > 1:
+            state.status = "Usage: /panel [on|off|auto]"
+        else:
+            state.status = _toggle_sidebar(state, parts[0] if parts else None)
+        state.input, state.cursor_offset, state.composer_scroll_row = "", 0, 0
+        rerender()
+        return False
     if command == "/agents":
         parts = command_args.split()
         if len(parts) > 1:
@@ -3546,9 +3703,12 @@ def run_tty_app(
         with _RawModeContext():
             while not should_exit:
                 if state.session:
+                    todos = state.session.task_control.get("todos", [])
+                    todo_sig = tuple((item.get("id"), item.get("status"), item.get("content")) for item in todos)
                     agent_state = (
                         state.session.session_id,
                         state.session.agent_traces.sequence,
+                        todo_sig,
                         int(time.monotonic()) if state.is_busy and state.session.agent_traces.has_records() else 0,
                     )
                     if agent_state != last_agent_state:
@@ -3908,6 +4068,10 @@ def _handle_pending_approval_key(
         rerender()
         return True
 
+    if event.ctrl and event.name == "o" and _toggle_pending_approval_expand(state):
+        rerender()
+        return True
+
     # Digit keys for choices
     choices = pending.request.get("choices", [])
     for choice in choices:
@@ -3948,7 +4112,7 @@ def _handle_pending_approval_wheel(
     rerender: Callable[[], None],
 ) -> bool:
     """Handle wheel events during pending approval for scrolling. Returns True if handled."""
-    delta = 3 if event.direction == "up" else -3
+    delta = -3 if event.direction == "up" else 3
     if _scroll_pending_approval_by(state, delta):
         rerender()
         return True
@@ -4043,6 +4207,10 @@ def _handle_normal_mode_key(
     rerender: Callable[[], None],
 ) -> bool:
     """Handle key events in normal mode. Returns True if handled."""
+    if event.ctrl and event.name == "b":
+        state.status = _toggle_sidebar(state)
+        rerender()
+        return True
     if event.ctrl and event.name == "g":
         _remove_pending_image(state, rerender)
         return True
@@ -4053,6 +4221,16 @@ def _handle_normal_mode_key(
         return _handle_normal_mode_text(
             args, state, TextEvent(text=event.name, ctrl=True, meta=event.meta), visible_commands, rerender
         )
+    # Shift+Enter / Ctrl+Enter / Ctrl+J / idle Alt+Enter -> insert newline
+    if (event.name == "return" and (event.shift or event.ctrl or (event.meta and not state.is_busy))) or (
+        event.ctrl and event.name == "j"
+    ):
+        state.input = state.input[: state.cursor_offset] + "\n" + state.input[state.cursor_offset :]
+        state.cursor_offset += 1
+        state.selected_slash_index = 0
+        state.history_index = len(state.history)
+        rerender()
+        return True
     # Return -> submit input or select slash command
     if event.name == "return":
         _handle_normal_mode_return(
@@ -4161,7 +4339,7 @@ def _handle_normal_mode_return(
     input_mode: InputMode = "steer",
 ) -> None:
     """Handle Return key in normal mode."""
-    if state.is_busy and state.input.strip().partition(" ")[0] not in {"/agents", "/answer"}:
+    if state.is_busy and state.input.strip().partition(" ")[0] not in {"/agents", "/answer", "/panel"}:
         # Admission can race with worker settlement. A closed queue keeps the
         # draft; it must never accidentally start a second run here.
         _enqueue_tty_input(args, state, state.input, input_mode)
@@ -4190,6 +4368,7 @@ def _handle_normal_mode_return(
             submitted = usage if usage in picker_commands else state.input
             state.input = ""
             state.cursor_offset = 0
+            state.composer_scroll_row = 0
             rerender()
             if _handle_input(args, state, rerender, submitted):
                 raise SystemExit(0)
@@ -4198,6 +4377,7 @@ def _handle_normal_mode_return(
         # Otherwise, complete the command in the input field
         state.input = usage
         state.cursor_offset = len(state.input)
+        state.composer_scroll_row = 0
         state.selected_slash_index = 0
         rerender()
         return
@@ -4205,6 +4385,7 @@ def _handle_normal_mode_return(
     submitted = state.input
     state.input = ""
     state.cursor_offset = 0
+    state.composer_scroll_row = 0
     state.selected_slash_index = 0
     rerender()
     if _handle_input(args, state, rerender, submitted):
@@ -4249,12 +4430,12 @@ def _handle_normal_mode_navigation(
         return True
 
     if event.name == "home":
-        state.cursor_offset = 0
+        state.cursor_offset = line_edge_offset(state.input, state.cursor_offset, "home")
         rerender()
         return True
 
     if event.name == "end":
-        state.cursor_offset = len(state.input)
+        state.cursor_offset = line_edge_offset(state.input, state.cursor_offset, "end")
         rerender()
         return True
 
@@ -4272,6 +4453,7 @@ def _handle_normal_mode_navigation(
         state.input = ""
         state.pending_images.clear()
         state.cursor_offset = 0
+        state.composer_scroll_row = 0
         state.selected_slash_index = 0
         rerender()
         return True
@@ -4289,7 +4471,15 @@ def _handle_up_arrow(
     if visible_commands:
         state.selected_slash_index = (state.selected_slash_index - 1 + len(visible_commands)) % len(visible_commands)
         rerender()
-    elif _history_up(state):
+        return
+    if state.input:
+        prompt_width = state.composer_prompt_width or max(4, _get_terminal_size()[0] - 8)
+        moved = move_cursor_vertical(state.input, state.cursor_offset, prompt_width, -1)
+        if moved is not None:
+            state.cursor_offset = moved
+            rerender()
+            return
+    if _history_up(state):
         rerender()
 
 
@@ -4303,7 +4493,15 @@ def _handle_down_arrow(
     if visible_commands:
         state.selected_slash_index = (state.selected_slash_index + 1) % len(visible_commands)
         rerender()
-    elif _history_down(state):
+        return
+    if state.input:
+        prompt_width = state.composer_prompt_width or max(4, _get_terminal_size()[0] - 8)
+        moved = move_cursor_vertical(state.input, state.cursor_offset, prompt_width, 1)
+        if moved is not None:
+            state.cursor_offset = moved
+            rerender()
+            return
+    if _history_down(state):
         rerender()
 
 
@@ -4326,6 +4524,7 @@ def _handle_normal_mode_text(
             usage = getattr(selected, "completion_text", getattr(selected, "usage", str(selected)))
             state.input = usage
             state.cursor_offset = len(state.input)
+            state.composer_scroll_row = 0
             state.selected_slash_index = 0
             rerender()
             return True
@@ -4335,6 +4534,7 @@ def _handle_normal_mode_text(
         if event.text == "u":  # Ctrl-U -> clear line
             state.input = ""
             state.cursor_offset = 0
+            state.composer_scroll_row = 0
             state.selected_slash_index = 0
             rerender()
             return True
@@ -4344,7 +4544,7 @@ def _handle_normal_mode_text(
                 if _jump_transcript_to_edge(args, state, "top"):
                     rerender()
                 return True
-            state.cursor_offset = 0
+            state.cursor_offset = line_edge_offset(state.input, state.cursor_offset, "home")
             rerender()
             return True
 
@@ -4353,7 +4553,7 @@ def _handle_normal_mode_text(
                 if _jump_transcript_to_edge(args, state, "bottom"):
                     rerender()
                 return True
-            state.cursor_offset = len(state.input)
+            state.cursor_offset = line_edge_offset(state.input, state.cursor_offset, "end")
             rerender()
             return True
 

@@ -71,6 +71,8 @@ def test_chrome_primitives_respect_cjk_widths(width: int) -> None:
 
 def test_progress_bar_shows_subcell_fill_for_low_percentages() -> None:
     assert strip_ansi(render_progress_bar(0.0, width=6)) == "░░░░░░"
+    assert strip_ansi(render_progress_bar(0.1, width=6)) == "░░░░░░"
+    assert strip_ansi(render_progress_bar(1.0, width=6)) == "▏░░░░░"
     low = strip_ansi(render_progress_bar(4.7, width=6))
     assert low == "▎░░░░░"
     assert string_display_width(low) == 6
@@ -222,3 +224,65 @@ def test_modals_render_rounded_frames_within_bounds(cols: int, rows: int) -> Non
         assert all(string_display_width(line) < cols for line in frame)
         joined = strip_ansi("\n".join(frame))
         assert "╭" in joined and "╰" in joined
+
+
+def test_top_and_bottom_do_not_duplicate_metadata_and_initial_usage_is_quiet(monkeypatch, capsys) -> None:
+    from pepsicode.context.context_manager import ContextManager
+
+    monkeypatch.setenv("PEPSI_CODE_SHARKS", "0")
+    monkeypatch.setattr(app, "_get_terminal_size", lambda: (100, 26))
+    monkeypatch.setattr(chrome, "_cached_terminal_size", lambda: (100, 26))
+    cm = ContextManager(model="deepseek-v4-pro")
+    args = SimpleNamespace(
+        runtime={"model": "deepseek-v4-pro", "reasoningEffort": "high"},
+        cwd="E:/software/game",
+        permissions=SimpleNamespace(is_plan_mode=False, access_mode=SimpleNamespace(value="auto")),
+        context_manager=cm,
+        messages=[],
+    )
+    state = app.ScreenState()
+    app._render_home_screen(args, state, 100, 26)
+    capsys.readouterr()
+    home_lines = [strip_ansi(line) for line in state.frame_renderer._content]
+    home_text = "\n".join(home_lines)
+    assert home_text.count("deepseek-v4-pro") == 1
+    assert home_text.count("game") == 1
+    assert home_text.count("Tab 切换") == 1
+    assert "缓存命中" not in home_text
+    assert "上下文" not in home_text
+    assert "未提供" not in home_text
+
+    # Local assistant notices (e.g. /plan, /model, hooks) before any user turn still keep usage quiet
+    args.messages = [{"role": "system", "content": "system prompt"}]
+    state.transcript = [TranscriptEntry(id=1, kind="assistant", body="Plan mode active")]
+    app._render_stream_screen(args, state)
+    capsys.readouterr()
+    notice_text = strip_ansi("\n".join(state.frame_renderer._content))
+    assert "上下文" not in notice_text
+    assert "0.1%" not in notice_text
+
+    # Active stream screen shows model/dir in top bar only, and hides unavailable cache field
+    cm.messages = [{"role": "user", "content": "hi"}]
+    args.messages = cm.messages
+    state.transcript = [TranscriptEntry(id=1, kind="user", body="hi")]
+    app._render_stream_screen(args, state)
+    capsys.readouterr()
+    stream_lines = [strip_ansi(line) for line in state.frame_renderer._content]
+    stream_text = "\n".join(stream_lines)
+    assert "deepseek-v4-pro" in stream_lines[0]
+    assert "deepseek-v4-pro" not in stream_lines[-1]
+    assert "game" not in stream_lines[-1]
+    assert "上下文" in stream_lines[-1]
+    assert "缓存命中" not in stream_text
+    assert "未提供" not in stream_text
+
+    # Compact screen without top hero metadata falls back to showing model & cwd at bottom
+    monkeypatch.setattr(app, "_get_terminal_size", lambda: (40, 10))
+    monkeypatch.setattr(chrome, "_cached_terminal_size", lambda: (40, 10))
+    state.transcript = []
+    args.messages = []
+    app._render_home_screen(args, state, 40, 10)
+    capsys.readouterr()
+    compact_lines = [strip_ansi(line) for line in state.frame_renderer._content]
+    assert "deepseek-v4-pro" in compact_lines[-2]
+    assert "game" in compact_lines[-1]

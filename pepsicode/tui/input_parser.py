@@ -114,6 +114,7 @@ class TerminalInputDecoder:
 
 CTRL_CHAR_TO_NAME: dict[str, str] = {
     "\x01": "a",
+    "\x02": "b",
     "\x03": "c",
     "\x05": "e",
     "\x07": "g",
@@ -200,8 +201,14 @@ def parse_escape_sequence(chunk: str) -> tuple[ParsedInputEvent | None, int]:
     if mod_other_match:
         ctrl, meta, shift = _decode_csi_modifiers(mod_other_match.group(1))
         codepoint = int(mod_other_match.group(2))
+        if codepoint in (66, 98) and ctrl:
+            return KeyEvent(name="b", ctrl=True, meta=meta, shift=shift), mod_other_match.end()
         if codepoint in (67, 99) and ctrl:
             return KeyEvent(name="c", ctrl=True, meta=meta, shift=shift), mod_other_match.end()
+        if codepoint == 13:
+            return KeyEvent(name="return", ctrl=ctrl, meta=meta, shift=shift), mod_other_match.end()
+        if codepoint in (74, 106) and ctrl:
+            return KeyEvent(name="j", ctrl=True, meta=meta, shift=shift), mod_other_match.end()
         return None, mod_other_match.end()
 
     # CSI u (kitty/VT keyboard protocol): ESC[codepoint;modifieru
@@ -209,8 +216,14 @@ def parse_escape_sequence(chunk: str) -> tuple[ParsedInputEvent | None, int]:
     if csi_u_match:
         codepoint = int(csi_u_match.group(1))
         ctrl, meta, shift = _decode_csi_modifiers(csi_u_match.group(2))
+        if codepoint in (66, 98) and ctrl:
+            return KeyEvent(name="b", ctrl=True, meta=meta, shift=shift), csi_u_match.end()
         if codepoint in (67, 99) and ctrl:
             return KeyEvent(name="c", ctrl=True, meta=meta, shift=shift), csi_u_match.end()
+        if codepoint == 13:
+            return KeyEvent(name="return", ctrl=ctrl, meta=meta, shift=shift), csi_u_match.end()
+        if codepoint in (74, 106) and ctrl:
+            return KeyEvent(name="j", ctrl=True, meta=meta, shift=shift), csi_u_match.end()
         return None, csi_u_match.end()
 
     # CSI tilde: ESC[N(;modifier)~

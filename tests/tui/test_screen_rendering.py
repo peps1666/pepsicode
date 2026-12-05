@@ -429,21 +429,36 @@ def test_home_composer_fills_width_and_stays_at_bottom(monkeypatch, capsys, cols
     for user_input in ("", "/", "/permissions", "中文输入" * cols):
         state.input = user_input
         state.cursor_offset = len(user_input)
+        state.composer_scroll_row = 0
         app._render_home_screen(args, state, cols, rows)
         terminal.apply(capsys.readouterr().out)
         lines = terminal.lines()
         assert len(lines) == rows
         if cols >= 36 and rows >= 11:
-            assert lines[rows - 5].strip() == f"╭{'─' * (cols - 6)}╮"
-            assert lines[rows - 4].strip().startswith("│  >") and lines[rows - 4].strip().endswith("│")
-            assert lines[rows - 3].strip() == f"╰{'─' * (cols - 6)}╯"
-            menu_end = rows - 5
+            hero_has_meta = rows >= 16 and cols >= 54
+            status_rows = 1 if hero_has_meta else 2
+            bottom_border = rows - status_rows - 1
+            assert lines[bottom_border].strip() == f"╰{'─' * (cols - 6)}╯"
+            if user_input == "中文输入" * cols:
+                max_input_lines = max(1, min(6, (rows - 6) // 3))
+                top_border = bottom_border - max_input_lines - 1
+                assert lines[top_border].strip().startswith("╭")
+                assert lines[top_border].strip().endswith("╮")
+                assert "第 " in lines[top_border]
+            else:
+                top_border = bottom_border - 2
+                assert lines[top_border].strip() == f"╭{'─' * (cols - 6)}╮"
+                assert lines[top_border + 1].strip().startswith("│  >")
+                assert lines[top_border + 1].strip().endswith("│")
+            menu_end = top_border
+            assert "BUILD auto" in lines[rows - status_rows]
         else:
             assert lines[rows - 4].strip() == "─" * (cols - 4)
             assert lines[rows - 3].startswith("   > ")
             menu_end = rows - 4
-        assert "BUILD auto" in lines[-2]
-        assert "demo" in lines[-1]
+            assert "BUILD auto" in lines[-2]
+            assert "demo" in lines[-1]
+        assert "demo" in "\n".join(lines)
         assert all(string_display_width(line) <= cols for line in lines)
         if user_input == "/permissions":
             # The selected command remains visible directly above the input.
@@ -463,14 +478,16 @@ def test_home_resize_reflows_input_and_clears_old_positions(monkeypatch, capsys)
         terminal.apply(capsys.readouterr().out)
         lines = terminal.lines()
         if cols >= 36 and rows >= 11:
-            assert lines[rows - 5].strip() == f"╭{'─' * (cols - 6)}╮"
-            assert "> /permissions" in lines[rows - 4]
-            assert lines[rows - 3].strip() == f"╰{'─' * (cols - 6)}╯"
+            assert lines[rows - 4].strip() == f"╭{'─' * (cols - 6)}╮"
+            assert "> /permissions" in lines[rows - 3]
+            assert lines[rows - 2].strip() == f"╰{'─' * (cols - 6)}╯"
+            assert "BUILD auto" in lines[-1]
+            assert "demo" in "\n".join(lines)
         else:
             assert lines[rows - 4].strip() == "─" * (cols - 4)
             assert "> /permissions" in lines[rows - 3]
-        assert "BUILD auto" in lines[-2]
-        assert "demo" in lines[-1]
+            assert "BUILD auto" in lines[-2]
+            assert "demo" in lines[-1]
 
 
 def test_scrollbar_renders_only_when_scrollable_and_respects_final_column(monkeypatch, capsys):
@@ -740,3 +757,69 @@ def test_busy_indicator_distinguishes_thinking_and_working_phases(monkeypatch, c
     # All tools finished, awaiting next model turn -> back to Thinking…
     state.active_tool_count = 0
     assert "Thinking…" in render_plain()
+
+
+def test_empty_input_cursor_overlays_placeholder_without_leading_block(monkeypatch):
+    from pepsicode.tui import input as input_ui
+
+    monkeypatch.setattr(input_ui, "REVERSE", "\x1b[7m")
+    monkeypatch.setattr(input_ui, "DIM", "\x1b[2m")
+    monkeypatch.setattr(input_ui, "RESET", "\x1b[0m")
+
+    rendered = render_input_prompt("", 0, width=40)
+    assert "\x1b[7mA\x1b[0m" in rendered
+    assert "\x1b[7m \x1b[0m" not in rendered
+    assert strip_ansi(rendered) == " > Ask anything..."
+
+    zh_rendered = render_input_prompt("", 0, width=40, hint="请输入…")
+    assert "\x1b[7m请\x1b[0m" in zh_rendered
+    assert string_display_width(zh_rendered) <= 40
+
+
+def test_multiline_input_wraps_scrolls_and_navigates(monkeypatch):
+    from pepsicode.tui import app
+    from pepsicode.tui import input as input_ui
+    from pepsicode.tui.input import render_multiline_input
+    from pepsicode.tui.input_parser import KeyEvent, TerminalInputDecoder
+
+    monkeypatch.setattr(input_ui, "REVERSE", "\x1b[7m")
+    monkeypatch.setattr(input_ui, "BOLD", "\x1b[1m")
+    monkeypatch.setattr(input_ui, "RESET", "\x1b[0m")
+
+    # Explicit newlines and auto-wrapping never collapse into ↵ or ...
+    text = "第一行内容\n第二行很长的中文和english混排内容用来测试自动折行\n第三行"
+    lines, scroll_row, cursor_row, total_rows = render_multiline_input(text, len(text), width=20, max_lines=3)
+    assert len(lines) == 3
+    assert total_rows >= 5
+    assert scroll_row + 3 == total_rows
+    assert cursor_row == total_rows - 1
+    assert all("↵" not in strip_ansi(line) and "..." not in strip_ansi(line) for line in lines)
+    assert all(string_display_width(line) <= 20 for line in lines)
+
+    # Cursor at exact right edge of a full line wraps cleanly without exceeding width
+    edge_lines, _, edge_row, _ = render_multiline_input("a" * 17, 17, width=20, max_lines=4)
+    assert edge_row == 1
+    assert all(string_display_width(line) <= 20 for line in edge_lines)
+
+    # Shift+Enter, idle Alt+Enter, and Ctrl+J insert newlines; busy Alt+Enter still queues follow_up
+    args = _stream_args()
+    state = app.ScreenState(composer_prompt_width=17, history=["old prompt"], history_index=1)
+    for seq in (b"\x1b[13;2u", b"\x1b\r", b"\x1b[106;5u"):
+        for event in TerminalInputDecoder().feed(seq):
+            app._handle_normal_mode_key(args, state, event, [], lambda: None)
+    assert state.input == "\n\n\n"
+    assert state.cursor_offset == 3
+
+    # Up/Down navigates visual lines, falling back to history at the top boundary
+    state.input = "row1\nrow2\nrow3"
+    state.cursor_offset = len(state.input)
+    app._handle_up_arrow(args, state, [], lambda: None)
+    assert state.cursor_offset == len("row1\nrow2")
+    app._handle_normal_mode_navigation(state, KeyEvent(name="home", ctrl=False, meta=False), lambda: None)
+    assert state.cursor_offset == len("row1\n")
+    app._handle_normal_mode_navigation(state, KeyEvent(name="end", ctrl=False, meta=False), lambda: None)
+    assert state.cursor_offset == len("row1\nrow2")
+    app._handle_up_arrow(args, state, [], lambda: None)
+    assert state.cursor_offset == len("row1")
+    app._handle_up_arrow(args, state, [], lambda: None)
+    assert state.input == "old prompt"

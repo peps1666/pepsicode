@@ -317,3 +317,100 @@ def test_theme_respects_terminal_capabilities(variables, styles, colors) -> None
     assert accent is colors
     if not styles:
         assert "\x1b" not in markdown
+
+
+def test_transcript_diff_activity_uses_word_level_emphasis_and_respects_no_color() -> None:
+    diff_body = "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n-count = old_value + 1\n+count = new_longer_value + 1"
+    for tool_name in ("diff_viewer", "run_command"):
+        environment = os.environ.copy()
+        environment.update(CLICOLOR_FORCE="1", TERM="xterm", PYTHONIOENCODING="utf-8")
+        environment.pop("NO_COLOR", None)
+        code = (
+            "import json; from pepsicode.tui.chrome import DIFF_ADD_BG, DIFF_DEL_BG, REVERSE, string_display_width, strip_ansi; "
+            "from pepsicode.tui.transcript import render_tool_activity; "
+            "from pepsicode.tui.types import TranscriptEntry; "
+            f"entry = TranscriptEntry(id=1, kind='tool', toolName={tool_name!r}, status='success', body={diff_body!r}); "
+            "rows = render_tool_activity(entry, 64); "
+            "print(json.dumps({'rows': rows, 'plain': [strip_ansi(r) for r in rows], "
+            "'widths': [string_display_width(r) for r in rows], "
+            "'rev': REVERSE, 'add_bg': DIFF_ADD_BG, 'del_bg': DIFF_DEL_BG}))"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8", env=environment, check=True
+        )
+        data = json.loads(res.stdout)
+        joined = "\n".join(data["rows"])
+        assert data["del_bg"] in joined and data["add_bg"] in joined
+        assert f"{data['rev']}old" in joined
+        assert f"{data['rev']}new_longer" in joined
+        assert all(w <= 63 for w in data["widths"])
+        assert any("old_value" in line for line in data["plain"])
+        assert any("new_longer_value" in line for line in data["plain"])
+
+    # NO_COLOR=1 removes color codes while keeping CJK width bounded
+    env_nc = os.environ.copy()
+    env_nc.update(CLICOLOR_FORCE="1", TERM="xterm", NO_COLOR="1", PYTHONIOENCODING="utf-8")
+    code_nc = (
+        "from pepsicode.tui.transcript import render_tool_activity; "
+        "from pepsicode.tui.types import TranscriptEntry; "
+        "entry = TranscriptEntry(id=1, kind='tool', toolName='edit_file', status='success', "
+        "body='--- a/中文.py\\n+++ b/中文.py\\n-旧值\\n+新值'); "
+        "print('\\n'.join(render_tool_activity(entry, 40)))"
+    )
+    res_nc = subprocess.run(
+        [sys.executable, "-c", code_nc], capture_output=True, text=True, encoding="utf-8", env=env_nc, check=True
+    )
+    from pepsicode.tui.chrome import strip_ansi
+
+    assert "\x1b[32m" not in res_nc.stdout and "\x1b[31m" not in res_nc.stdout
+    plain_nc = strip_ansi(res_nc.stdout)
+    assert "旧值" in plain_nc and "新值" in plain_nc
+
+
+def test_plan_approval_shows_plan_directly_and_supports_scrolling(monkeypatch) -> None:
+    from pepsicode.tui import app, chrome
+    from pepsicode.tui.input_parser import KeyEvent, WheelEvent
+
+    monkeypatch.setattr(chrome, "_cached_terminal_size", lambda: (72, 18))
+    plan_lines = [f"- Step {i}: change module_{i}.py" for i in range(1, 21)]
+    request = {
+        "kind": "plan",
+        "summary": "Review the implementation plan",
+        "details": ["plan: .pepsi-code/plans/plan-demo.md", "", "\n".join(plan_lines)],
+        "choices": [
+            {"key": "1", "label": "approve and execute", "decision": "allow_once"},
+            {"key": "2", "label": "request changes", "decision": "deny_with_feedback"},
+            {"key": "3", "label": "keep planning", "decision": "deny_once"},
+        ],
+    }
+
+    first = chrome.strip_ansi(chrome.render_permission_prompt(request))
+    assert "lines hidden" not in first
+    assert "Plan" in first
+    assert "Step 1: change module_1.py" in first
+    max_offset = chrome.get_permission_prompt_max_scroll_offset(request)
+    assert max_offset > 0
+
+    last = chrome.strip_ansi(chrome.render_permission_prompt(request, scroll_offset=max_offset))
+    assert "Step 20: change module_20.py" in last
+
+    state = app.ScreenState(pending_approval=app.PendingApproval(request=request, resolve=lambda _: None))
+    assert app._handle_pending_approval_wheel(state, WheelEvent(direction="down"), lambda: None)
+    assert state.pending_approval.details_scroll_offset == 3
+    assert app._handle_pending_approval_wheel(state, WheelEvent(direction="up"), lambda: None)
+    assert state.pending_approval.details_scroll_offset == 0
+
+    # Non-auto-expanded approvals (edit/mcp) still collapse by default and toggle via 'v' or Ctrl+O
+    for kind in ("edit", "mcp"):
+        collapsed_state = app.ScreenState(
+            pending_approval=app.PendingApproval(
+                request={"kind": kind, "summary": "Confirm", "details": ["line 1\nline 2"], "choices": []},
+                resolve=lambda _: None,
+            )
+        )
+        assert app._handle_pending_approval_key(
+            collapsed_state, KeyEvent(name="o", ctrl=True, meta=False), lambda: None, app.threading.Event(), {}
+        )
+        assert collapsed_state.pending_approval.details_expanded is True
+        assert app._toggle_pending_approval_expand(collapsed_state) is True
+        assert collapsed_state.pending_approval.details_expanded is False

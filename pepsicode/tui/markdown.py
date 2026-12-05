@@ -15,9 +15,12 @@ from .theme import (
     GREEN,
     HEADING_ACCENT,
     ITALIC,
+    MAGENTA,
     QUOTE_BAR,
+    RED,
     RESET,
     SUBTLE,
+    YELLOW,
 )
 
 # Pre-compiled regexes for markdown parsing
@@ -143,6 +146,334 @@ def _render_table(header: list[str], rows: list[list[str]], width: int | None) -
     return result
 
 
+_LANG_ALIASES = {
+    "py": "python",
+    "python": "python",
+    "python3": "python",
+    "js": "js",
+    "jsx": "js",
+    "ts": "js",
+    "tsx": "js",
+    "javascript": "js",
+    "typescript": "js",
+    "sh": "shell",
+    "bash": "shell",
+    "zsh": "shell",
+    "shell": "shell",
+    "ps1": "shell",
+    "powershell": "shell",
+    "json": "json",
+    "yaml": "config",
+    "yml": "config",
+    "toml": "config",
+    "ini": "config",
+    "go": "c_like",
+    "rust": "c_like",
+    "rs": "c_like",
+    "java": "c_like",
+    "c": "c_like",
+    "cpp": "c_like",
+    "c++": "c_like",
+    "cs": "c_like",
+    "sql": "sql",
+    "diff": "diff",
+    "patch": "diff",
+}
+
+
+def _normalize_lang(lang: str) -> str:
+    token = lang.strip().lower().split()[0] if lang and lang.strip() else ""
+    return _LANG_ALIASES.get(token, "generic")
+
+
+def _compile_lang_pattern(
+    keywords: tuple[str, ...],
+    def_keywords: tuple[str, ...] = (),
+    *,
+    hash_comment: bool = False,
+    slash_comment: bool = False,
+    sql_comment: bool = False,
+    decorator: bool = False,
+    case_insensitive: bool = False,
+) -> re.Pattern[str]:
+    parts: list[str] = []
+    comments: list[str] = []
+    if hash_comment:
+        comments.append(r"#[^\n]*")
+    if slash_comment:
+        comments.append(r"//[^\n]*")
+    if sql_comment:
+        comments.append(r"--[^\n]*")
+    if comments:
+        parts.append(f"(?P<comment>{'|'.join(comments)})")
+    parts.append(r'(?P<str>"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`)')
+    if decorator:
+        parts.append(r"(?P<decorator>@[A-Za-z_][A-Za-z0-9_.]*)")
+    if def_keywords:
+        parts.append(r"(?P<defkw>\b(?:" + "|".join(re.escape(k) for k in def_keywords) + r")\b)")
+    if keywords:
+        parts.append(r"(?P<kw>\b(?:" + "|".join(re.escape(k) for k in keywords) + r")\b)")
+    parts.append(r"(?P<num>\b(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b)")
+    flags = re.IGNORECASE if case_insensitive else 0
+    return re.compile("|".join(parts), flags)
+
+
+_LANG_PATTERNS: dict[str, re.Pattern[str]] = {
+    "python": _compile_lang_pattern(
+        (
+            "and",
+            "as",
+            "assert",
+            "await",
+            "break",
+            "case",
+            "continue",
+            "del",
+            "elif",
+            "else",
+            "except",
+            "False",
+            "finally",
+            "for",
+            "from",
+            "if",
+            "import",
+            "in",
+            "is",
+            "lambda",
+            "match",
+            "None",
+            "not",
+            "or",
+            "pass",
+            "raise",
+            "return",
+            "True",
+            "try",
+            "while",
+            "with",
+            "yield",
+        ),
+        ("async", "class", "def"),
+        hash_comment=True,
+        decorator=True,
+    ),
+    "js": _compile_lang_pattern(
+        (
+            "as",
+            "await",
+            "break",
+            "case",
+            "catch",
+            "const",
+            "continue",
+            "default",
+            "else",
+            "export",
+            "extends",
+            "false",
+            "finally",
+            "for",
+            "from",
+            "if",
+            "implements",
+            "import",
+            "in",
+            "let",
+            "new",
+            "null",
+            "of",
+            "return",
+            "switch",
+            "throw",
+            "true",
+            "try",
+            "typeof",
+            "undefined",
+            "var",
+            "while",
+        ),
+        ("async", "class", "enum", "function", "interface", "type"),
+        slash_comment=True,
+        decorator=True,
+    ),
+    "shell": _compile_lang_pattern(
+        (
+            "case",
+            "do",
+            "done",
+            "elif",
+            "else",
+            "esac",
+            "exit",
+            "export",
+            "fi",
+            "for",
+            "if",
+            "in",
+            "local",
+            "return",
+            "then",
+            "while",
+        ),
+        ("function",),
+        hash_comment=True,
+    ),
+    "c_like": _compile_lang_pattern(
+        (
+            "async",
+            "await",
+            "break",
+            "case",
+            "catch",
+            "const",
+            "continue",
+            "else",
+            "false",
+            "for",
+            "if",
+            "impl",
+            "import",
+            "in",
+            "let",
+            "match",
+            "mut",
+            "new",
+            "null",
+            "package",
+            "pub",
+            "return",
+            "switch",
+            "true",
+            "try",
+            "use",
+            "var",
+            "while",
+        ),
+        ("class", "enum", "fn", "func", "interface", "struct", "trait", "type"),
+        slash_comment=True,
+    ),
+    "sql": _compile_lang_pattern(
+        (
+            "AND",
+            "AS",
+            "BY",
+            "CREATE",
+            "DELETE",
+            "DROP",
+            "FROM",
+            "GROUP",
+            "HAVING",
+            "IN",
+            "INNER",
+            "INSERT",
+            "INTO",
+            "IS",
+            "JOIN",
+            "LEFT",
+            "LIMIT",
+            "NOT",
+            "NULL",
+            "ON",
+            "OR",
+            "ORDER",
+            "SELECT",
+            "SET",
+            "TABLE",
+            "UPDATE",
+            "VALUES",
+            "WHERE",
+        ),
+        sql_comment=True,
+        case_insensitive=True,
+    ),
+    "generic": _compile_lang_pattern(
+        (
+            "class",
+            "const",
+            "def",
+            "else",
+            "false",
+            "False",
+            "for",
+            "from",
+            "function",
+            "if",
+            "import",
+            "let",
+            "none",
+            "None",
+            "null",
+            "return",
+            "true",
+            "True",
+            "var",
+            "while",
+        ),
+        hash_comment=True,
+        slash_comment=True,
+    ),
+}
+
+_JSON_TOKEN_RE = re.compile(
+    r'(?P<key>"(?:\\.|[^"\\])*")(?=\s*:)'
+    r'|(?P<str>"(?:\\.|[^"\\])*")'
+    r"|(?P<num>-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)"
+    r"|(?P<kw>\b(?:true|false|null)\b)"
+)
+
+_CONFIG_TOKEN_RE = re.compile(
+    r"(?P<comment>#[^\n]*)"
+    r'|(?P<str>"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')'
+    r"|(?P<key>^[ \t]*[A-Za-z0-9_.-]+(?=\s*[:=]))"
+    r"|(?P<kw>\b(?:true|false|null|yes|no)\b)"
+    r"|(?P<num>\b\d+(?:\.\d+)?\b)"
+)
+
+
+def _highlight_code_line(line: str, lang: str) -> str:
+    """Apply lightweight single-pass ANSI syntax coloring when terminal colors are enabled."""
+    if not CODE_FG or not line:
+        return line
+    family = _normalize_lang(lang)
+    if family == "diff":
+        if line.startswith(("+++", "---", "@@")):
+            return f"{CYAN}{line}{RESET}"
+        if line.startswith("+"):
+            return f"{GREEN}{line}{RESET}"
+        if line.startswith("-"):
+            return f"{RED}{line}{RESET}"
+        return line
+
+    if family == "json":
+        pattern = _JSON_TOKEN_RE
+    elif family == "config":
+        pattern = _CONFIG_TOKEN_RE
+    else:
+        pattern = _LANG_PATTERNS.get(family, _LANG_PATTERNS["generic"])
+
+    def replace(match: re.Match[str]) -> str:
+        group = match.lastgroup
+        token = match.group(0)
+        if group == "comment":
+            return f"{SUBTLE}{token}{RESET}"
+        if group == "str":
+            return f"{GREEN}{token}{RESET}"
+        if group == "key":
+            stripped = token.lstrip(" \t")
+            indent = token[: len(token) - len(stripped)]
+            return f"{indent}{CODE_FG}{stripped}{RESET}"
+        if group in ("num", "decorator"):
+            return f"{YELLOW}{token}{RESET}"
+        if group == "defkw":
+            return f"{CYAN}{token}{RESET}"
+        if group == "kw":
+            return f"{MAGENTA}{token}{RESET}"
+        return token
+
+    return pattern.sub(replace, line)
+
+
 def _render_code_block(code_lines: list[str], lang: str, width: int | None, *, closed: bool) -> list[str]:
     """Render a fenced code block with a uniform background width and rounded borders."""
     expanded = [line.expandtabs(4) for line in code_lines]
@@ -161,7 +492,8 @@ def _render_code_block(code_lines: list[str], lang: str, width: int | None, *, c
     rendered = [top]
     inner_text_w = max(1, block_w - 2)
     for raw in expanded:
-        wrapped = wrap_text(raw, inner_text_w).split("\n") if raw else [""]
+        highlighted = _highlight_code_line(raw, lang)
+        wrapped = wrap_text(highlighted, inner_text_w).split("\n") if raw else [""]
         for part in wrapped:
             text_cell = f" {pad_plain(part, inner_text_w)} "
             if CODE_BG:

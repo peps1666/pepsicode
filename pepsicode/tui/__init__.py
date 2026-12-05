@@ -8,7 +8,7 @@ from pepsicode.tui.chrome import (
     render_status_line,
     render_tool_panel,
 )
-from pepsicode.tui.input import render_input_prompt
+from pepsicode.tui.input import render_input_prompt, render_multiline_input
 from pepsicode.tui.input_parser import (
     KeyEvent,
     ParsedInputEvent,
@@ -51,6 +51,7 @@ __all__ = [
     "render_tool_panel",
     # input
     "render_input_prompt",
+    "render_multiline_input",
     # input_parser
     "KeyEvent",
     "ParsedInputEvent",

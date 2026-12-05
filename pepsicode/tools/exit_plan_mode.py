@@ -30,8 +30,9 @@ def _run(_input_data: dict, context) -> ToolResult:
 exit_plan_mode_tool = ToolDefinition(
     name="exit_plan_mode",
     description=(
-        "Present the completed plan file for user approval and end the planning turn. "
-        "Call this only after the plan file is complete; it must be the only tool call in the response."
+        "Present the completed plan file (including TDD test cases for complex tasks) for user approval to switch to "
+        "Build mode or request revisions in Plan mode. Call this only after the plan file is complete; it must be the "
+        "only tool call in the response."
     ),
     input_schema={"type": "object", "properties": {}},
     validator=_validate,
