@@ -59,7 +59,14 @@ read_file_tool = ToolDefinition(
     description="Read a UTF-8 text file relative to the workspace root.",
     input_schema={
         "type": "object",
-        "properties": {"path": {"type": "string"}, "offset": {"type": "number"}, "limit": {"type": "number"}},
+        "properties": {
+            "path": {"type": "string"},
+            "offset": {"type": "integer", "description": "0-based character offset, default 0."},
+            "limit": {
+                "type": "integer",
+                "description": f"Maximum characters to read, default {DEFAULT_READ_LIMIT}, max {MAX_READ_LIMIT}.",
+            },
+        },
         "required": ["path"],
     },
     validator=_validate,

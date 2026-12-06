@@ -14,6 +14,7 @@ from pepsicode.tools.code_intelligence import create_code_intelligence_tools
 from pepsicode.tools.code_nav import find_references_tool, find_symbols_tool, get_ast_info_tool
 from pepsicode.tools.code_review import code_review_tool
 from pepsicode.tools.db_explorer import db_explorer_tool
+from pepsicode.tools.delete_file import delete_file_tool
 from pepsicode.tools.diff_viewer import diff_viewer_tool
 from pepsicode.tools.docker_helper import docker_helper_tool
 from pepsicode.tools.edit_file import edit_file_tool
@@ -101,6 +102,7 @@ def create_default_tool_registry(
             read_file_tool,
             read_context_artifact_tool,
             write_file_tool,
+            delete_file_tool,
             modify_file_tool,
             edit_file_tool,
             patch_file_tool,

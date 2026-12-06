@@ -160,7 +160,7 @@ def _run(value, context):
 
 task_state_tool = ToolDefinition(
     name="task_state",
-    description="Inspect task and classification. classify can correct an uncertain rule inference with a reason using exact id/revision, never downgrade a locked explicit action or expand explain-only restrictions. define adds acceptance. Only a new accepted human instruction permits revise with instruction_id and reason. Never discard requirements on your own.",
+    description="Inspect task and classification. classify can correct an uncertain rule inference with a reason using exact id/revision, never downgrade a locked explicit action or expand explain-only restrictions. Include criteria in the same classify call to define acceptance, because changing kind advances the revision. Do not issue classify and define in the same model response. define adds acceptance to the current revision. Only a new accepted human instruction permits revise with instruction_id and reason. Never discard requirements on your own.",
     input_schema={
         "type": "object",
         "properties": {
@@ -186,6 +186,7 @@ task_state_tool = ToolDefinition(
             "kind": {"type": "string", "enum": ["answer", "change", "operation"]},
             "criteria": {
                 "type": "array",
+                "description": "Acceptance criteria to add within this call, including when action is classify.",
                 "items": {
                     "type": "object",
                     "properties": {

@@ -106,13 +106,15 @@ def snapshot_directory_files(root: Path, *, max_files=_DIR_MAX_FILES, max_bytes=
     total_bytes = 0
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
         dirnames[:] = sorted(
-            name for name in dirnames if name not in _DIR_EXCLUDED_NAMES and not (Path(dirpath) / name).is_symlink()
+            name
+            for name in dirnames
+            if name not in _DIR_EXCLUDED_NAMES and (Path(dirpath) / name).resolve() == Path(dirpath) / name
         )
         for name in sorted(filenames):
             if name in _DIR_EXCLUDED_NAMES:
                 continue
             path = Path(dirpath) / name
-            if path.is_symlink() or not path.is_file():
+            if path.resolve() != path or not path.is_file():
                 continue
             if len(files) >= max_files:
                 raise ValueError(f"Directory workspace snapshot exceeds {max_files} files")
@@ -361,7 +363,9 @@ def prepare_owned(session, work_id, *, scope, isolation, base_sha=None, worker_t
             raise ValueError("The preparation journal must belong to this workspace")
         saved = session.task_control["orchestration"].get("environments", {}).get(work_id)
         if is_directory_environment(saved) or (
-            isolation == "workspace" and base_sha is None and not has_worktree_baseline(context, str(repo))
+            isolation == "workspace"
+            and base_sha is None
+            and (not (repo / ".git").exists() or not has_worktree_baseline(context, str(repo)))
         ):
             return _prepare_directory(session, item, context, repo, isolation=isolation, worker_timeout=worker_timeout)
         top = _git(context, repo, "rev-parse", "--show-toplevel").stdout.strip()
@@ -411,9 +415,7 @@ def _prepare_directory(session, item, context, repo, *, isolation="workspace", w
     port_range = _allocate_port_range(session, work_id)
     cache_lock = str(_literal(repo / ".pepsi-code" / "m2") / "cache.lock")
     if saved:
-        if saved["state"] == "prepare_failed" and not saved.get("effect_unknown") and not checkout.exists():
-            if root.exists():
-                shutil.rmtree(root, ignore_errors=True)
+        if saved["state"] == "prepare_failed" and not saved.get("effect_unknown") and not root.exists():
             saved = None
     if saved:
         if saved["state"] != "prepared":
@@ -486,21 +488,9 @@ def _prepare_directory(session, item, context, repo, *, isolation="workspace", w
     scope.record("orchestration/environment_preparing", work_id=work_id, workspace_kind="directory")
     checkpoint_execution(scope.snapshot())
     scope.record("tool/started", call_id=call_id, tool="m2_prepare_environment", mutating=True)
-    checkout_started = False
     context.effect_state = "none"
     try:
-        FILES.mkdir(root)
-        FILES.mkdir(checkout)
-        checkout_started = True
-        for rel in sorted(baseline_files):
-            source = repo / Path(rel)
-            destination = checkout / Path(rel)
-            FILES.mkdir(destination.parent)
-            FILES.write(context, destination, source.read_bytes())
-        manifest["steps"] = ["checkout"]
-        _save_environment(session, work_id, manifest)
-        for path in paths.values():
-            FILES.mkdir(path)
+        FILES.prepare_worker_directory(context, work_id, baseline_files, _ENV_DIRS)
         steps = ["checkout", "directories"]
         install_cmd = (item.get("specification") or {}).get("install_command")
         if install_cmd is not None:
@@ -541,17 +531,15 @@ def _prepare_directory(session, item, context, repo, *, isolation="workspace", w
         manifest.update(state="prepared", steps=steps, isolation_effective=isolation)
         _save_environment(session, work_id, manifest)
     except Exception as error:
-        unknown = checkout_started or context.effect_state in {"started", "completed", "unknown"}
+        unknown = context.effect_state != "none"
         if unknown:
             scope.mark_unknown(call_id, tool="m2_prepare_environment", work_id=work_id)
         scope.record(
             "tool/settled",
             call_id=call_id,
-            state="unknown" if unknown else "failed",
+            state="unknown" if unknown else "blocked" if isinstance(error, PermissionError) else "failed",
             effect_state="unknown" if unknown else "none",
         )
-        if not unknown and not checkout.exists() and root.exists():
-            shutil.rmtree(root, ignore_errors=True)
         manifest.update(
             state="prepare_failed",
             isolation_effective=None,

@@ -27,6 +27,7 @@ from pepsicode.llm.cost_tracker import BudgetExceededError
 from pepsicode.tooling import ToolContext, ToolDefinition, ToolRegistry, ToolResult
 from pepsicode.tools.agent_report import create_agent_report
 from pepsicode.tools.code_nav import find_references_tool, find_symbols_tool, get_ast_info_tool
+from pepsicode.tools.delete_file import delete_file_tool
 from pepsicode.tools.edit_file import edit_file_tool
 from pepsicode.tools.file_tree import file_tree_tool
 from pepsicode.tools.grep_files import grep_files_tool
@@ -58,6 +59,7 @@ _SUB_AGENT_TOOL_POOL = ToolRegistry(
         find_references_tool,
         get_ast_info_tool,
         write_file_tool,
+        delete_file_tool,
         edit_file_tool,
         patch_file_tool,
         modify_file_tool,

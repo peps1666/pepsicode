@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -20,6 +21,8 @@ def _validate(input_data: dict) -> dict:
 
 def _run(input_data: dict, context) -> ToolResult:
     root = resolve_tool_path(context, input_data["path"], "search")
+    if not root.exists():
+        return ToolResult(ok=False, output=f"Path does not exist: {input_data['path']}")
     regex = re.compile(input_data["pattern"])
     results: list[str] = []
     skipped = 0
@@ -30,7 +33,7 @@ def _run(input_data: dict, context) -> ToolResult:
     MAX_FILES = 5000
 
     try:
-        all_files = sorted(root.rglob("*"))
+        all_files = [root] if root.is_file() else sorted(root.rglob("*"))
     except PermissionError:
         return ToolResult(ok=False, output=f"Permission denied: {root}")
     except OSError as e:
@@ -38,7 +41,7 @@ def _run(input_data: dict, context) -> ToolResult:
 
     for file_path in all_files:
         # Skip large directories
-        if any(part in SKIP_DIRS for part in file_path.parts):
+        if file_path != root and any(part in SKIP_DIRS for part in file_path.parts):
             skipped += 1
             continue
 
@@ -53,7 +56,7 @@ def _run(input_data: dict, context) -> ToolResult:
         if not file_path.is_file():
             continue
         try:
-            lines = FILES.read_text(file_path).splitlines()
+            lines = FILES.read_text(file_path, context=context).splitlines()
         except UnicodeDecodeError:
             skipped += 1
             continue
@@ -62,7 +65,11 @@ def _run(input_data: dict, context) -> ToolResult:
             continue
         for index, line in enumerate(lines, start=1):
             if regex.search(line):
-                results.append(f"{file_path.relative_to(Path(context.cwd)).as_posix()}:{index}:{line}")
+                try:
+                    relative = Path(os.path.relpath(file_path, context.cwd))
+                except ValueError:  # Different Windows drives
+                    relative = file_path
+                results.append(f"{relative.as_posix()}:{index}:{line}")
 
     output = "\n".join(results) if results else "No matches found."
     if skipped > 0:
@@ -72,10 +79,13 @@ def _run(input_data: dict, context) -> ToolResult:
 
 grep_files_tool = ToolDefinition(
     name="grep_files",
-    description="Search UTF-8 text files under the workspace using a regex pattern.",
+    description="Search one UTF-8 text file or recursively search a directory using a regex pattern.",
     input_schema={
         "type": "object",
-        "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
+        "properties": {
+            "pattern": {"type": "string"},
+            "path": {"type": "string", "description": "Directory or single file to search, default: workspace root."},
+        },
         "required": ["pattern"],
     },
     validator=_validate,

@@ -295,6 +295,122 @@ class FileSystemService:
     def write_text(self, context, path, text, *, expected=None):
         return self.write(context, path, text.encode("utf-8"), expected=expected)
 
+    def delete(self, context, path):
+        from pepsicode.core.file_review import build_unified_diff
+
+        def resolve():
+            target = self._path(context, path, "write")
+            if not target.is_relative_to(Path(context.cwd).resolve()):
+                raise PermissionError(f"Path escapes workspace: {path}")
+            if getattr(context.permissions, "is_plan_mode", False):
+                raise PermissionError("Plan mode does not allow deleting files")
+            if (Path(context.cwd) / path).is_symlink() or not target.is_file():
+                raise ValueError(f"Expected an existing regular file: {path}")
+            return target
+
+        target = resolve()
+        original = self.snapshot(context, target, intent="write", for_edit=True)
+        try:
+            preview = f"Delete file\n{build_unified_diff(str(target), original.text, '')}"
+        except UnicodeDecodeError:
+            preview = f"Delete binary file: {len(original.content)} bytes; SHA256 {original.version}"
+        permissions = context.permissions
+        mode = getattr(permissions, "mode", None)
+        if permissions:
+            outcome = permissions.check_edit(str(target), preview)
+            if not outcome.is_allowed:
+                raise PermissionError(outcome.denial_message(scope=str(target)))
+        with self._exclusive(target, context):
+            if getattr(permissions, "mode", None) != mode:
+                raise PermissionError("Permissions changed during deletion approval")
+            scope = context.execution or current_scope()
+            if scope:
+                run_policy_checkpoint(scope, kind="path", path=str(target))
+            if resolve() != target or version(target.read_bytes()) != original.version:
+                raise StaleFileError(f"File changed during deletion approval: {path}")
+            if scope:
+                scope.record("file/prepared", path=str(target), before=original.version, after="missing")
+            target.unlink()
+            context.effect_state = "committed"
+            owner = self._task(context)
+            if owner is not None:
+                with self._lock:
+                    self._observed.setdefault(owner, {})[str(target)] = "missing"
+            if scope:
+                scope.record("file/committed", path=str(target), version="missing")
+
+    def prepare_worker_directory(self, context, work_id, baseline, runtime_dirs):
+        """Approve and initialize a new managed checkout as a single filesystem operation."""
+        from pepsicode.approval import ApprovalKind
+
+        if len(work_id) != 32 or any(char not in "0123456789abcdef" for char in work_id):
+            raise ValueError("Invalid managed work ID")
+        repo = Path(context.cwd).resolve()
+        root = repo / ".pepsi-code" / "m2" / work_id
+        checkout = root / "checkout"
+        files = {checkout / rel: (repo / rel, digest) for rel, digest in baseline.items()}
+        runtime = root / "runtime"
+        directories = {root, checkout, runtime, *(runtime / name for name in runtime_dirs)}
+        for dest in files:
+            directories.update(parent for parent in dest.parents if parent.is_relative_to(checkout))
+        directories = sorted(directories, key=lambda path: (len(path.parts), path))
+        scope = context.execution or current_scope()
+
+        def check_targets():
+            for path in (*directories, *files):
+                if not path.is_relative_to(root) or self._path(context, path, "write") != path:
+                    raise PermissionError(f"Managed environment path redirects elsewhere: {path}")
+                if context.permissions and context.permissions.mode != "full_access":
+                    denied = context.permissions.store.lookup(ApprovalKind.EDIT, str(path))
+                    if denied is not None and denied.is_denied:
+                        raise PermissionError(denied.denial_message(scope=str(path)))
+                if scope:
+                    run_policy_checkpoint(scope, kind="path", path=str(path))
+            if root.exists():
+                raise FileExistsError(f"Managed environment already exists: {root}")
+
+        check_targets()
+        permissions = context.permissions
+        mode = getattr(permissions, "mode", None)
+        if permissions:
+            outcome = permissions.check_edit(
+                str(root), f"Prepare isolated Worker checkout with {len(files)} baseline files and runtime directories"
+            )
+            if not outcome.is_allowed:
+                raise PermissionError(outcome.denial_message(scope=str(root)))
+        with self._exclusive(root, context):
+            if getattr(permissions, "mode", None) != mode:
+                raise PermissionError("Permissions changed during Worker directory approval")
+            check_targets()
+            contents = {}
+            for dest, (source, digest) in files.items():
+                if not source.is_relative_to(repo) or self._path(context, source, "read") != source:
+                    raise PermissionError(f"Worker baseline path redirects elsewhere: {source}")
+                data = source.read_bytes()
+                if version(data) != digest:
+                    raise StaleFileError(f"Worker baseline changed during approval: {source}")
+                contents[dest] = data
+            if self._path(context, root, "write") != root:
+                raise StaleFileError(f"Managed environment target changed during preparation: {root}")
+            if scope:
+                scope.check_cancelled()
+                scope.record("directory/prepared", path=str(root), baseline_files=len(files))
+            root.mkdir(parents=True)
+            context.effect_state = "started"
+            for path in directories:
+                if path != root:
+                    if self._path(context, path, "write") != path:
+                        raise StaleFileError(f"Managed directory target changed during preparation: {path}")
+                    path.mkdir()
+            for path, data in contents.items():
+                if self._path(context, path, "write") != path:
+                    raise StaleFileError(f"Managed file target changed during preparation: {path}")
+                with path.open("xb") as stream:
+                    stream.write(data)
+            context.effect_state = "committed"
+            if scope:
+                scope.record("directory/committed", path=str(root), baseline_files=len(files))
+
 
 # One explicit process-owned service coordinates callers in different sessions.
 FILES = FileSystemService()

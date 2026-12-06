@@ -302,12 +302,19 @@ def _run(input_data: dict, context) -> ToolResult:
 
 run_command_tool = ToolDefinition(
     name="run_command",
-    description="Run a common development command from an allowlist.",
+    description=(
+        "Run a common development command from an allowlist with a literal argv array. For complex multiline "
+        "scripts, use a temporary script file or dedicated file tools instead of a long nested python -c string."
+    ),
     input_schema={
         "type": "object",
         "properties": {
             "command": {"type": "string"},
-            "args": {"type": "array"},
+            "args": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Literal argv elements, one string per argument. Omit outer shell quotes.",
+            },
             "cwd": {"type": "string"},
             "timeout": {"type": "integer", "minimum": 1, "maximum": COMMAND_TIMEOUT},
         },

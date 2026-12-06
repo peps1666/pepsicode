@@ -996,6 +996,9 @@ def _summarize_tool_input(tool_name: str, tool_input: Any) -> str:
             return f"read_file{path_part}{' ' + ' '.join(extras) if extras else ''}"
         if tool_name == "run_command":
             cmd = str(tool_input.get("command", "")).strip()
+            args = tool_input.get("args")
+            if isinstance(args, list):
+                cmd = " ".join([cmd, *(str(arg) for arg in args)]).strip()
             return f"run_command{' ' + _truncate_for_display(cmd, 120) if cmd else ''}"
         if path:
             return f"{tool_name}{path_part}"
@@ -3384,6 +3387,10 @@ def _handle_input(
         state.latest_usage = usage
         rerender()
 
+    def on_tool_event(event: str, data: dict) -> None:
+        if data.get("trace_id") and event in {"tool/call", "tool/result"}:
+            rerender()
+
     # Run agent turn in background thread to keep UI responsive
     agent_result: dict = {"messages": None}
     agent_thread_lock = threading.Lock()
@@ -3405,6 +3412,7 @@ def _handle_input(
                     on_token=on_token,
                     on_tool_start=on_tool_start,
                     on_tool_result=on_tool_result,
+                    on_tool_event=on_tool_event,
                     on_assistant_message=on_assistant_message,
                     on_error_message=on_error_message,
                     on_progress_message=on_progress_message,

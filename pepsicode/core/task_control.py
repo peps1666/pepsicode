@@ -189,14 +189,15 @@ def classify_intent(text):
     only = only or overview
     question = bool(
         re.search(
-            r"^(?:如何|怎么|为什么|解释|分析|审查|对比|what\b|why\b|how\b|explain\b|review\b|compare\b)",
+            r"^(?:如何|怎么|为什么|解释|分析|审查|对比|what\b|why\b|how\b|explain\b|review\b|compare\b)"
+            r"|(?:是什么|是什么意思|有什么区别|怎么画)[？?。\s]*$",
             normalized,
             re.I,
         )
     )
     action = bool(
         re.search(
-            r"实现|修复|修改|改一下|改一改|添加|新增|创建|生成|编写|部署|执行|运行|完成|帮我|帮忙|请把|做成|删除|迁移|重命名|\b(?:implement|fix|create|add|build|update|change|modify|edit|remove|delete|rename|migrate|deploy|execute|run|support)\b",
+            r"实现|修复|修改|改一下|改一改|添加|新增|创建|生成|编写|写(?:一个|个|一份)|^画|画(?:一个|个|一幅|幅|一张|张|一下)|换成|替换|改为|改成|移除|重构|优化|补充|部署|执行|运行|完成|帮我|帮忙|请把|做成|删除|迁移|重命名|\b(?:implement|fix|create|add|build|update|change|modify|edit|remove|delete|rename|migrate|deploy|execute|run|support)\b",
             text,
             re.I,
         )

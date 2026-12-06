@@ -17,7 +17,6 @@ from threading import Condition, Event, RLock
 
 from pepsicode.core import session as sessions
 from pepsicode.orchestration.coordinator import coordinator_turn
-from pepsicode.orchestration.reporting import worker_report_only
 from pepsicode.orchestration.store import (
     cancel_queued,
     claim_activation,
@@ -105,7 +104,6 @@ def _deliver_results(session, on_result, *, batch_reports=False):
         if (
             batch_reports
             and task["status"] == "active"
-            and worker_report_only(task)
             and all(event["kind"] == "result_ready" for event in pending)
             and any(
                 (item["task_id"], item["revision"]) == identity
@@ -465,10 +463,11 @@ def _schedule(
                             if claimed is None:
                                 failure = error
                                 break
+                            permission_denied = isinstance(error, PermissionError)
                             evidence = json.dumps(
                                 {
                                     "stage": "prepare",
-                                    "class": "environment",
+                                    "class": "permission" if permission_denied else "environment",
                                     "check": "prepare_owned",
                                     "output": str(error)[:1000],
                                 },
@@ -478,7 +477,7 @@ def _schedule(
                                 session,
                                 attempt_id=attempt_id,
                                 generation=generation,
-                                outcome="failed",
+                                outcome="blocked" if permission_denied else "failed",
                                 summary=evidence,
                             )
                             if settled:

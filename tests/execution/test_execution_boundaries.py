@@ -19,6 +19,7 @@ from pepsicode.llm.cost_tracker import CostTracker
 from pepsicode.permissions import PermissionManager
 from pepsicode.sandbox import ConfinedArgs, SandboxBackend
 from pepsicode.tooling import ToolContext, ToolDefinition, ToolRegistry, ToolResult
+from pepsicode.tools.delete_file import delete_file_tool
 from pepsicode.tools.docker_helper import docker_helper_tool
 from pepsicode.tools.edit_file import edit_file_tool
 from pepsicode.tools.multi_edit import multi_edit_tool
@@ -49,8 +50,9 @@ def test_managed_worker_cannot_start_persistent_process(tmp_path, monkeypatch):
         (edit_file_tool, {"path": "../outside.txt", "search": "original", "replace": "changed"}),
         (multi_edit_tool, {"changes": [{"file": "../outside.txt", "old": "original", "new": "changed"}]}),
         (notebook_edit_tool, {"path": "../outside.txt", "cells": [{"source": "changed"}]}),
+        (delete_file_tool, {"path": "../outside.txt"}),
     ],
-    ids=["write", "edit", "batch", "notebook"],
+    ids=["write", "edit", "batch", "notebook", "delete"],
 )
 def test_every_file_writer_refuses_external_path_even_on_direct_tool_call(tmp_path, tool, arguments):
     workspace = tmp_path / "workspace"
@@ -341,3 +343,52 @@ def test_tools_cannot_reintroduce_raw_effect_entrypoints():
             ):
                 violations.append(f"{path.name}:{node.lineno} {rendered}")
     assert not violations, violations
+
+
+@pytest.mark.parametrize("mode", ["ask", "plan", "read_only"])
+def test_delete_file_reviews_only_allowed_mutations_and_journals_result(tmp_path, mode):
+    target = tmp_path / "fixture.txt"
+    target.write_text("text to remove\n", encoding="utf-8")
+    prompts = []
+    permissions = PermissionManager(
+        str(tmp_path),
+        mode="ask" if mode == "plan" else mode,
+        prompt=lambda req: prompts.append(req) or {"decision": "allow_once"},
+    )
+    if mode == "plan":
+        target = Path(permissions.enter_plan_mode())
+        target.parent.mkdir(parents=True)
+        target.write_text("text to remove\n", encoding="utf-8")
+    journal = ExecutionJournal(tmp_path / "events.jsonl")
+    scope = ExecutionScope(str(tmp_path), permissions=permissions, journal=journal)
+    context = ToolContext(str(tmp_path), permissions=permissions, execution=scope)
+    try:
+        if mode != "ask":
+            with pytest.raises(PermissionError):
+                delete_file_tool.run({"path": str(target)}, context)
+            assert target.is_file() and not prompts and not journal.path.exists()
+            return
+        result = delete_file_tool.run({"path": target.name}, context)
+        assert result.ok and not target.exists()
+        assert len(prompts) == 1 and "-text to remove" in "\n".join(prompts[0]["details"])
+        assert '"file/prepared"' in journal.path.read_text(encoding="utf-8")
+        assert '"file/committed"' in journal.path.read_text(encoding="utf-8")
+    finally:
+        permissions.close()
+
+
+def test_delete_file_rechecks_contents_after_approval(tmp_path):
+    target = tmp_path / "fixture.txt"
+    target.write_text("before", encoding="utf-8")
+
+    def change_file(_):
+        target.write_text("changed during approval", encoding="utf-8")
+        return {"decision": "allow_once"}
+
+    permissions = PermissionManager(str(tmp_path), mode="ask", prompt=change_file)
+    try:
+        with pytest.raises(StaleFileError):
+            FILES.delete(ToolContext(str(tmp_path), permissions=permissions), target.name)
+        assert target.read_text(encoding="utf-8") == "changed during approval"
+    finally:
+        permissions.close()

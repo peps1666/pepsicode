@@ -34,6 +34,31 @@ def answer(**options):
     return [*options["messages"], {"role": "assistant", "content": "Done"}]
 
 
+def test_classify_can_define_acceptance_with_one_revision_update(session):
+    registry = ToolRegistry([task_state_tool])
+    with recording_session(session):
+        task = begin_task([{"role": "user", "content": "A small HTML page"}], {})
+        assert task["kind"] == "answer"
+        criterion = {"id": "page", "kind": "file_exists", "path": "index.html"}
+        result = registry.execute(
+            "task_state",
+            {
+                "action": "classify",
+                "task_id": task["id"],
+                "revision": task["revision"],
+                "reason": "User requested an artifact",
+                "kind": "change",
+                "criteria": [criterion],
+            },
+            ToolContext(session.workspace),
+        )
+    assert result.ok, result.output
+    changed = json.loads(result.output)
+    assert changed["kind"] == "change"
+    assert changed["revision"] == changed["criteria_revision"] == 2
+    assert changed["criteria"] == [criterion]
+
+
 @pytest.mark.parametrize("runner", [run_agent_turn, run_agent_turn_stream])
 def test_truncated_provider_response_cannot_dispatch_even_complete_tool_arguments(tmp_path, monkeypatch, runner):
     invoked = Mock(return_value=ToolResult(True, "changed"))

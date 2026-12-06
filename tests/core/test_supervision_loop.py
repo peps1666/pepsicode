@@ -27,6 +27,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -36,8 +37,16 @@ from pepsicode.core.agent_loop import run_agent_turn, run_agent_turn_stream
 from pepsicode.core.session_tree import recording_session
 from pepsicode.core.verification import run_verified_turn
 from pepsicode.execution.runtime import current_scope
+from pepsicode.orchestration import runtime as scheduler
 from pepsicode.permissions import PermissionManager
 from pepsicode.tooling import ToolRegistry
+from pepsicode.tools.delete_file import delete_file_tool
+from pepsicode.tools.execution_status import execution_status_tool
+from pepsicode.tools.file_tree import file_tree_tool
+from pepsicode.tools.grep_files import grep_files_tool
+from pepsicode.tools.list_files import list_files_tool
+from pepsicode.tools.read_context_artifact import read_context_artifact_tool
+from pepsicode.tools.read_file import read_file_tool
 from pepsicode.tools.run_command import run_command_tool
 from pepsicode.tools.task_state import task_state_tool
 from pepsicode.tools.write_file import write_file_tool
@@ -464,8 +473,6 @@ def test_empty_non_git_folder_runs_parallel_directory_workers_under_auto_mode(tm
 
 
 def test_non_git_directory_workers_integrate_deliver_and_detect_conflicts(tmp_path, monkeypatch):
-    from threading import Event
-
     from pepsicode.core.task_control import begin_task
     from pepsicode.execution.runtime import (
         ExecutionJournal,
@@ -488,7 +495,10 @@ def test_non_git_directory_workers_integrate_deliver_and_detect_conflicts(tmp_pa
     folder.mkdir()
     (folder / "base.txt").write_text("base\n", encoding="utf-8")
     session = sessions.create_new_session(str(folder))
-    permissions = PermissionManager(str(folder), mode="auto")
+    approvals = []
+    permissions = PermissionManager(
+        str(folder), mode="ask", prompt=lambda req: approvals.append(req) or {"decision": "allow_once"}
+    )
     journal = ExecutionJournal(execution_journal_dir(str(folder)) / "dir_integ.jsonl")
     scope = ExecutionScope(
         str(folder),
@@ -515,6 +525,8 @@ def test_non_git_directory_workers_integrate_deliver_and_detect_conflicts(tmp_pa
         )
         env1 = prepare_owned(session, w1["work_id"], scope=scope, isolation="workspace")
         env2 = prepare_owned(session, w2["work_id"], scope=scope, isolation="workspace")
+        assert len(approvals) == 2
+        assert all("Prepare isolated Worker checkout with 1 baseline files" in req["details"][-1] for req in approvals)
         assert env1["workspace_kind"] == "directory" and env2["workspace_kind"] == "directory"
         assert (Path(env1["worktree"]) / "base.txt").read_text(encoding="utf-8") == "base\n"
         assert claim_launch(session, generation="host") and claim_launch(session, generation="host")
@@ -551,6 +563,164 @@ def test_non_git_directory_workers_integrate_deliver_and_detect_conflicts(tmp_pa
         assert conflicted["state"] == "conflict"
         assert conflicted["conflicts"] and "shared.py" in conflicted["conflicts"][0]["files"]
     permissions.close()
+
+
+@pytest.mark.parametrize("deny", [False, True])
+def test_project_workers_settle_before_integration_or_block_on_prepare_denial(tmp_path, monkeypatch, deny):
+    state_home = tmp_path / "state"
+    monkeypatch.setattr(config, "PEPSI_CODE_DIR", state_home)
+    monkeypatch.setattr(sessions, "PEPSI_CODE_DIR", state_home)
+    monkeypatch.setattr(sessions, "SESSIONS_DIR", state_home / "sessions")
+    monkeypatch.setattr("pepsicode.approval.store.PEPSI_CODE_PERMISSIONS_PATH", tmp_path / "permissions.json")
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    (workspace / "baseline.txt").write_text("base", encoding="utf-8")
+    session = sessions.create_new_session(str(workspace))
+    permissions = PermissionManager(
+        str(workspace), mode="ask" if deny else "auto", prompt=lambda _: {"decision": "deny_once"}
+    )
+    first_settled = Event()
+    settlements = []
+    notifications = []
+    tool_events = []
+    original_settle = scheduler.settle_launch
+
+    def settle(current, *, attempt_id, generation, outcome, summary):
+        settled = original_settle(
+            current, attempt_id=attempt_id, generation=generation, outcome=outcome, summary=summary
+        )
+        if settled:
+            settlements.append(outcome)
+            first_settled.set()
+        return settled
+
+    monkeypatch.setattr(scheduler, "settle_launch", settle)
+
+    class Model:
+        tools = ToolRegistry([])
+
+        def next(self, messages):
+            results = result_map(messages)
+            if current_scope().parent_task_id:
+                name = messages[1]["content"]
+                if name == "beta":
+                    assert first_settled.wait(10), "first Worker never settled"
+                if "edit" not in results:
+                    return calls(("edit", "write_file", {"path": f"{name}.txt", "content": name}))
+                assert not results["edit"]["isError"]
+                return AgentStep(type="assistant", content=f"{name} implemented")
+            if "alpha" not in results:
+                assert all(
+                    self.tools.find(name)
+                    for name in ("read_file", "grep_files", "list_files", "file_tree", "read_context_artifact")
+                )
+                names = ("alpha",) if deny else ("alpha", "beta")
+                return calls(
+                    *(
+                        (
+                            name,
+                            "task_dispatch",
+                            {
+                                "work_key": name,
+                                "goal": name,
+                                "agent_type": "general",
+                                "deliverable": "project",
+                            },
+                        )
+                        for name in names
+                    )
+                )
+            assert not results["alpha"]["isError"]
+            events = orchestration_events(messages)
+            if not events:
+                return AgentStep(type="assistant", content="Waiting for Workers.")
+            assert self.tools.find("read_context_artifact")
+            assert self.tools.find("execution_status")
+            assert not self.tools.find("delete_file")
+            if deny:
+                if "retry" not in results:
+                    return calls(
+                        ("retry", "task_retry", {"attempt_id": json.loads(results["alpha"]["content"])["attempt_id"]})
+                    )
+                assert results["retry"]["isError"]
+                assert "cannot be retried automatically" in results["retry"]["content"]
+                return AgentStep(type="assistant", content="Worker preparation was denied.")
+            if "integration" not in results:
+                notifications.append(list(settlements))
+                assert notifications == [["result_ready", "result_ready"]]
+                ids = [json.loads(results[name]["content"])["work_id"] for name in ("alpha", "beta")]
+                return calls(("integration", "task_integrate", {"work_ids": ids}))
+            assert not results["integration"]["isError"], results["integration"]
+            integrated = json.loads(results["integration"]["content"])
+            assert integrated["state"] == "accepted", integrated
+            if "delivery" not in results:
+                return calls(("delivery", "task_deliver", {"integration_id": integrated["integration_id"]}))
+            assert not results["delivery"]["isError"]
+            return AgentStep(type="assistant", content="Both files delivered.")
+
+    monkeypatch.setattr("pepsicode.orchestration.interactive.MockModelAdapter", Model)
+    try:
+        with recording_session(session):
+            run_verified_turn(
+                runtime={
+                    "verificationCommands": [
+                        {
+                            "name": "check both files",
+                            "command": [
+                                sys.executable,
+                                "-c",
+                                "from pathlib import Path; assert all(Path(n+'.txt').read_text() == n for n in ('alpha','beta'))",
+                            ],
+                        }
+                    ],
+                    "orchestration": {
+                        "enabled": True,
+                        "workerIsolation": "workspace",
+                        "eventDebounceMs": 0,
+                        "eventMaxDelayMs": 0,
+                    },
+                },
+                runner=run_agent_turn,
+                model=Model(),
+                tools=ToolRegistry(
+                    [
+                        delete_file_tool,
+                        execution_status_tool,
+                        file_tree_tool,
+                        grep_files_tool,
+                        list_files_tool,
+                        read_context_artifact_tool,
+                        read_file_tool,
+                        write_file_tool,
+                    ]
+                ),
+                messages=[{"role": "user", "content": "Build the requested files with independent Workers."}],
+                cwd=session.workspace,
+                permissions=permissions,
+                acceptance=[
+                    {"id": name, "kind": "file_contains", "path": f"{name}.txt", "text": name}
+                    for name in ("alpha", "beta")
+                ],
+                on_tool_event=lambda name, data: tool_events.append((name, data)),
+            )
+    finally:
+        permissions.close()
+    work = session.task_control["orchestration"]["work"]
+    if deny:
+        assert settlements == ["blocked"]
+        assert len(work) == 1 and work[0]["outcome"] == "blocked"
+        assert json.loads(work[0]["summary"])["class"] == "permission"
+        assert not (workspace / ".pepsi-code" / "m2").exists()
+    else:
+        assert notifications == [["result_ready", "result_ready"]]
+        for name in ("alpha", "beta"):
+            assert (workspace / f"{name}.txt").read_text(encoding="utf-8") == name
+        worker_events = [(event, data) for event, data in tool_events if data.get("trace_id")]
+        for row in work:
+            assert [(event, data["tool"]) for event, data in worker_events if data["trace_id"] == row["trace_id"]] == [
+                ("tool/call", "write_file"),
+                ("tool/result", "write_file"),
+            ]
 
 
 def test_reports_only_accepts_worker_results_without_integrating(feature_project, monkeypatch):

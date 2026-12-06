@@ -83,7 +83,7 @@
 
 | 分类 | 工具 |
 | --- | --- |
-| 文件与代码 | `read_file`、`write_file`、`edit_file`、`modify_file`、`patch_file`、`multi_edit`、`notebook_edit`、`read_context_artifact` |
+| 文件与代码 | `read_file`、`write_file`、`edit_file`、`modify_file`、`patch_file`、`multi_edit`、`delete_file`、`notebook_edit`、`read_context_artifact` |
 | 搜索与浏览 | `grep_files`、`list_files`、`file_tree` |
 | 代码智能 | `code_intelligence`、`find_symbols`、`find_references`、`get_ast_info`、`rename_symbol`、`code_review` |
 | 执行与验证 | `run_command`、`run_with_debug`、`test_runner`、`governance_audit` |
@@ -96,6 +96,8 @@
 `web_search` 使用 Tavily，需在启动环境中设置 `TAVILY_API_KEY`；固定的基础搜索可在 Plan 和只读模式使用，并可能消耗 Tavily 额度。详细设置见[网页搜索](configuration.md#网页搜索)。
 
 写入类工具（`write_file`、`edit_file`、`modify_file`、`patch_file`、`multi_edit`）都会先给出 diff 再落盘，审批规则由当前权限模式决定。可用 `toolCoreTools` 配置按需加载时的初始工具。
+
+`grep_files` 支持在单个文件或目录中搜索。用 `delete_file` 删除工作区内的单个普通文件，审批时可查看删除预览。TUI 的 `run_command` 摘要会显示命令及参数。
 
 ## 子代理与后台任务
 

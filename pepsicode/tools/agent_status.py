@@ -69,7 +69,7 @@ def create_agent_status(manager):
 
     return ToolDefinition(
         name="agent_status",
-        description="List Agent assignments in this session or look up an exact trace ID. Results are paged.",
+        description="List Agent assignments in this session or look up an exact trace ID. Results are paged. records[].status describes the Agent trace. For integration and follow-up use orchestration_work.records[].state: a completed trace may still be starting, and only result_ready has settled successfully.",
         input_schema={
             "type": "object",
             "properties": {"trace_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},

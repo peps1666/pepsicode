@@ -36,7 +36,10 @@ def _ready_attempt(session, work_id, task):
     if (latest["task_id"], latest["revision"]) != (task["id"], task["revision"]):
         raise ValueError("Candidate belongs to another task revision")
     if latest.get("state") != "result_ready":
-        raise ValueError("Only a delivered (result_ready) attempt can become a candidate")
+        raise ValueError(
+            f"Work item {work_id} is in state {latest['state']!r}; "
+            "only a settled 'result_ready' attempt can become a candidate"
+        )
     environments = state.get("environments", {})
     environment = environments.get(work_id)
     if (

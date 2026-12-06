@@ -88,6 +88,7 @@ class WorkerExecutor:
     isolation: str = "shared"
     coordinator_reserve: int = 2
     worker_timeout: float = 300
+    on_tool_event: Callable[[str, dict], None] | None = None
 
     def is_read_only(self, item):
         # Explore is forced through the read-only allowlist by the Task tool.
@@ -182,6 +183,7 @@ class WorkerExecutor:
                                     "list_files",
                                     "grep_files",
                                     "write_file",
+                                    "delete_file",
                                     "edit_file",
                                     "multi_edit",
                                     "patch_file",
@@ -213,6 +215,7 @@ class WorkerExecutor:
                 model_factory=self.model_factory,
                 attempt=item,
                 worker_runner=worker_runner,
+                on_tool_event=self.on_tool_event,
             )
             with recording_session(session), bind_scope(scope):
                 result = tool.run(
