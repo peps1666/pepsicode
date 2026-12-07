@@ -79,7 +79,7 @@ def _build_request(method: str, url: str, headers: dict, body: Any, auth: dict |
 
 def _validate_response(response_text: str, expected_schema: dict | None = None) -> dict[str, Any]:
     """Validate response against expected schema."""
-    validation_result = {"valid": True, "errors": []}
+    validation_result: dict[str, Any] = {"valid": True, "errors": []}
 
     # Check if response is valid JSON
     try:

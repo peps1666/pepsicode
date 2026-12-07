@@ -42,7 +42,7 @@ def _discover_test_files(path: Path, pattern: str = "test_*.py") -> list[Path]:
 
 def _parse_pytest_output(output: str) -> dict[str, Any]:
     """Parse pytest output into structured format."""
-    results = {
+    results: dict[str, Any] = {
         "passed": 0,
         "failed": 0,
         "errors": 0,
@@ -106,7 +106,7 @@ def _parse_pytest_output(output: str) -> dict[str, Any]:
 
 def _parse_unittest_output(output: str) -> dict[str, Any]:
     """Parse unittest output into structured format."""
-    results = {
+    results: dict[str, Any] = {
         "passed": 0,
         "failed": 0,
         "errors": 0,

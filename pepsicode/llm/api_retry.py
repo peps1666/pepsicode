@@ -6,6 +6,7 @@ exponential backoff, and Retry-After header respect.
 
 from __future__ import annotations
 
+import logging
 import random
 import time
 from collections.abc import Callable
@@ -237,8 +238,8 @@ def raise_for_status(response: Any, error_class: type[HTTPError] = HTTPError) ->
             try:
                 body = response.read().decode("utf-8", errors="replace")
                 error_message = f"{status_code}: {body[:200]}"
-            except Exception:
-                pass
+            except Exception as error:
+                logging.getLogger(__name__).debug("API error body could not be read (%s)", type(error).__name__)
         elif hasattr(response, "text"):
             error_message = f"{status_code}: {response.text[:200]}"
 

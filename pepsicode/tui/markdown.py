@@ -48,7 +48,8 @@ def _inline_replace(m: re.Match) -> str:
         return f"{BOLD}{m.group(2)}{RESET}"
     if m.group(3) is not None:
         return f"{ITALIC}{m.group(3)}{RESET}"
-    return m.group(0)
+    matched: str = m.group(0)
+    return matched
 
 
 def _inline(text: str, resume: str = "") -> str:

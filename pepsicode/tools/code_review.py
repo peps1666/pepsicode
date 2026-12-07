@@ -116,8 +116,9 @@ def _check_long_functions(tree: ast.AST) -> list[dict[str, Any]]:
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             # Calculate function length
-            if hasattr(node, "end_lineno") and hasattr(node, "lineno"):
-                length = node.end_lineno - node.lineno
+            end_lineno = node.end_lineno
+            if end_lineno is not None:
+                length = end_lineno - node.lineno
                 if length > 50:
                     issues.append(
                         {

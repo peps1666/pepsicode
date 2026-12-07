@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
+import logging
 import os
 import subprocess
 import threading
@@ -105,6 +107,11 @@ def _timeouts(config: dict[str, Any]) -> McpTimeouts:
 
 @runtime_checkable
 class McpClient(Protocol):
+    server_name: str
+
+    @property
+    def protocol(self) -> JsonRpcProtocol | None: ...
+
     """MCP 客户端统一接口，stdio 和 HTTP 传输都实现此协议。"""
 
     def start(self) -> None: ...
@@ -815,8 +822,8 @@ class HttpMcpClient:
             token = tokens.get(self.server_name)
             if token:
                 self._headers["Authorization"] = f"Bearer {token}"
-        except Exception:
-            pass
+        except (OSError, ValueError) as error:
+            logging.getLogger(__name__).debug("MCP token loading failed (%s)", type(error).__name__)
 
         # 合并用户自定义 headers（支持 $ENV_VAR 插值）
         for key, value in self.config.get("headers", {}).items():
@@ -887,8 +894,8 @@ class HttpMcpClient:
             error_body = ""
             try:
                 error_body = e.read().decode("utf-8", errors="replace")
-            except Exception:
-                pass
+            except (OSError, http.client.HTTPException) as error:
+                logging.getLogger(__name__).debug("MCP HTTP error body could not be read (%s)", type(error).__name__)
             raise RuntimeError(
                 f"MCP {self.server_name}: HTTP {e.code} {e.reason}" + (f"\n{error_body}" if error_body else "")
             ) from e
@@ -941,8 +948,8 @@ class HttpMcpClient:
         req = urllib.request.Request(self.url, data=body, headers=self._request_headers(), method="POST")
         try:
             urllib.request.urlopen(req, timeout=self.timeouts.list).read()
-        except Exception:
-            pass  # 通知不需要处理响应
+        except (OSError, http.client.HTTPException) as error:
+            logging.getLogger(__name__).debug("MCP notification delivery failed (%s)", type(error).__name__)
 
     def list_tools(self) -> list[dict[str, Any]]:
         return _list_paged(
@@ -994,8 +1001,8 @@ class HttpMcpClient:
         req = urllib.request.Request(self.url, headers=self._request_headers(), method="DELETE")
         try:
             urllib.request.urlopen(req, timeout=self.timeouts.list).read()
-        except Exception:
-            pass  # 服务器可能不支持 DELETE；断开本身不应报错
+        except (OSError, http.client.HTTPException) as error:
+            logging.getLogger(__name__).debug("MCP HTTP session cleanup failed (%s)", type(error).__name__)
         finally:
             self._session_id = None
 
@@ -1047,8 +1054,8 @@ def _probe_mcp_server(server_name: str, config: dict[str, Any], cwd: str) -> _Mc
         if client is not None:
             try:
                 client.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as close_error:
+                logging.getLogger(__name__).debug("MCP probe cleanup failed (%s)", type(close_error).__name__)
         return _McpProbe(name=server_name, config=config, status="error", error=str(error))
 
 
@@ -1209,8 +1216,10 @@ def create_mcp_backed_tools(*, cwd: str, mcp_servers: dict[str, dict[str, Any]])
         for client in clients:
             try:
                 client.close()
-            except Exception:
-                pass
+            except Exception as error:
+                logging.getLogger(__name__).debug(
+                    "MCP client cleanup after registry failure failed (%s)", type(error).__name__
+                )
         raise
 
     # --- Phase 2: create meta-tools for resources and prompts ---
@@ -1318,8 +1327,15 @@ def create_mcp_backed_tools(*, cwd: str, mcp_servers: dict[str, dict[str, Any]])
             )
         )
 
+    def dispose() -> list[None]:
+        results: list[None] = []
+        for client in clients:
+            client.close()
+            results.append(None)
+        return results
+
     return {
         "tools": tools,
         "servers": servers,
-        "dispose": lambda: [client.close() for client in clients],
+        "dispose": dispose,
     }

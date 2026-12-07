@@ -52,7 +52,9 @@ def _extract_symbols_from_file(file_path: Path) -> list[dict[str, Any]]:
         lineno = getattr(node, "lineno", 0)
 
         # Get docstring if exists
-        docstring = ast.get_docstring(node)
+        docstring = (
+            ast.get_docstring(node) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else None
+        )
         docstring_preview = docstring[:100] if docstring else ""
 
         # Get arguments for functions

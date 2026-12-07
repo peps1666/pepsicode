@@ -167,9 +167,9 @@ class PermissionManager:
         self.process_sandbox_mode = SandboxMode(process_sandbox_mode)
         self._operation_paths = ContextVar(f"permission_paths_{id(self)}", default=None)
         self._process_lock = threading.RLock()
-        self._processes = set()
+        self._processes: set[Any] = set()
         self.store = ApprovalStore(workspace_root)
-        self._task_command_grants = set()
+        self._task_command_grants: set[str] = set()
         self.approval_metrics = {"requests": 0, "decisions": 0, "wait_seconds": 0.0}
         self._approval_metrics_lock = threading.Lock()
         self._approval_prompt_lock = threading.Lock()
@@ -298,7 +298,7 @@ class PermissionManager:
 
         return os.path.normcase(_normalize_path(target_path)) == os.path.normcase(_normalize_path(self.plan_file_path))
 
-    def ensure_tool_allowed(self, tool: Any, parsed: Any) -> None:
+    def ensure_tool_allowed(self, tool: Any, parsed: Any) -> ApprovalOutcome | None:
         """Enforce read-only boundaries before requesting tool approval."""
         from pepsicode.tooling import ToolCapability
 
@@ -306,13 +306,13 @@ class PermissionManager:
         is_read_only = bool(getattr(tool, "is_read_only", False))
 
         if tool_name == "agent_report" and ToolCapability.SESSION_METADATA in tool.capabilities:
-            return
+            return None
 
         if self.mode == PermissionMode.READ_ONLY and not is_read_only:
             if tool_name == "ask_user":
-                return
+                return None
             if tool_name == "task" and isinstance(parsed, dict) and not tool.modifies_workspace(parsed):
-                return
+                return None
             raise RuntimeError(f"Read-only mode denied tool '{tool_name}'. Switch to auto to make changes.")
 
         # Reject Plan-disallowed tools before requesting approval for them.
@@ -326,21 +326,21 @@ class PermissionManager:
             return outcome
 
         if not self.is_plan_mode:
-            return
+            return None
 
         if tool_name in _PLAN_CONTROL_TOOLS:
             if tool_name == "task" and isinstance(parsed, dict):
                 if tool.modifies_workspace(parsed):
                     raise RuntimeError("Plan mode only allows read-only sub-agents")
-            return
+            return None
 
         if is_read_only:
-            return
+            return None
 
         if tool_name in _PLAN_FILE_WRITE_TOOLS and isinstance(parsed, dict):
             target = str(parsed.get("path") or parsed.get("file_path") or "")
             if self._is_exact_plan_file(target):
-                return
+                return None
 
         raise RuntimeError(
             f"Plan mode denied tool '{tool_name}'. Only read-only tools, explore/plan sub-agents, "
@@ -469,7 +469,7 @@ class PermissionManager:
     def clear_task_grants(self):
         self._task_command_grants.clear()
 
-    def _request_approval(self, request):
+    def _request_approval(self, request: ApprovalRequest) -> ApprovalOutcome:
         from dataclasses import replace
 
         from pepsicode.execution.runtime import current_scope, current_tool_context

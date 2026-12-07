@@ -18,14 +18,27 @@ from pepsicode.orchestration import external_delivery
 from pepsicode.orchestration.candidate import record_candidate
 from pepsicode.orchestration.external_delivery import DeliveryError, deliver_integration
 from pepsicode.orchestration.integration import integrate_candidates, run_integration_acceptance
-from tests.core.test_m4_delivery import make_project, settle  # noqa: F401 — fixture helper reuse
+from tests.core.test_m4_delivery import make_project
+
+pytestmark = pytest.mark.slow
 
 
 @pytest.fixture
-def accepted_integration(tmp_path, monkeypatch):
+def accepted_integration(tmp_path, monkeypatch, git_repository):
     yield from make_project(
-        tmp_path,
+        tmp_path / "repo",
         monkeypatch,
+        git_repository,
+        {"first": {"target.txt": "one"}},
+    )
+
+
+@pytest.fixture
+def multi_candidate_delivery(tmp_path, monkeypatch, git_repository):
+    yield from make_project(
+        tmp_path / "repo",
+        monkeypatch,
+        git_repository,
         {"first": {"target.txt": "one"}, "second": {"feature.txt": "feature-two"}},
     )
 
@@ -323,11 +336,10 @@ def test_lost_pr_response_does_not_repeat_post(accepted_integration, monkeypatch
 
 
 def test_delivery_target_gates_parent_task_completion_and_routes_ci_review_and_token_rotation(
-    accepted_integration, monkeypatch, tmp_path
+    multi_candidate_delivery, monkeypatch, tmp_path
 ):
     import json
     import threading
-    import time
 
     import websockets
     from websockets.sync.client import connect as ws_connect
@@ -341,7 +353,7 @@ def test_delivery_target_gates_parent_task_completion_and_routes_ci_review_and_t
     from pepsicode.service.connectors.github import GitHubConnector
     from pepsicode.service.host import ServiceHost
 
-    data, scope, _sha, manifests = accepted_integration
+    data, scope, _sha, manifests = multi_candidate_delivery
     record = _accept(monkeypatch, data, scope, manifests)
     integration_id = record["integration_id"]
     head = record["head_sha"]
@@ -470,6 +482,7 @@ def test_delivery_target_gates_parent_task_completion_and_routes_ci_review_and_t
     loop = asyncio.new_event_loop()
     stop_event = asyncio.Event()
     port_box = {}
+    ready = threading.Event()
 
     def run_ws():
         asyncio.set_event_loop(loop)
@@ -479,15 +492,14 @@ def test_delivery_target_gates_parent_task_completion_and_routes_ci_review_and_t
                 port = ws_srv.sockets[0].getsockname()[1]
                 host.port = port
                 port_box["port"] = port
+                ready.set()
                 await stop_event.wait()
 
         loop.run_until_complete(serve())
 
     thread = threading.Thread(target=run_ws, daemon=True)
     thread.start()
-    deadline = time.monotonic() + 10
-    while "port" not in port_box and time.monotonic() < deadline:
-        time.sleep(0.02)
+    assert ready.wait(10), "loopback service did not start"
     assert "port" in port_box
     url = f"ws://127.0.0.1:{port_box['port']}"
 

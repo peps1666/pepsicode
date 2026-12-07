@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import tempfile
@@ -40,7 +41,8 @@ def project_mcp_path(cwd: str | Path | None = None) -> Path:
 def _read_json_file(file_path: Path) -> dict[str, Any]:
     if not file_path.exists():
         return {}
-    return json.loads(file_path.read_text(encoding="utf-8"))
+    data: dict[str, Any] = json.loads(file_path.read_text(encoding="utf-8"))
+    return data
 
 
 def read_settings_file(file_path: Path) -> dict[str, Any]:
@@ -518,7 +520,7 @@ def format_config_diagnostic(cwd: str | Path | None = None) -> str:
         )
         lines.append(f"  Auth: {auth_method}")
         lines.append(f"  MCP Servers: {len(config.get('mcpServers', {}))}")
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError, RuntimeError) as error:
+        logging.getLogger(__name__).debug("Configuration summary unavailable (%s)", type(error).__name__)
 
     return "\n".join(lines)

@@ -280,7 +280,7 @@ def evaluate(
     records = []
     connection = {key: value for key, value in (runtime or {}).items() if key in CONNECTION_KEYS}
     for planned in cohort:
-        case = SMOKE if mode == "smoke" else CASES[planned["case"]]
+        case = SMOKE if mode == "smoke" else CASES[str(planned["case"])]
         run_dir = output / f"{case.id}-{planned['run']:03d}"
         run_dir.mkdir()
         workspace = run_dir / "workspace"
@@ -330,12 +330,12 @@ def evaluate(
                 if process["status"] == "timeout":
                     record.update(status="timeout", failure_reason="timeout", success=False)
                     break
-                result_path = Path(payload["result_path"])
+                result_path = Path(str(payload["result_path"]))
                 if (
                     phase == "prepare"
                     and case.scenario == "interrupted"
                     and process["exit_code"] == 75
-                    and Path(payload["checkpoint_ready"]).is_file()
+                    and Path(str(payload["checkpoint_ready"])).is_file()
                 ):
                     record["checkpoint_process_interrupted"] = True
                     continue

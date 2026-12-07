@@ -151,7 +151,8 @@ def test_desktop_resume_restores_pending_verification(workspace):
     asyncio.run(scenario())
 
 
-def test_resume_rechecks_delivered_head_sha_and_missing_checkout(tmp_path, monkeypatch):
+@pytest.mark.slow
+def test_resume_rechecks_delivered_head_sha_and_missing_checkout(tmp_path, monkeypatch, git_repository):
     import shutil
     import subprocess
 
@@ -167,18 +168,15 @@ def test_resume_rechecks_delivered_head_sha_and_missing_checkout(tmp_path, monke
     monkeypatch.setattr(sessions, "SESSIONS_DIR", config.PEPSI_CODE_DIR / "sessions")
 
     repo = tmp_path / "repo"
-    repo.mkdir()
 
     def git(cwd, *args):
         return subprocess.run(
             ["git", *args], cwd=cwd, check=True, capture_output=True, text=True, timeout=15
         ).stdout.strip()
 
-    git(repo, "init")
-    (repo / "app.txt").write_text("v1\n", encoding="utf-8")
-    git(repo, "add", "app.txt")
-    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "Delivered")
-    delivered_sha = git(repo, "rev-parse", "HEAD")
+    delivered_sha = git_repository(
+        repo, {"app.txt": "v1\n"}, message="Delivered", name="Test", email="test@example.invalid"
+    )
 
     criteria = [{"id": "c1", "kind": "file_exists", "path": "app.txt"}]
     ws_digest = workspace_state(str(repo), include_paths=["app.txt"])["digest"]

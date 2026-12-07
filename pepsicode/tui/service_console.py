@@ -118,8 +118,8 @@ class ServiceConnection:
         if isinstance(response, Exception):
             raise response
         if "error" in response:
-            error = response.get("error")
-            message = error.get("message") if isinstance(error, dict) else str(error)
+            response_error = response.get("error")
+            message = response_error.get("message") if isinstance(response_error, dict) else str(response_error)
             raise ServiceRequestError(message or f"{method} failed")
         result = response.get("result")
         return result if isinstance(result, dict) else {}
@@ -130,8 +130,8 @@ class ServiceConnection:
         self._closed.set()
         try:
             self._ws.close()
-        except Exception:  # noqa: BLE001 — closing a broken socket is best effort
-            pass
+        except Exception as error:
+            logger.debug("Service WebSocket cleanup failed (%s)", type(error).__name__)
         self._reader.join(timeout=5)
 
     # -- internals ---------------------------------------------------------
@@ -169,7 +169,8 @@ class ServiceConnection:
         kind = frame.get("kind")
         if kind == "response":
             with self._lock:
-                waiter = self._pending.pop(frame.get("id"), None)
+                response_id = frame.get("id")
+                waiter = self._pending.pop(response_id, None) if isinstance(response_id, int) else None
             if waiter is not None:
                 waiter.put(frame)
             return

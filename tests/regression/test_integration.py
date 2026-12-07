@@ -686,6 +686,7 @@ class TestConfigIntegration:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(
     not os.environ.get("ANTHROPIC_API_KEY"),
     reason="ANTHROPIC_API_KEY not set 鈥?skipping live API test",

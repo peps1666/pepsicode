@@ -465,6 +465,7 @@ def test_live_worker_stop_reason_is_preserved(tmp_path, scenario):
     assert row["end_reason"]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("timeout", [False, True])
 def test_worker_command_outcomes_reach_trace_and_recovery(tmp_path, timeout):
     import sys

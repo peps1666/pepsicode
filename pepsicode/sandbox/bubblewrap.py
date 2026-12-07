@@ -19,7 +19,7 @@ class BubblewrapBackend(SandboxBackend):
 
     def confine(self, argv: list[str], policy: SandboxPolicy) -> ConfinedArgs:
         workspace = str(Path(policy.workspace_root).resolve())
-        mounts = []
+        mounts: list[str] = []
         for directory in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/libexec", "/bin", "/lib", "/lib64"):
             if Path(directory).is_symlink():
                 mounts.extend(("--symlink", str(Path(directory).resolve()), directory))

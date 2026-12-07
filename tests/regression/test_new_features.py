@@ -201,9 +201,11 @@ def test_retry_with_backoff_retryable_error():
             raise HTTPError("Service unavailable", 503)
         return "ok"
 
-    result = retry_with_backoff(failing_func, max_retries=3, base_backoff=0.01)
+    with patch("pepsicode.llm.api_retry.time") as clock:
+        result = retry_with_backoff(failing_func, max_retries=3, base_backoff=0.01)
     assert result == "ok"
     assert call_count == 3
+    assert clock.sleep.call_count == 2
 
 
 def test_retry_with_backoff_non_retryable():
@@ -224,8 +226,9 @@ def test_retry_exhausted():
     def always_fail():
         raise HTTPError("Server error", 500)
 
-    with pytest.raises(APIRetryExhaustedError):
+    with patch("pepsicode.llm.api_retry.time") as clock, pytest.raises(APIRetryExhaustedError):
         retry_with_backoff(always_fail, max_retries=2, base_backoff=0.01)
+    assert clock.sleep.call_count == 2
 
 
 def test_is_retryable_error():

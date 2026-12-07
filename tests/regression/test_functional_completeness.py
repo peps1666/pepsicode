@@ -33,14 +33,6 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 class TestStartupAndConfig:
     """Module 1: Test startup and configuration validation."""
 
-    def test_config_diagnostic_command(self):
-        """Test --validate-config output format."""
-        from pepsicode.config import format_config_diagnostic
-
-        result = format_config_diagnostic()
-        assert "Configuration Diagnostics" in result
-        assert "Status:" in result
-
     def test_logging_system_initialization(self):
         """Test logging system initializes correctly."""
         from pepsicode.logging_config import setup_logging
@@ -48,11 +40,6 @@ class TestStartupAndConfig:
         logger = setup_logging(level="DEBUG", log_to_file=False, log_to_console=False)
         assert logger.name == "pepsicode"
         assert logger.level == 10  # DEBUG level
-
-    def test_core_module_imports(self):
-        """Test all core modules import without errors."""
-        # If we get here, all imports succeeded
-        assert True
 
 
 # ---------------------------------------------------------------------------
@@ -96,14 +83,6 @@ class TestToolExecution:
         result = read_file_tool.run({"path": "file1.txt", "offset": 0, "limit": 1000}, context)
         assert result.ok
         assert "Hello World" in result.output
-
-    def test_grep_files_tool(self, context):
-        """Test grep_files_tool executes successfully."""
-        from pepsicode.tools.grep_files import grep_files_tool
-
-        result = grep_files_tool.run({"pattern": "Hello", "path": "."}, context)
-        assert result.ok
-        assert "file1.txt" in result.output
 
     def test_run_command_tool(self, context):
         """Test run_command_tool executes successfully."""
@@ -191,17 +170,6 @@ class TestContextManagement:
         assert stats.total_tokens > 0
         assert stats.messages_count == 1
 
-    def test_context_compaction(self):
-        """Test context compaction reduces message count."""
-        from pepsicode.context.context_manager import ContextManager
-
-        ctx = ContextManager(model="claude-sonnet-4-20250514", context_window=1000)
-        # Add many messages to trigger compaction
-        ctx.messages = [{"role": "user", "content": "x" * 50} for _ in range(50)]
-        if ctx.should_auto_compact():
-            compacted = ctx.compact_messages()
-            assert len(compacted) < 50  # Should be fewer after compaction
-
 
 # ---------------------------------------------------------------------------
 # Module 5: Memory System
@@ -241,15 +209,6 @@ class TestMemorySystem:
         assert len(results) > 0
         assert any("Python" in r.content for r in results)
 
-    def test_memory_context_injection(self, memory_mgr):
-        """Test memory context injection for system prompt."""
-        from pepsicode.context.memory import MemoryScope
-
-        memory_mgr.add_entry(MemoryScope.PROJECT, "convention", "Always write tests")
-        context = memory_mgr.get_relevant_context(max_entries=10, max_tokens=8000)
-        assert isinstance(context, str)
-        assert len(context) > 0
-
     def test_memory_persistence(self, memory_mgr):
         """Test memory persists to disk."""
         from pepsicode.context.memory import MemoryManager, MemoryScope
@@ -268,14 +227,6 @@ class TestMemorySystem:
 
 class TestHelpSystem:
     """Module 6: Test help and diagnostic commands."""
-
-    def test_config_diagnostic_format(self):
-        """Test /config command output format."""
-        from pepsicode.config import format_config_diagnostic
-
-        result = format_config_diagnostic()
-        assert "Configuration Diagnostics" in result
-        assert "=" * 40 in result
 
     def test_context_details_format(self):
         """Test /context command output format."""

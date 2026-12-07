@@ -70,7 +70,7 @@ class ApprovalRequest:
 
     def to_payload(self) -> dict[str, Any]:
         """Convert to the wire payload consumed by the client."""
-        payload = {
+        payload: dict[str, Any] = {
             "kind": self.kind.value,
             "summary": self.summary,
             "details": list(self.details),

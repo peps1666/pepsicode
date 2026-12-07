@@ -42,17 +42,8 @@ from pepsicode.types import AgentStep
 
 
 @pytest.fixture
-def project(tmp_path, monkeypatch):
-    def git(*args):
-        return subprocess.run(
-            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True, timeout=15
-        ).stdout.strip()
-
-    git("init")
-    (tmp_path / "target.txt").write_text("committed", encoding="utf-8")
-    git("add", "target.txt")
-    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Fixture baseline")
-    sha = git("rev-parse", "HEAD")
+def project(tmp_path, monkeypatch, git_repository):
+    sha = git_repository(tmp_path, {"target.txt": "committed"})
     (tmp_path / "target.txt").write_text("dirty main", encoding="utf-8")
     (tmp_path / ".env").write_text("UNTRACKED_TEST_VALUE=fixture", encoding="utf-8")
     monkeypatch.setattr(config, "PEPSI_CODE_DIR", tmp_path / "state")
@@ -81,6 +72,7 @@ def project(tmp_path, monkeypatch):
         permissions.close()
 
 
+@pytest.mark.slow
 def test_worktrees_have_distinct_checkouts_and_keep_dirty_main(project):
     data, scope, sha, items = project
     manifests = [prepare_environment(data.session_id, item["work_id"], scope=scope, base_sha=sha) for item in items]
@@ -134,6 +126,7 @@ def test_hardened_is_rejected_before_git(project, monkeypatch):
         prepare_environment(data.session_id, items[0]["work_id"], scope=scope, base_sha=sha, isolation="hardened")
 
 
+@pytest.mark.slow
 def test_scheduler_prepares_workspace_before_launch(project):
     from threading import Event
 
@@ -155,6 +148,7 @@ def test_scheduler_prepares_workspace_before_launch(project):
     assert saved["environments"].keys() == {item["work_id"] for item in items}
 
 
+@pytest.mark.slow
 def test_failed_checkout_is_retained_and_not_replayed(project, monkeypatch):
     from pepsicode.orchestration import environment
 
@@ -184,6 +178,7 @@ def test_failed_checkout_is_retained_and_not_replayed(project, monkeypatch):
     assert len(launches) == 1
 
 
+@pytest.mark.slow
 def test_preparation_refuses_an_existing_branch(project):
     data, scope, sha, items = project
     work_id = items[0]["work_id"]
@@ -198,6 +193,7 @@ def test_preparation_refuses_an_existing_branch(project):
     assert not (Path(data.workspace) / ".pepsi-code" / "m2" / work_id).exists()
 
 
+@pytest.mark.slow
 def test_prepared_workers_run_model_and_tool_rounds_in_independent_processes(project, monkeypatch):
     data, scope, sha, items = project
     manifests = [prepare_environment(data.session_id, item["work_id"], scope=scope, base_sha=sha) for item in items]
@@ -272,6 +268,7 @@ def test_prepared_workers_run_model_and_tool_rounds_in_independent_processes(pro
     assert (Path(data.workspace) / "target.txt").read_text(encoding="utf-8") == "dirty main"
 
 
+@pytest.mark.slow
 def test_prepared_process_keeps_provider_request_and_accounting_in_host(project, monkeypatch):
     data, scope, sha, items = project
     prepare_environment(data.session_id, items[0]["work_id"], scope=scope, base_sha=sha)
@@ -309,6 +306,7 @@ def test_prepared_process_keeps_provider_request_and_accounting_in_host(project,
     assert "fixture-secret" not in scope.journal.path.read_text(encoding="utf-8")
 
 
+@pytest.mark.slow
 def test_crashed_prepared_worker_leaves_sibling_and_checkout_available(project, monkeypatch):
     from pepsicode.orchestration import process_worker
 
@@ -341,6 +339,7 @@ def test_crashed_prepared_worker_leaves_sibling_and_checkout_available(project, 
     assert all(Path(row["worktree"]).is_dir() for row in manifests)
 
 
+@pytest.mark.slow
 def test_known_prepare_failure_delivers_event_and_keeps_sibling_running(project):
     from pepsicode.core.task_control import edit_control
 
@@ -382,6 +381,7 @@ def test_known_prepare_failure_delivers_event_and_keeps_sibling_running(project)
     assert not scope.has_unknown
 
 
+@pytest.mark.slow
 def test_unknown_prepare_failure_preserves_state_and_blocks_scheduling(project, monkeypatch):
     from pepsicode.orchestration import environment as env_mod
 
@@ -414,6 +414,7 @@ def test_unknown_prepare_failure_preserves_state_and_blocks_scheduling(project, 
     assert saved.task_control["orchestration"]["work"][1]["state"] == "queued"
 
 
+@pytest.mark.slow
 def test_retry_checkout_verifies_commit_attribution(project):
     data, scope, sha, items = project
     item = items[0]
@@ -456,6 +457,7 @@ def test_retry_checkout_verifies_commit_attribution(project):
         prepare_environment(data.session_id, item["work_id"], scope=scope, base_sha=sha)
 
 
+@pytest.mark.slow
 def test_worker_environment_retention_and_pruning(project, monkeypatch):
     from pepsicode.orchestration.candidate import record_candidate, validate_candidate
     from pepsicode.orchestration.external_delivery import deliver_integration
@@ -574,6 +576,7 @@ def test_worker_environment_retention_and_pruning(project, monkeypatch):
     )
 
 
+@pytest.mark.slow
 def test_environment_manifest_ports_lockfiles_cache_lock_and_resource_limits(project, monkeypatch):
     from threading import Event
 

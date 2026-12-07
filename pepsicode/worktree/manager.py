@@ -55,7 +55,7 @@ class WorktreeManager:
         from pepsicode.subprocess_utils import hide_window_kwargs
 
         env = {**os.environ, **GIT_ENV}
-        return process_service.run(
+        result: subprocess.CompletedProcess[str] = process_service.run(
             ["git"] + args,
             cwd=cwd or self.repo_root,
             capture_output=True,
@@ -65,6 +65,7 @@ class WorktreeManager:
             stdin=subprocess.DEVNULL,
             env=env,
         )
+        return result
 
     # ------------------------------------------------------------------
     # 快速恢复:直接从文件系统读取 HEAD SHA,无需启动 git 子进程

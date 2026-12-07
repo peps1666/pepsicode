@@ -7,7 +7,6 @@ These tests create a real ( disposable ) git repository under pytest's
 from __future__ import annotations
 
 import os
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -25,28 +24,17 @@ from pepsicode.worktree.slug import flatten_slug, validate_slug
 # ---------------------------------------------------------------------------
 
 
-def _run(args: list[str], cwd: str) -> subprocess.CompletedProcess:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""}
-    return subprocess.run(
-        ["git"] + args,
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-
-
 @pytest.fixture
-def git_repo(tmp_path: Path) -> Path:
-    """Create a real git repo with one commit on the default branch."""
+def git_repo(tmp_path: Path, git_repository) -> Path:
     repo = tmp_path / "repo"
-    repo.mkdir()
-    _run(["init", "-b", "main"], str(repo))
-    _run(["config", "user.email", "test@example.com"], str(repo))
-    _run(["config", "user.name", "Test"], str(repo))
-    (repo / "README.md").write_text("hello\n", encoding="utf-8")
-    _run(["add", "."], str(repo))
-    _run(["commit", "-m", "initial"], str(repo))
+    git_repository(
+        repo,
+        {"README.md": "hello\n"},
+        message="initial",
+        name="Test",
+        email="test@example.com",
+        configure_author=True,
+    )
     return repo
 
 
@@ -87,6 +75,7 @@ def test_flatten_slug_replaces_slashes() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_create_worktree_succeeds(git_repo: Path) -> None:
     mgr = WorktreeManager(repo_root=str(git_repo))
     wt = mgr.create("test-feature")
@@ -98,6 +87,7 @@ def test_create_worktree_succeeds(git_repo: Path) -> None:
     assert wt.branch == "worktree-test-feature"
 
 
+@pytest.mark.slow
 def test_create_worktree_validates_name(git_repo: Path) -> None:
     mgr = WorktreeManager(repo_root=str(git_repo))
     with pytest.raises(WorktreeError, match="cannot be empty"):
@@ -106,6 +96,7 @@ def test_create_worktree_validates_name(git_repo: Path) -> None:
         mgr.create("bad name!")
 
 
+@pytest.mark.slow
 def test_create_worktree_rejects_duplicate(git_repo: Path) -> None:
     mgr = WorktreeManager(repo_root=str(git_repo))
     mgr.create("dup")
@@ -113,6 +104,7 @@ def test_create_worktree_rejects_duplicate(git_repo: Path) -> None:
         mgr.create("dup")
 
 
+@pytest.mark.slow
 def test_create_worktree_fast_recovery(git_repo: Path) -> None:
     """A fresh manager should pick up a worktree left on disk by a previous run."""
     mgr1 = WorktreeManager(repo_root=str(git_repo))
@@ -125,6 +117,7 @@ def test_create_worktree_fast_recovery(git_repo: Path) -> None:
     assert os.path.isdir(wt2.path)
 
 
+@pytest.mark.slow
 def test_enter_persists_session(git_repo: Path) -> None:
     mgr = WorktreeManager(repo_root=str(git_repo))
     mgr.create("session-test")
@@ -141,6 +134,7 @@ def test_enter_persists_session(git_repo: Path) -> None:
     assert loaded.worktree_name == "session-test"
 
 
+@pytest.mark.slow
 def test_exit_keep_keeps_worktree_on_disk(git_repo: Path) -> None:
     mgr = WorktreeManager(repo_root=str(git_repo))
     mgr.create("keep-me")
@@ -154,6 +148,7 @@ def test_exit_keep_keeps_worktree_on_disk(git_repo: Path) -> None:
     assert mgr.current_session is None
 
 
+@pytest.mark.slow
 def test_exit_remove_deletes_worktree(git_repo: Path) -> None:
     mgr = WorktreeManager(repo_root=str(git_repo))
     wt = mgr.create("delete-me")
@@ -164,6 +159,7 @@ def test_exit_remove_deletes_worktree(git_repo: Path) -> None:
     assert "delete-me" not in mgr.active
 
 
+@pytest.mark.slow
 def test_exit_remove_refuses_dirty_worktree(git_repo: Path) -> None:
     mgr = WorktreeManager(repo_root=str(git_repo))
     wt = mgr.create("dirty")
@@ -174,6 +170,7 @@ def test_exit_remove_refuses_dirty_worktree(git_repo: Path) -> None:
         mgr.exit("dirty", action="remove")
 
 
+@pytest.mark.slow
 def test_exit_remove_force_discards_dirty(git_repo: Path) -> None:
     mgr = WorktreeManager(repo_root=str(git_repo))
     wt = mgr.create("force-dirty")
@@ -184,6 +181,7 @@ def test_exit_remove_force_discards_dirty(git_repo: Path) -> None:
     assert not os.path.isdir(wt.path)
 
 
+@pytest.mark.slow
 def test_list_worktrees(git_repo: Path) -> None:
     mgr = WorktreeManager(repo_root=str(git_repo))
     mgr.create("a")
@@ -192,6 +190,7 @@ def test_list_worktrees(git_repo: Path) -> None:
     assert names == {"a", "b"}
 
 
+@pytest.mark.slow
 def test_status_returns_serializable_dict(git_repo: Path) -> None:
     mgr = WorktreeManager(repo_root=str(git_repo))
     mgr.create("statable")
@@ -254,6 +253,7 @@ def test_load_session_returns_none_for_missing_file(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_restore_session_recovers_across_manager_instances(git_repo: Path) -> None:
     mgr1 = WorktreeManager(repo_root=str(git_repo))
     mgr1.create("restore-me")
@@ -268,11 +268,13 @@ def test_restore_session_recovers_across_manager_instances(git_repo: Path) -> No
     assert "restore-me" in mgr2.active
 
 
+@pytest.mark.slow
 def test_restore_session_returns_none_when_no_session(git_repo: Path) -> None:
     mgr = WorktreeManager(repo_root=str(git_repo))
     assert mgr.restore_session() is None
 
 
+@pytest.mark.slow
 def test_restore_session_clears_orphaned_session_file(git_repo: Path, tmp_path: Path) -> None:
     """If the worktree directory was deleted out-of-band, restore should clear the stale session."""
     mgr1 = WorktreeManager(repo_root=str(git_repo))
@@ -296,6 +298,7 @@ def test_restore_session_clears_orphaned_session_file(git_repo: Path, tmp_path: 
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_read_worktree_head_sha_returns_commit(git_repo: Path) -> None:
     mgr = WorktreeManager(repo_root=str(git_repo))
     wt = mgr.create("sha-test")
@@ -315,6 +318,7 @@ def test_read_worktree_head_sha_returns_none_for_nonexistent(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_cleanup_removes_ephemeral_unchanged_worktrees(git_repo: Path) -> None:
     """Stale ephemeral worktrees with no changes should be removed."""
     # Create an ephemeral-named worktree, then simulate it being old
@@ -332,6 +336,7 @@ def test_cleanup_removes_ephemeral_unchanged_worktrees(git_repo: Path) -> None:
     assert not os.path.isdir(wt.path)
 
 
+@pytest.mark.slow
 def test_cleanup_skips_non_ephemeral_names(git_repo: Path) -> None:
     """User-named worktrees (not matching ephemeral patterns) should never be auto-cleaned."""
     mgr = WorktreeManager(repo_root=str(git_repo))
@@ -347,6 +352,7 @@ def test_cleanup_skips_non_ephemeral_names(git_repo: Path) -> None:
     assert os.path.isdir(wt.path)
 
 
+@pytest.mark.slow
 def test_cleanup_skips_dirty_worktrees(git_repo: Path) -> None:
     """Even ephemeral worktrees should be kept if they have uncommitted changes."""
     mgr = WorktreeManager(repo_root=str(git_repo))
@@ -368,6 +374,7 @@ def test_cleanup_skips_dirty_worktrees(git_repo: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_worktree_tool_list_returns_empty_message(git_repo: Path) -> None:
     result = worktree_tool.run(
         {"action": "list"},
@@ -377,6 +384,7 @@ def test_worktree_tool_list_returns_empty_message(git_repo: Path) -> None:
     assert "No active worktrees" in result.output
 
 
+@pytest.mark.slow
 def test_worktree_tool_create_and_list(git_repo: Path) -> None:
     ctx = ToolContext(cwd=str(git_repo), permissions=None)
 
@@ -402,6 +410,7 @@ def test_worktree_tool_validation_rejects_bad_action() -> None:
         worktree_tool.validator({"action": "bogus"})
 
 
+@pytest.mark.slow
 def test_worktree_tool_status_returns_json(git_repo: Path) -> None:
     import json
 

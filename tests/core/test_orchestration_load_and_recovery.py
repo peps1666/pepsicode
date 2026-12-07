@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from threading import Barrier, Event
 
+import pytest
+
 from pepsicode import config
 from pepsicode.context.context_manager import ContextManager
 from pepsicode.core import session as sessions
@@ -367,6 +369,7 @@ def test_event_storm_fairness_coalescing_and_failure_question_isolation(tmp_path
         permissions.close()
 
 
+@pytest.mark.slow
 def test_browsing_old_session_across_tui_server_and_qq_makes_zero_model_requests(tmp_path, monkeypatch):
     import websockets
 
@@ -417,6 +420,7 @@ def test_browsing_old_session_across_tui_server_and_qq_makes_zero_model_requests
     loop = asyncio.new_event_loop()
     stop_event = asyncio.Event()
     port_box = {}
+    ready = threading.Event()
 
     def run_ws():
         asyncio.set_event_loop(loop)
@@ -424,15 +428,14 @@ def test_browsing_old_session_across_tui_server_and_qq_makes_zero_model_requests
         async def serve():
             async with websockets.serve(server.handle_ws, "127.0.0.1", 0, origins=None) as ws_srv:
                 port_box["port"] = ws_srv.sockets[0].getsockname()[1]
+                ready.set()
                 await stop_event.wait()
 
         loop.run_until_complete(serve())
 
     thread = threading.Thread(target=run_ws, daemon=True)
     thread.start()
-    deadline = time.monotonic() + 10
-    while "port" not in port_box and time.monotonic() < deadline:
-        time.sleep(0.02)
+    assert ready.wait(10), "loopback service did not start"
     assert "port" in port_box
 
     try:
@@ -559,6 +562,7 @@ def test_long_orchestration_task_compaction_retains_dispatch_failure_and_accepta
     assert "Delivery del-456: integration_id=int-123, status=local, head_sha=abc123def456" in body
 
 
+@pytest.mark.slow
 def test_real_service_process_kill_mid_attempt_preserves_budget_and_fences_unknown_effects(tmp_path, monkeypatch):
     home = _isolate_home(tmp_path, monkeypatch)
     ws = tmp_path / "repo"

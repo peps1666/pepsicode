@@ -19,8 +19,8 @@ def hook_file_fingerprint(path: str | Path) -> str:
 
 
 class HookTrustStore:
-    def __init__(self, path: str | Path = HOOK_TRUST_PATH) -> None:
-        self.path = Path(path)
+    def __init__(self, path: str | Path | None = None) -> None:
+        self.path = HOOK_TRUST_PATH if path is None else Path(path)
         self._trusted = self._load()
 
     def _load(self) -> dict[str, str]:

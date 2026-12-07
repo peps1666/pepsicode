@@ -28,17 +28,17 @@ def intelligence(tmp_path):
         manager.close()
 
 
-@pytest.mark.parametrize("action", ["symbols", "definition", "references", "diagnostics"])
-def test_stdio_language_server_navigation(intelligence, action):
+def test_stdio_language_server_navigation(intelligence):
     _, manager, registry, context = intelligence
-    result = registry.execute(
-        "code_intelligence", {"file_path": "source.py", "action": action, "line": 1, "column": 1}, context
-    )
-    assert result.ok, result.output
-    response = json.loads(result.output)
-    assert response["backend"] == "lsp"
-    assert response["result"]
-    assert len(manager.clients) == 1
+    for action in ("symbols", "definition", "references", "diagnostics"):
+        result = registry.execute(
+            "code_intelligence", {"file_path": "source.py", "action": action, "line": 1, "column": 1}, context
+        )
+        assert result.ok, result.output
+        response = json.loads(result.output)
+        assert response["backend"] == "lsp"
+        assert response["result"]
+        assert len(manager.clients) == 1
 
 
 def test_language_server_sees_disk_edits_and_fresh_diagnostics(intelligence):
@@ -167,18 +167,23 @@ def test_read_only_mode_cannot_apply_rename(intelligence):
     assert (root / "source.py").read_text() == "foo = 1\n"
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(shutil.which("pylsp") is None, reason="optional python language server is not installed")
-def test_real_pylsp_cross_file_navigation_and_rename(tmp_path):
+def test_real_pylsp_cross_file_navigation_and_rename(tmp_path, tmp_path_factory):
     (tmp_path / "api.py").write_text("def square(value):\n    return value * value\n", encoding="utf-8")
     (tmp_path / "use.py").write_text("from api import square\n\nresult = square(3)\n", encoding="utf-8")
-    cache = tmp_path / ".lsp"
-    cache.mkdir()
+    # Older Jedi versions can silently lose navigation results when their
+    # generated cache paths become too long on Windows.
+    cache = tmp_path_factory.mktemp("j")
     manager = LanguageServers(
         str(tmp_path),
         {
             "python": {
                 "command": "pylsp",
                 "timeout": 30,
+                # Exercise real Jedi navigation without preloading unrelated
+                # scientific packages installed in the host Python environment.
+                "initializationOptions": {"pylsp": {"plugins": {"preload": {"modules": []}}}},
                 "env": {"LOCALAPPDATA": str(cache), "XDG_CACHE_HOME": str(cache)},
             }
         },

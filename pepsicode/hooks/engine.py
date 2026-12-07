@@ -10,6 +10,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from typing import Any
 
 from pepsicode.context.context_artifacts import ContextArtifactStore, prepare_tool_result
+from pepsicode.execution.runtime import CombinedCancellation
 from pepsicode.hooks.models import (
     HookActionResult,
     HookActionType,
@@ -49,7 +50,7 @@ class HookEngine:
         self._context_messages: list[tuple[str, str]] = []
         self._executor = ThreadPoolExecutor(max_workers=MAX_BACKGROUND_WORKERS, thread_name_prefix="pepsi-hook")
         self._futures: set[Future[Any]] = set()
-        self._cancel_events: dict[Future[Any], threading.Event] = {}
+        self._cancel_events: dict[Future[Any], CombinedCancellation] = {}
         self._reload_callback: Callable[[], tuple[list[HookDefinition], list[HookDiagnostic]]] | None = None
         self._trust_callback: Callable[[], str] | None = None
 
@@ -214,7 +215,7 @@ class HookEngine:
         return result
 
     def _submit_background(self, hook: HookDefinition, context: HookContext) -> None:
-        from pepsicode.execution.runtime import CombinedCancellation, bind_scope, current_scope
+        from pepsicode.execution.runtime import bind_scope, current_scope
 
         parent = current_scope()
         cancel_event = CombinedCancellation(parent.cancellation_event if parent else None)

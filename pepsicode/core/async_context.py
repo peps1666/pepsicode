@@ -9,6 +9,8 @@ Inspired by Claude Code's memoized async context providers.
 from __future__ import annotations
 
 import asyncio
+import logging
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -173,8 +175,8 @@ class AsyncContextCollector:
             )
             if result.returncode == 0:
                 return str(result.stdout).strip()
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as error:
+            logging.getLogger(__name__).debug("Git branch probe failed (%s)", type(error).__name__)
         return "unknown"
 
     async def _get_status(self) -> str:
@@ -191,8 +193,8 @@ class AsyncContextCollector:
             )
             if result.returncode == 0:
                 return str(result.stdout).strip() or "clean"
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as error:
+            logging.getLogger(__name__).debug("Git status probe failed (%s)", type(error).__name__)
         return "unknown"
 
     async def _get_log(self) -> str:
@@ -209,8 +211,8 @@ class AsyncContextCollector:
             )
             if result.returncode == 0:
                 return str(result.stdout).strip()
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as error:
+            logging.getLogger(__name__).debug("Git log probe failed (%s)", type(error).__name__)
         return "unknown"
 
     def _get_current_date(self) -> str:

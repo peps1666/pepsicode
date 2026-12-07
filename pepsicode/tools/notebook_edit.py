@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from pepsicode.execution.filesystem import FILES
 from pepsicode.tooling import ToolDefinition, ToolResult
@@ -41,7 +42,7 @@ def _run(input_data: dict, context) -> ToolResult:
             pass
 
     # Build output notebook
-    notebook = {
+    notebook: dict[str, Any] = {
         "cells": [],
         "metadata": {
             "kernelspec": {

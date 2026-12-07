@@ -78,8 +78,8 @@ class FileSystemService:
             raise FileNotFoundError(str(path))
         return snapshot.content
 
-    def checked_path(self, path, intent="read"):
-        return self._path(self.context(path), path, intent)
+    def checked_path(self, path, intent="read", *, context=None):
+        return self._path(context or self.context(path), path, intent)
 
     def mkdir(self, path):
         context = self.context(path)
@@ -153,9 +153,18 @@ class FileSystemService:
                 raise PermissionError("Execution journals are owned by the harness and cannot be edited by tools")
         return target
 
-    def snapshot(self, context, path, *, intent="read", for_edit=False, observe=True) -> FileSnapshot:
+    def snapshot(self, context, path, *, intent="read", for_edit=False, observe=True, max_bytes=None) -> FileSnapshot:
         target = self._path(context, path, intent)
-        content = target.read_bytes() if target.exists() else None
+        if max_bytes is None:
+            content = target.read_bytes() if target.exists() else None
+        else:
+            info = target.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+                raise OSError(f"Not a regular file within the read limit: {target}")
+            with target.open("rb") as stream:
+                content = stream.read(max_bytes + 1)
+            if len(content) > max_bytes:
+                raise OSError(f"File exceeds the read limit: {target}")
         result = FileSnapshot(target, content, version(content))
         owner = self._task(context)
         if owner is not None and (observe or for_edit):

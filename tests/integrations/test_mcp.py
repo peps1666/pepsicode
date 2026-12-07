@@ -275,11 +275,13 @@ class _FakeMcpServer:
         self.server = HTTPServer(("127.0.0.1", 0), _FakeMcpHandler)
         self.port = self.server.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}"
-        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self._thread.start()
 
     def close(self) -> None:
         self.server.shutdown()
+        self.server.server_close()
+        self._thread.join()
 
 
 # ---------------------------------------------------------------------------

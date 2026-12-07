@@ -29,7 +29,7 @@ from pepsicode.tui.input_parser import KeyEvent
 
 
 @pytest.fixture
-def four_providers(monkeypatch):
+def four_providers(monkeypatch, loopback_http):
     for variable in ("PEPSI_CODE_PROVIDER", "PEPSI_CODE_MODEL", "PEPSI_CODE_REASONING_EFFORT"):
         monkeypatch.delenv(variable, raising=False)
     seen = []
@@ -68,7 +68,7 @@ def four_providers(monkeypatch):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     settings = {
         "provider": "deepseek",

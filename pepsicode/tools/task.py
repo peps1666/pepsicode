@@ -24,7 +24,7 @@ from pepsicode.cancellation import TurnCancelledError
 from pepsicode.core.sub_agents import AgentDefinition, AgentType
 from pepsicode.execution.runtime import ModelRequestLimitError, current_scope
 from pepsicode.llm.cost_tracker import BudgetExceededError
-from pepsicode.tooling import ToolContext, ToolDefinition, ToolRegistry, ToolResult
+from pepsicode.tooling import ToolContext, ToolDefinition, ToolRegistry, ToolResult, ToolStatus
 from pepsicode.tools.agent_report import create_agent_report
 from pepsicode.tools.code_nav import find_references_tool, find_symbols_tool, get_ast_info_tool
 from pepsicode.tools.delete_file import delete_file_tool
@@ -232,7 +232,7 @@ def create_task_tool(
                     return "\n[Agent state could not be saved. See Agent status for details.]"
             return ""
 
-        def failure(status, error):
+        def failure(status, error) -> ToolResult:
             node = manager.get(trace_id)
             partial = node.reports[-1].summary if node and node.reports else ""
             output = f"Sub-agent ({definition.name}) {status}: {error}\nTrace: {trace_id}" + finish(
@@ -367,6 +367,8 @@ def create_task_tool(
                             + json.dumps(handoff, ensure_ascii=False),
                         }
                     )
+            active_scope = current_scope()
+            budget = active_scope.budget if active_scope else None
             result_messages = (worker_runner or run_agent_turn)(
                 model=sub_model,
                 tools=sub_registry,
@@ -375,7 +377,7 @@ def create_task_tool(
                 permissions=context.permissions,
                 max_steps=definition.max_turns,
                 cost_tracker=cost_tracker,
-                cost_limit_usd=current_scope().budget.limit if current_scope() and current_scope().budget else None,
+                cost_limit_usd=budget.limit if budget else None,
                 on_usage=record_adapter_usage,
                 on_tool_event=_tool_event,
                 hook_engine=context.hooks,
@@ -501,7 +503,8 @@ def create_task_tool(
             result.details = {
                 "kind": "subagent",
                 "agent": parsed["agent_type"],
-                "status": result.status.value if result.status else ("completed" if result.ok else "failed"),
+                "status": (result.status.value if isinstance(result.status, ToolStatus) else result.status)
+                or ("completed" if result.ok else "failed"),
                 "report_is_acceptance_evidence": False,
             }
         return result

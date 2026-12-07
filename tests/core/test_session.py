@@ -1,9 +1,11 @@
 """Tests for session persistence and resume functionality."""
 
+import json
 from unittest.mock import patch
 
 import pytest
 
+from pepsicode.core import session as storage
 from pepsicode.core.session import (
     AutosaveManager,
     cleanup_old_sessions,
@@ -44,6 +46,32 @@ def test_create_new_session(temp_session_dir):
     assert session.transcript_entries == []
     assert session.created_at > 0
     assert session.updated_at > 0
+
+
+def test_session_index_skips_identical_listing_and_reloads_external_updates(temp_session_dir, monkeypatch):
+    session = create_new_session("/tmp/test-workspace")
+    session.messages.append({"role": "user", "content": "hello"})
+    save_session(session)
+    index_path = temp_session_dir.parent / "sessions_index.json"
+    original = index_path.read_bytes()
+    write = storage._atomic_write
+    writes = []
+
+    def record_write(path, content):
+        writes.append(path)
+        return write(path, content)
+
+    monkeypatch.setattr(storage, "_atomic_write", record_write)
+    session.history.append("background checkpoint")
+    save_session(session)
+    assert writes == [temp_session_dir / f"{session.session_id}.json"]
+    assert index_path.read_bytes() == original
+    assert load_session(session.session_id).history == ["background checkpoint"]
+
+    changed = json.loads(original)
+    changed[session.session_id]["first_message"] = "External update"
+    write(index_path, json.dumps(changed))
+    assert list_sessions()[0].first_message == "External update"
 
 
 def test_save_and_load_session(temp_session_dir):

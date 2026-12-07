@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 from pathlib import Path
+from typing import cast
 
 from pepsicode.agents.trace import TraceManager
 from pepsicode.cli.cli_commands import expand_prompt_command, try_handle_local_command
@@ -299,7 +301,7 @@ def main() -> None:
             metadata={"permission_mode": permissions.mode.value, "agent_scope": "main"},
         ),
     )
-    model = (
+    model: MockModelAdapter | AnthropicModelAdapter = (
         MockModelAdapter()
         if runtime is None or os.environ.get("PEPSI_CODE_MODEL_MODE") == "mock"
         else AnthropicModelAdapter(runtime, tools)
@@ -439,10 +441,10 @@ def main() -> None:
                                 pipe_session, entry_id=parts[1] if len(parts) > 1 else None, clone=parts[0] == "/clone"
                             )
                             print(f"Session: {pipe_session.session_id}. Draft: {draft}")
-                        messages = list(pipe_session.messages)
+                        messages = cast(list[ChatMessage], list(pipe_session.messages))
                         tools.restore_loaded_tools(pipe_session.loaded_tools)
                         if context_mgr:
-                            context_mgr.select_branch(messages, cwd, permissions)
+                            context_mgr.select_branch([dict(message) for message in messages], cwd, permissions)
                         if runtime:
                             runtime.pop("_lastVerification", None)
                         save_session(pipe_session)
@@ -522,7 +524,9 @@ def main() -> None:
                     print(str(error))
                     continue
                 _append_transcript(transcript, kind="user", body=user_input)
-                messages.append(prompt_message or {"role": "user", "content": user_input})
+                messages.append(
+                    cast(ChatMessage, prompt_message) if prompt_message else {"role": "user", "content": user_input}
+                )
                 history.append(user_input)
                 save_history_entries(history)
                 permissions.begin_turn()
@@ -615,8 +619,8 @@ def main() -> None:
             from pepsicode.tui.screen import _restore_windows_console_mode
 
             _restore_windows_console_mode()
-        except Exception:
-            pass
+        except Exception as error:
+            logging.getLogger(__name__).debug("Terminal cleanup failed during shutdown (%s)", type(error).__name__)
 
         # Dispose tools (closes MCP connections)
         try:

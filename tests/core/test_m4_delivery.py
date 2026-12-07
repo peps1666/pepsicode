@@ -51,22 +51,9 @@ def settle(data, attempt_id, outcome="result_ready", summary="done"):
     assert settle_launch(data, attempt_id=attempt_id, generation="gen-1", outcome=outcome, summary=summary)
 
 
-def make_project(tmp_path, monkeypatch, edits):
+def make_project(tmp_path, monkeypatch, git_repository, edits):
     """One prepared environment per edit; each worker commits and delivers."""
-    git(tmp_path, "init")
-    (tmp_path / "target.txt").write_text("committed", encoding="utf-8")
-    git(tmp_path, "add", "target.txt")
-    git(
-        tmp_path,
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "-m",
-        "Fixture baseline",
-    )
-    sha = git(tmp_path, "rev-parse", "HEAD")
+    sha = git_repository(tmp_path, {"target.txt": "committed"})
     (tmp_path / "target.txt").write_text("dirty main", encoding="utf-8")
     monkeypatch.setattr(config, "PEPSI_CODE_DIR", tmp_path / "state")
     monkeypatch.setattr(sessions, "PEPSI_CODE_DIR", config.PEPSI_CODE_DIR)
@@ -108,25 +95,28 @@ def checkout_of(data, work_id):
 
 
 @pytest.fixture
-def compatible(tmp_path, monkeypatch):
+def compatible(tmp_path, monkeypatch, git_repository):
     """Two candidates that touch different files (integrable without conflict)."""
     yield from make_project(
         tmp_path,
         monkeypatch,
+        git_repository,
         {"first": {"target.txt": "one"}, "second": {"feature.txt": "feature-two"}},
     )
 
 
 @pytest.fixture
-def conflicting(tmp_path, monkeypatch):
+def conflicting(tmp_path, monkeypatch, git_repository):
     """Two candidates that edit the same line of the same file (B15)."""
     yield from make_project(
         tmp_path,
         monkeypatch,
+        git_repository,
         {"first": {"target.txt": "one"}, "second": {"target.txt": "two"}},
     )
 
 
+@pytest.mark.slow
 def test_candidate_records_committed_head_and_detects_change(compatible):
     data, scope, sha, manifests = compatible
     work_id = manifests[0]["work_id"]
@@ -146,6 +136,7 @@ def test_candidate_records_committed_head_and_detects_change(compatible):
     assert stale["state"] == "stale" and stale["head_sha"] == recorded_head
 
 
+@pytest.mark.slow
 def test_integration_binds_acceptance_to_integration_head(compatible, monkeypatch):
     data, scope, sha, manifests = compatible
     work_ids = [manifest["work_id"] for manifest in manifests]
@@ -188,6 +179,7 @@ def test_integration_binds_acceptance_to_integration_head(compatible, monkeypatc
         deliver_integration(data, scope, record["integration_id"])
 
 
+@pytest.mark.slow
 def test_acceptance_failure_blocks_delivery(compatible, monkeypatch):
     data, scope, sha, manifests = compatible
     work_ids = [manifest["work_id"] for manifest in manifests]
@@ -207,6 +199,7 @@ def test_acceptance_failure_blocks_delivery(compatible, monkeypatch):
         deliver_integration(data, scope, record["integration_id"])
 
 
+@pytest.mark.slow
 def test_conflicting_candidates_keep_both_sides(conflicting):
     data, scope, sha, manifests = conflicting
     work_ids = [manifest["work_id"] for manifest in manifests]
@@ -223,6 +216,7 @@ def test_conflicting_candidates_keep_both_sides(conflicting):
     assert (Path(data.workspace) / "target.txt").read_text(encoding="utf-8") == "dirty main"
 
 
+@pytest.mark.slow
 def test_integration_failure_marks_unknown_and_blocks_replay(compatible, monkeypatch):
     from pepsicode.orchestration import integration as integration_module
 
@@ -252,20 +246,8 @@ def test_integration_failure_marks_unknown_and_blocks_replay(compatible, monkeyp
         integrate_candidates(data, scope, work_ids)
 
 
-def test_repair_budget_fingerprint_and_classes(tmp_path, monkeypatch):
-    git(tmp_path, "init")
-    (tmp_path / "target.txt").write_text("committed", encoding="utf-8")
-    git(tmp_path, "add", "target.txt")
-    git(
-        tmp_path,
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "-m",
-        "Fixture baseline",
-    )
+def test_repair_budget_fingerprint_and_classes(tmp_path, monkeypatch, git_repository):
+    git_repository(tmp_path, {"target.txt": "committed"})
     monkeypatch.setattr(config, "PEPSI_CODE_DIR", tmp_path / "state")
     monkeypatch.setattr(sessions, "PEPSI_CODE_DIR", config.PEPSI_CODE_DIR)
     monkeypatch.setattr(sessions, "SESSIONS_DIR", config.PEPSI_CODE_DIR / "sessions")
@@ -329,6 +311,7 @@ def test_repair_budget_fingerprint_and_classes(tmp_path, monkeypatch):
         permissions.close()
 
 
+@pytest.mark.slow
 def test_prune_removes_only_reviewed_integrations(compatible, monkeypatch):
     data, scope, sha, manifests = compatible
     monkeypatch.setattr(
@@ -440,6 +423,7 @@ def test_schema_validates_m4_sections(tmp_path, monkeypatch):
         validate_orchestration(state)
 
 
+@pytest.mark.slow
 def test_coordinator_uses_configured_acceptance(compatible):
     data, scope, _, manifests = compatible
     work_ids = [item["work_id"] for item in manifests]
@@ -479,6 +463,7 @@ def integrate_with_check(data, scope, manifests, command):
     return record
 
 
+@pytest.mark.slow
 def test_acceptance_matches_committed_content(compatible):
     data, scope, _, manifests = compatible
     record = integrate_with_check(
@@ -489,6 +474,7 @@ def test_acceptance_matches_committed_content(compatible):
     assert accepted["state"] != "accepted", accepted["acceptance"]
 
 
+@pytest.mark.slow
 def test_task_deliver_automatically_prunes_expired_delivered_environments(compatible):
     from threading import Event
 

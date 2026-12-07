@@ -8,6 +8,7 @@ Provides a simple, predictable state container with:
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -72,9 +73,8 @@ class Store(Generic[T]):
         for listener in self._listeners:
             try:
                 listener()
-            except Exception:
-                # Don't let listener errors break state updates
-                pass
+            except Exception as error:
+                logging.getLogger(__name__).debug("State listener failed (%s)", type(error).__name__)
 
     def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]:
         """Subscribe to state changes.

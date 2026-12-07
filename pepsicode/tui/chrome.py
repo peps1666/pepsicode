@@ -799,13 +799,13 @@ def render_slash_menu(
 
     rows = []
     flat_index = 0
-    for cat_idx, (category, cmds) in enumerate(grouped):
+    for cat_idx, (category, group_commands) in enumerate(grouped):
         if cat_idx > 0:
             rows.append("")
         color = cat_colors.get(category, SUBTLE)
         rows.append(f"{color}{BOLD}{category}{RESET}")
 
-        for cmd in cmds:
+        for cmd in group_commands:
             usage = getattr(cmd, "usage", str(cmd))
             desc = getattr(cmd, "description", "")
             shortcut = str(flat_index + 1) if flat_index < 9 else " "

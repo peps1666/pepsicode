@@ -10,6 +10,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Generator
+from threading import local
 from typing import Any, Literal, cast
 
 from pepsicode.cancellation import cancellable_response, cancellation_event, raise_if_cancelled
@@ -228,6 +229,9 @@ def _normalize_usage(usage: dict[str, Any]) -> dict[str, int]:
     return normalized
 
 
+_legacy_usage = local()
+
+
 def _process_sse_event(
     event: dict[str, Any],
     *,
@@ -250,12 +254,12 @@ def _process_sse_event(
         source = data.get("message", {}) if event_type == "message_start" else data
         usage = source.get("usage") if isinstance(source, dict) else None
         if isinstance(usage, dict):
-            state = usage_state if usage_state is not None else getattr(_process_sse_event, "_pending_usage", {})
+            state = usage_state if usage_state is not None else getattr(_legacy_usage, "pending", {})
             if event_type == "message_start":
                 state.clear()
             state.update(_normalize_usage(usage))
             if usage_state is None:
-                cast(Any, _process_sse_event)._pending_usage = state
+                _legacy_usage.pending = state
             else:
                 yield StreamToken(type="usage", usage=dict(state))
 
@@ -314,12 +318,9 @@ def _process_sse_event(
 
 def _consume_pending_usage() -> dict[str, int] | None:
     """Read and clear the pending usage stashed by ``_process_sse_event``."""
-    usage = getattr(_process_sse_event, "_pending_usage", None)
+    usage = getattr(_legacy_usage, "pending", None)
     if usage is not None:
-        try:
-            delattr(_process_sse_event, "_pending_usage")
-        except AttributeError:
-            pass
+        del _legacy_usage.pending
     return cast(dict[str, int] | None, usage)
 
 

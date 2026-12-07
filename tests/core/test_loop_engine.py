@@ -222,6 +222,7 @@ def test_run_loop_budget_exceeded_raises() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_test_runner_verifier_no_tests_is_unverified(tmp_path) -> None:
     registry = ToolRegistry([test_runner_tool])
     verifier = TestRunnerVerifier(path=".")
@@ -238,6 +239,7 @@ def test_test_runner_verifier_no_tests_is_unverified(tmp_path) -> None:
     assert "no tests" in result.reason
 
 
+@pytest.mark.slow
 def test_test_runner_verifier_failing_tests_fails(tmp_path) -> None:
     (tmp_path / "test_fail.py").write_text(
         "import unittest\n"

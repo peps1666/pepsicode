@@ -13,7 +13,9 @@ import threading
 import time
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 from pepsicode.cancellation import TurnCancelledError
 from pepsicode.execution import process as process_service
@@ -31,7 +33,7 @@ LANGUAGES = {
     ".go": "go",
     ".rs": "rust",
 }
-DEFAULT_SERVERS = {
+DEFAULT_SERVERS: dict[str, list[tuple[str, list[str]]]] = {
     "python": [("basedpyright-langserver", ["--stdio"]), ("pyright-langserver", ["--stdio"]), ("pylsp", [])],
     "typescript": [("typescript-language-server", ["--stdio"])],
     "go": [("gopls", [])],
@@ -90,12 +92,17 @@ class LspClient:
         command: list[str],
         context,
         settings: dict | None = None,
-        timeout: float = 15,
+        timeout: float | None = None,
         environment: dict[str, str] | None = None,
         initialization_options=None,
         language_resolver=None,
     ) -> None:
         self.root = root
+        executable = shutil.which(command[0]) or command[0]
+        # pylsp imports its configured preload modules during initialize.
+        default_startup_timeout = 75 if Path(executable).stem.casefold() == "pylsp" else 20
+        initialize_timeout = default_startup_timeout if timeout is None else timeout
+        timeout = 15 if timeout is None else timeout
         if (
             isinstance(timeout, bool)
             or not isinstance(timeout, (int, float))
@@ -118,7 +125,6 @@ class LspClient:
         self.diagnostics: dict[str, tuple[int | None, list]] = {}
         self._diagnostics_changed = threading.Condition()
         self._closed = False
-        executable = shutil.which(command[0]) or command[0]
         argv = [executable, *command[1:]]
         if os.name == "nt" and Path(executable).suffix.lower() in {".cmd", ".bat"}:
             argv = ["cmd", "/d", "/s", "/c", subprocess.list2cmdline(argv)]
@@ -150,6 +156,7 @@ class LspClient:
                     },
                 },
                 context.cancellation_event,
+                timeout=initialize_timeout,
             )
             if not isinstance(result, dict) or not isinstance(result.get("capabilities"), dict):
                 raise LspUnavailableError("Language server returned an invalid initialize response")
@@ -172,11 +179,12 @@ class LspClient:
         self._send({"jsonrpc": "2.0", "method": method, "params": params})
 
     def _read(self) -> None:
+        stdout = self.process.stdout
         try:
             while not self._closed:
                 headers = {}
                 while True:
-                    line = self.process.stdout.readline(8192)
+                    line = stdout.readline(8192)
                     if not line:
                         raise EOFError("Language server exited")
                     if line in {b"\r\n", b"\n"}:
@@ -188,7 +196,7 @@ class LspClient:
                 length = int(headers.get("content-length", 0))
                 if not 0 < length <= 8 * 1024 * 1024:
                     raise ValueError("Invalid LSP response size")
-                payload = self.process.stdout.read(length)
+                payload = stdout.read(length)
                 if len(payload) != length:
                     raise EOFError("Incomplete LSP response")
                 message = json.loads(payload)
@@ -248,23 +256,31 @@ class LspClient:
             for future in pending:
                 if not future.done():
                     future.set_exception(LspUnavailableError(str(error)))
+        finally:
+            # The reader owns stdout so shutdown cannot block on a buffered
+            # stream lock if another process still holds the pipe open.
+            if stdout is not None:
+                with suppress(OSError):
+                    stdout.close()
 
-    def request(self, method: str, params: dict, cancellation=None):
+    def request(self, method: str, params: dict, cancellation=None, *, timeout: float | None = None):
         with self._lock:
             self._next_id += 1
             request_id = self._next_id
-            future = Future()
+            future: Future[Any] = Future()
             self._pending[request_id] = future
         try:
             self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-            deadline = time.monotonic() + self.timeout
+            deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
             while True:
                 if cancellation is not None and cancellation.is_set():
-                    self.notify("$/cancelRequest", {"id": request_id})
+                    with suppress(OSError):
+                        self.notify("$/cancelRequest", {"id": request_id})
                     raise TurnCancelledError("Code intelligence request cancelled")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    self.notify("$/cancelRequest", {"id": request_id})
+                    with suppress(OSError):
+                        self.notify("$/cancelRequest", {"id": request_id})
                     raise LspUnavailableError(f"Language server timed out during {method}")
                 try:
                     return future.result(timeout=min(0.05, remaining))
@@ -308,7 +324,7 @@ class LspClient:
         with self._document_lock:
             uri, text = self.open_document(path)
             key = document_key(uri)
-            params = {"textDocument": {"uri": uri}}
+            params: dict[str, Any] = {"textDocument": {"uri": uri}}
             if action == "diagnostics":
                 if self.capabilities.get("diagnosticProvider"):
                     return self.request("textDocument/diagnostic", params, context.cancellation_event)
@@ -347,25 +363,27 @@ class LspClient:
             return
         self._closed = True
         if self._job is not None:
-            try:
+            with suppress(OSError):
                 self._job.terminate()
-            finally:
+            with suppress(OSError):
                 self._job.close()
-        elif os.name != "nt":
-            try:
-                os.killpg(self.process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+        elif (killpg := getattr(os, "killpg", None)) is not None:
+            with suppress(ProcessLookupError):
+                killpg(self.process.pid, signal.SIGTERM)
         if self.process.poll() is None:
-            self.process.terminate()
+            with suppress(ProcessLookupError):
+                self.process.terminate()
         try:
             self.process.wait(timeout=1)
         except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait(timeout=1)
+            with suppress(ProcessLookupError):
+                self.process.kill()
+            with suppress(subprocess.TimeoutExpired):
+                self.process.wait(timeout=1)
         self._reader.join(timeout=1)
-        for stream in (self.process.stdin, self.process.stdout):
-            stream.close()
+        if self.process.stdin is not None:
+            with suppress(OSError):
+                self.process.stdin.close()
 
 
 class LanguageServers:
@@ -396,7 +414,8 @@ class LanguageServers:
     def language_for(self, path: Path) -> str:
         language = self.extensions.get(path.suffix.lower(), "")
         config = self.settings.get(language)
-        return config.get("languageId", language) if isinstance(config, dict) else language
+        language_id = config.get("languageId", language) if isinstance(config, dict) else language
+        return language_id if isinstance(language_id, str) else language
 
     def client(self, path: Path, context) -> LspClient:
         language = self.extensions.get(path.suffix.lower(), "")
@@ -413,6 +432,7 @@ class LanguageServers:
                 return existing
             if existing is not None:
                 existing.close()
+            argv: list[str] | None
             if isinstance(config, dict) and "command" in config:
                 command = config.get("command")
                 args = config.get("args", [])
@@ -442,12 +462,15 @@ class LanguageServers:
                 isinstance(key, str) and isinstance(value, str) for key, value in environment.items()
             ):
                 raise ValueError("Language server env must map strings to strings")
+            timeout = config.get("timeout", 15)
+            if timeout is None:
+                raise ValueError("Language server timeout must be a positive finite number")
             client = LspClient(
                 self.root,
                 argv,
                 context,
                 config.get("settings"),
-                config.get("timeout", 15),
+                timeout if "timeout" in config else None,
                 environment,
                 config.get("initializationOptions"),
                 self.language_for,

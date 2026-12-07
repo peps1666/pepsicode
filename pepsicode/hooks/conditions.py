@@ -26,7 +26,7 @@ class FieldCondition:
     def evaluate(self, context: HookContext) -> bool:
         actual = context.get_field(self.field)
         if self.operator == "eq":
-            return actual == self.expected
+            return bool(actual == self.expected)
         if self.operator == "in":
             return actual in self.expected
         actual_text = "" if actual is None else str(actual)[:MAX_MATCH_VALUE_LENGTH]

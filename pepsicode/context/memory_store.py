@@ -302,8 +302,8 @@ class PostgresMemoryStore:
             logger.warning("PostgresMemoryStore.load_scope failed: %s", error)
             try:
                 self._conn.rollback()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as error:
+                logger.debug("Postgres memory read rollback failed (%s)", type(error).__name__)
             return []
 
         entries: list[MemoryEntry] = []
@@ -371,8 +371,8 @@ class PostgresMemoryStore:
             logger.warning("PostgresMemoryStore.save_scope failed: %s", error)
             try:
                 self._conn.rollback()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as error:
+                logger.debug("Postgres memory write rollback failed (%s)", type(error).__name__)
             if context is not None:
                 raise
 
@@ -380,6 +380,6 @@ class PostgresMemoryStore:
         if self._conn is not None:
             try:
                 self._conn.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as error:
+                logger.debug("Postgres memory connection cleanup failed (%s)", type(error).__name__)
             self._conn = None

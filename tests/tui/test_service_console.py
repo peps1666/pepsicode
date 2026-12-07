@@ -279,12 +279,10 @@ class LoopbackService:
         self.port = None
         self.loop = asyncio.new_event_loop()
         self._stop_event = asyncio.Event()
+        self._ready = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
-        deadline = time.monotonic() + 10
-        while self.port is None and time.monotonic() < deadline:
-            time.sleep(0.02)
-        if self.port is None:
+        if not self._ready.wait(10):
             raise RuntimeError("loopback service did not start")
 
     def _run(self):
@@ -293,6 +291,7 @@ class LoopbackService:
         async def main():
             async with self._websockets.serve(self._server.handle_ws, "127.0.0.1", 0, origins=None) as ws:
                 self.port = ws.sockets[0].getsockname()[1]
+                self._ready.set()
                 await self._stop_event.wait()
 
         self.loop.run_until_complete(main())
@@ -316,10 +315,11 @@ def _wait_until(predicate, timeout=10.0):
     while time.monotonic() < deadline:
         if predicate():
             return True
-        time.sleep(0.05)
+        time.sleep(0.01)
     return False
 
 
+@pytest.mark.slow
 def test_console_attach_steer_and_disconnect_does_not_cancel_turn(isolated, tmp_path):
     host = ServiceHost(
         str(tmp_path), {"model": "mock", "service": {"connectors": {}}}, token="test-token", port=0, generation="gen-1"

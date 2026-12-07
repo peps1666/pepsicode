@@ -28,7 +28,7 @@ def isolate_capability_cache(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def provider():
+def provider(loopback_http):
     seen = []
     routes = {}
 
@@ -46,7 +46,7 @@ def provider():
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     runtime = {
         "baseUrl": f"http://127.0.0.1:{server.server_port}/proxy/anthropic",

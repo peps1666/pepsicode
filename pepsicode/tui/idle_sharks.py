@@ -428,7 +428,7 @@ def _cells(width: int, height: int, elapsed: float) -> list[list[tuple[str, str]
                 grid[row][col] = _BLOCK_TOP, _ansi(_quantize(top), _quantize(bottom))
             elif top is not None:
                 grid[row][col] = _BLOCK_TOP, _ansi(_quantize(top), -1)
-            else:
+            elif bottom is not None:
                 grid[row][col] = _BLOCK_BOTTOM, _ansi(_quantize(bottom), -1)
     return grid
 

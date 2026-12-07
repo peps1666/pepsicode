@@ -468,7 +468,7 @@ def test_collect_finished_never_delays_steering_and_respects_max_delay():
     ready = SimpleQueue()
     first, second = object(), object()
     ready.put(None)
-    assert _collect_finished(ready, {first: None, second: None}, [first], 500, 2000) == [first]
+    assert _collect_finished(ready, {first: None, second: None}, [first], 20, 2000) == [first]
 
     assert _collect_finished(SimpleQueue(), {first: None, second: None}, [first], 500, 0) == [first]
 

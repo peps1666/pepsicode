@@ -231,6 +231,7 @@ def test_external_denial_stops_before_network_and_lost_response_is_unknown(tmp_p
     assert result.status == "unknown" and scope.has_unknown
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
 def test_foreground_stop_drains_descendants_before_returning(tmp_path, cancel):
     sentinel = tmp_path / "escaped-child"
@@ -271,6 +272,7 @@ def test_foreground_stop_drains_descendants_before_returning(tmp_path, cancel):
         permissions.close()
 
 
+@pytest.mark.slow
 def test_deadline_is_shared_by_the_actual_command_not_only_model_steps(tmp_path):
     runtime = {"taskTimeout": 1.0}
     permissions = PermissionManager(str(tmp_path), mode="full_access")
@@ -340,6 +342,7 @@ def test_direct_memory_tool_cannot_write_or_update_prompt_memory_when_denied(tmp
     assert manager.memories[MemoryScope.PROJECT].entries == []
 
 
+@pytest.mark.slow
 def test_background_process_observes_parent_cancel_and_session_close(tmp_path):
     from pepsicode.cancellation import TurnCancelledError
 
@@ -359,6 +362,7 @@ def test_background_process_observes_parent_cancel_and_session_close(tmp_path):
     assert not permissions._processes
 
 
+@pytest.mark.slow
 def test_process_context_cannot_omit_its_scope_cancellation(tmp_path):
     from pepsicode.cancellation import TurnCancelledError
 

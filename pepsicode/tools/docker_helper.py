@@ -105,7 +105,7 @@ def _format_container_list(containers: list[dict[str, Any]]) -> str:
 
 def _parse_container_ps(output: str) -> list[dict[str, Any]]:
     """Parse docker ps output into structured data."""
-    containers = []
+    containers: list[dict[str, Any]] = []
 
     lines = output.strip().split("\n")
     if len(lines) < 2:
@@ -180,9 +180,9 @@ def _validate(input_data: dict) -> dict:
 def _run(input_data: dict, context) -> ToolResult:
     """Manage Docker containers and compose services."""
     action = input_data["action"]
-    container = input_data.get("container")
-    command = input_data.get("command")
-    service = input_data.get("service")
+    container = input_data["container"]
+    command = input_data["command"]
+    service = input_data["service"]
     tail = input_data["tail"]
     timeout = input_data["timeout"]
     project_dir = input_data.get("project_dir", ".")

@@ -340,6 +340,7 @@ def test_stop_propagates_to_subagent_before_it_requests_model(terminal):
     model.next.assert_not_called()
 
 
+@pytest.mark.slow
 def test_cancel_command_kills_its_child_tree(terminal, tmp_path):
     args, state = terminal
     started = tmp_path / "child-started"
@@ -398,7 +399,7 @@ def test_cancel_interrupts_http_body_with_no_new_tokens(terminal, stream):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     server_thread.start()
     model = AnthropicModelAdapter(
         {"model": "test", "baseUrl": f"http://127.0.0.1:{server.server_port}", "apiKey": "test"}, args.tools

@@ -10,6 +10,8 @@ import pytest
 from pepsicode.sandbox.bubblewrap import BubblewrapBackend
 from pepsicode.sandbox.types import SandboxMode, SandboxPolicy
 
+pytestmark = pytest.mark.slow
+
 
 @pytest.mark.skipif(sys.platform != "linux" or not shutil.which("bwrap"), reason="Requires Linux with Bubblewrap")
 def test_worker_namespace_permits_checkout_but_blocks_host_resources(tmp_path):

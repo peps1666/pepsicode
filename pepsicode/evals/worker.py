@@ -277,18 +277,20 @@ def run_worker(payload: dict) -> dict:
             pricing=payload.get("pricing"),
         )
     )
+    measured = model if isinstance(model, MeasuredAdapter) else None
     restored = case.scenario in {"resume", "interrupted"}
     if restored:
-        manager = load_context_state()
-        if manager is None or manager.recovery_state.workspace != workspace:
+        recovered = load_context_state()
+        if recovered is None or recovered.recovery_state.workspace != workspace:
             raise ValueError("Evaluation checkpoint is missing or belongs to another workspace")
+        manager = recovered
     elif case.scenario == "compaction":
         manager = seed_context(workspace, constraints=MONEY_REQUIREMENTS)
     else:
         manager = ContextManager(context_window=16_000)
         manager.messages = [{"role": "system", "content": build_system_prompt(workspace)}]
-    if not smoke:
-        manager.summarizer = model.summarize
+    if measured is not None:
+        manager.summarizer = measured.summarize
     if case.scenario in {"compaction", "resume"}:
         rounds = 2 if case.scenario == "compaction" else 1
         for index in range(rounds):
@@ -306,17 +308,17 @@ def run_worker(payload: dict) -> dict:
                 )
             manager.compact_messages(force=True)
             if not manager.last_compaction_changed:
-                last_request = model.requests[-1] if model.requests else {}
+                last_request = measured.requests[-1] if measured and measured.requests else {}
                 infrastructure_error = last_request.get("error_kind") or last_request.get("http_status", 200) >= 400
                 return {
                     "status": "error" if infrastructure_error else "compaction_failed",
-                    "failure_reason": model.limit_reason or "compaction_failed",
-                    "requests": model.requests,
+                    "failure_reason": (measured.limit_reason if measured else None) or "compaction_failed",
+                    "requests": measured.requests if measured else [],
                     "compaction_error": manager.last_compaction_error,
                     "compactions": [item.to_dict() for item in manager.compact_boundaries],
                 }
     manager.messages.append({"role": "user", "content": case.prompt})
-    reports = []
+    reports: list[dict] = []
     queue = None
     session = None
     if case.steering:
@@ -336,6 +338,7 @@ def run_worker(payload: dict) -> dict:
             steered = True
 
     started = time.monotonic()
+    limit_reason = None
     try:
         from pepsicode.core.session_tree import recording_session
 
@@ -356,14 +359,16 @@ def run_worker(payload: dict) -> dict:
                 on_tool_result=deliver_steering if queue else None,
             )
     except BudgetExceededError:
-        model.limit_reason = "budget_limit"
+        limit_reason = "budget_limit"
         messages = [*manager.messages, {"role": "assistant", "content": "Evaluation budget exhausted", "isError": True}]
+    limit_reason = limit_reason or (measured.limit_reason if measured else None)
+    requests = measured.requests if measured else []
     last = messages[-1] if messages else {}
     status = "completed"
     if last.get("awaitingUser"):
         status = "awaiting_user"
-    elif getattr(model, "limit_reason", None):
-        status = model.limit_reason
+    elif limit_reason:
+        status = limit_reason
     elif last.get("isError"):
         status = (
             "verification_failed"
@@ -374,13 +379,13 @@ def run_worker(payload: dict) -> dict:
         )
     result = {
         "status": status,
-        "failure_reason": getattr(model, "limit_reason", None) or (status if status != "completed" else None),
+        "failure_reason": limit_reason or (status if status != "completed" else None),
         "duration_seconds": round(time.monotonic() - started, 3),
-        "requests": [] if smoke else model.requests,
-        "estimated_cost_usd": sum(request["estimated_cost_usd"] for request in model.requests)
-        if not smoke and model.requests and all(request["estimated_cost_usd"] is not None for request in model.requests)
+        "requests": requests,
+        "estimated_cost_usd": sum(request["estimated_cost_usd"] for request in requests)
+        if requests and all(request["estimated_cost_usd"] is not None for request in requests)
         else None,
-        "budget_spend_estimate_usd": None if smoke else model.costs.total_cost_usd,
+        "budget_spend_estimate_usd": measured.costs.total_cost_usd if measured else None,
         "verification": reports,
         "approvals": decisions,
         "clarification_waits": int(status == "awaiting_user"),

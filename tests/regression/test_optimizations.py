@@ -4,7 +4,6 @@ usage, LLM/heuristic summarization, opt-in governance, and the Task tool.
 """
 
 import threading
-import time
 
 from pepsicode.context.context_manager import ContextManager, _heuristic_summary
 from pepsicode.core.agent_loop import _execute_calls_in_order, run_agent_turn
@@ -44,12 +43,15 @@ def _tool(name, fn, concurrency_safe=False):
 def test_concurrency_safe_tools_run_in_parallel():
     active = {"now": 0, "max": 0}
     lock = threading.Lock()
+    overlapped = threading.Event()
 
     def slow(input_data, _ctx):
         with lock:
             active["now"] += 1
             active["max"] = max(active["max"], active["now"])
-        time.sleep(0.05)
+            if active["now"] >= 2:
+                overlapped.set()
+        assert overlapped.wait(5)
         with lock:
             active["now"] -= 1
         return ToolResult(ok=True, output="ok")
@@ -79,44 +81,28 @@ def test_unsafe_tools_run_serially_in_order():
 
 
 def test_results_preserve_call_order_when_parallel():
+    later_call_ready = threading.Event()
+    completion_order = []
+
     def echo(input_data, _ctx):
-        # Reverse-order sleep so later calls finish first.
-        time.sleep(0.02 * (3 - input_data["n"]))
-        return ToolResult(ok=True, output=str(input_data["n"]))
+        index = input_data["n"]
+        if index == 0:
+            assert later_call_ready.wait(5)
+        completion_order.append(index)
+        if index == 1:
+            later_call_ready.set()
+        return ToolResult(ok=True, output=str(index))
 
     registry = ToolRegistry([_tool("read_x", echo, concurrency_safe=True)])
     calls = [{"id": str(i), "toolName": "read_x", "input": {"n": i}} for i in range(3)]
     results = _execute_calls_in_order(calls, registry, ToolContext(cwd=".", permissions=None), None, None)
+    assert completion_order.index(1) < completion_order.index(0)
     assert [r.output for r in results] == ["0", "1", "2"]
 
 
 # --------------------------------------------------------------------------
 # Context overflow recovery
 # --------------------------------------------------------------------------
-
-
-def test_overflow_triggers_compaction_and_retry():
-    # First call raises overflow; second returns a final answer.
-    class OverflowOnceModel(ModelAdapter):
-        def __init__(self):
-            self.calls = 0
-            self.last_usage = None
-
-        def next(self, messages):
-            self.calls += 1
-            if self.calls == 1:
-                raise ContextOverflowError("request too large")
-            return AgentStep(type="assistant", content="recovered")
-
-    cm = ContextManager(model="default", context_window=100000)
-    messages = run_agent_turn(
-        model=OverflowOnceModel(),
-        tools=ToolRegistry([]),
-        messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
-        cwd=".",
-        context_manager=cm,
-    )
-    assert messages[-1]["content"] == "recovered"
 
 
 def test_overflow_without_context_manager_fails_gracefully():

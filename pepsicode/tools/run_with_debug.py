@@ -33,7 +33,7 @@ def _try_relative(abs_path: Path, cwd: str, fallback: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _parse_python_error(output: str, cwd: str) -> list[dict[str, Any]]:
+def _parse_python_error(output: str, cwd: str) -> dict[str, Any]:
     """Parse Python traceback and extract error locations."""
     errors = []
 

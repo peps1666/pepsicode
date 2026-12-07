@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import stat
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 from pepsicode.execution.filesystem import FILES
 from pepsicode.tooling import ToolDefinition, ToolResult
+from pepsicode.tools.grep_files import SKIP_DIRS
 
 # ---------------------------------------------------------------------------
 # File Tree Helpers
@@ -14,11 +17,12 @@ from pepsicode.tooling import ToolDefinition, ToolResult
 
 def _format_size(size_bytes: int) -> str:
     """Format file size in human-readable format."""
+    size = float(size_bytes)
     for unit in ["B", "KB", "MB", "GB"]:
-        if size_bytes < 1024:
-            return f"{size_bytes:.1f}{unit}"
-        size_bytes /= 1024
-    return f"{size_bytes:.1f}TB"
+        if size < 1024:
+            return f"{size:.1f}{unit}"
+        size /= 1024
+    return f"{size:.1f}TB"
 
 
 def _format_time(timestamp: float) -> str:
@@ -74,81 +78,101 @@ def _get_file_icon(file_path: Path) -> str:
     return icons.get(ext, "\U0001f4c4")
 
 
-def _get_file_status_color(file_path: Path) -> str:
+def _get_file_status_color(timestamp: float) -> str:
     """Get status indicator based on file modification time."""
-    now = time.time()
-    age = now - file_path.stat().st_mtime
-
-    if age < 3600:  # Modified within 1 hour
+    age = time.time() - timestamp
+    if age < 3600:
         return "\U0001f7e2"
-    elif age < 86400:  # Modified within 24 hours
+    if age < 86400:
         return "\U0001f7e1"
-    else:
-        return "[old]"
+    return "[old]"
+
+
+MAX_ENTRIES = 5000
+IGNORE_DIRS = SKIP_DIRS | {"env"}
+
+
+@dataclass
+class _TreeStats:
+    files: int = 0
+    dirs: int = 0
+    truncated: bool = False
+
+
+def _tree_entries(path, context, stats: _TreeStats, show_hidden: bool):
+    if stats.truncated:
+        return
+    path = FILES.checked_path(path, "list", context=context)
+    for entry in path.iterdir():
+        if not show_hidden and entry.name.startswith("."):
+            continue
+        try:
+            if FILES.checked_path(entry, "list", context=context) != entry:
+                continue  # Skip symlinks and junctions.
+            info = entry.stat()
+        except (OSError, RuntimeError):
+            continue
+        is_dir = stat.S_ISDIR(info.st_mode)
+        if (is_dir and entry.name in IGNORE_DIRS) or not (is_dir or stat.S_ISREG(info.st_mode)):
+            continue
+        if stats.files + stats.dirs == MAX_ENTRIES:
+            stats.truncated = True
+            break
+        if is_dir:
+            stats.dirs += 1
+        else:
+            stats.files += 1
+        yield is_dir, entry, info
 
 
 def _build_tree(
     path: Path,
+    *,
+    context,
+    stats: _TreeStats,
+    max_depth: int,
+    show_hidden: bool,
+    deeper: list[Path],
     prefix: str = "",
-    is_last: bool = True,
-    max_depth: int = 3,
-    current_depth: int = 0,
-    show_hidden: bool = False,
-    ignore_dirs: set[str] | None = None,
+    depth: int = 0,
 ) -> list[str]:
-    """Build file tree with proper formatting."""
-    if ignore_dirs is None:
-        ignore_dirs = {".git", "__pycache__", "venv", "env", ".tox", "node_modules", ".mypy_cache", ".pytest_cache"}
-
-    lines = []
-
+    """Render visible directories and queue deeper ones for statistics."""
+    lines: list[str] = []
     try:
-        path = FILES.checked_path(path, "list")
-        entries = sorted(path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        entries = sorted(
+            _tree_entries(path, context, stats, show_hidden),
+            key=lambda item: (not item[0], item[1].name.lower(), item[1].name),
+        )
     except PermissionError:
-        return [f"{prefix}{'├── ' if is_last else '└── '}\U0001f512 Permission denied"]
-
-    # Filter hidden files
-    if not show_hidden:
-        entries = [e for e in entries if not e.name.startswith(".")]
-
-    # Filter ignored directories
-    if path.is_dir():
-        entries = [e for e in entries if not (e.is_dir() and e.name in ignore_dirs)]
-
-    for i, entry in enumerate(entries):
-        is_last_entry = i == len(entries) - 1
-
-        # Choose connector
-        connector = "├── " if is_last_entry else "└── "
-        extension = "    " if is_last_entry else "│   "
-
-        if entry.is_dir():
-            icon = "\U0001f4c1"
-            lines.append(f"{prefix}{connector}{icon} {entry.name}")
-
-            if current_depth < max_depth:
+        return [f"{prefix}\u2514\u2500\u2500 \U0001f512 Permission denied"]
+    for index, (is_dir, entry, info) in enumerate(entries):
+        is_last = index == len(entries) - 1
+        connector = "\u2514\u2500\u2500 " if is_last else "\u251c\u2500\u2500 "
+        extension = "    " if is_last else "\u2502   "
+        if is_dir:
+            lines.append(f"{prefix}{connector}\U0001f4c1 {entry.name}")
+            if depth == max_depth:
+                lines.append(f"{prefix}{extension}    ...")
+                deeper.append(entry)
+            else:
                 lines.extend(
                     _build_tree(
                         entry,
-                        prefix + extension,
-                        is_last_entry,
-                        max_depth,
-                        current_depth + 1,
-                        show_hidden,
-                        ignore_dirs,
+                        context=context,
+                        stats=stats,
+                        max_depth=max_depth,
+                        show_hidden=show_hidden,
+                        deeper=deeper,
+                        prefix=prefix + extension,
+                        depth=depth + 1,
                     )
                 )
-            else:
-                lines.append(f"{prefix}{extension}    ...")
         else:
+            status = _get_file_status_color(info.st_mtime)
             icon = _get_file_icon(entry)
-            status = _get_file_status_color(entry)
-            size = _format_size(entry.stat().st_size)
-            mod_time = _format_time(entry.stat().st_mtime)
-
+            size = _format_size(info.st_size)
+            mod_time = _format_time(info.st_mtime)
             lines.append(f"{prefix}{connector}{status} {icon} {entry.name} ({size}, {mod_time})")
-
     return lines
 
 
@@ -178,7 +202,7 @@ def _validate(input_data: dict) -> dict:
 
 def _run(input_data: dict, context) -> ToolResult:
     """Display file tree."""
-    target = FILES.checked_path(Path(context.cwd) / input_data["path"], "list")
+    target = FILES.checked_path(Path(context.cwd) / input_data["path"], "list", context=context)
     max_depth = input_data["max_depth"]
     show_hidden = input_data["show_hidden"]
     pattern = input_data.get("pattern")
@@ -186,12 +210,21 @@ def _run(input_data: dict, context) -> ToolResult:
     if not target.exists():
         return ToolResult(ok=False, output=f"Path not found: {target}")
 
-    # Build tree
-    tree_lines = _build_tree(
-        target,
-        max_depth=max_depth,
-        show_hidden=show_hidden,
+    stats = _TreeStats()
+    deeper: list[Path] = []
+    tree_lines = (
+        _build_tree(target, context=context, stats=stats, max_depth=max_depth, show_hidden=show_hidden, deeper=deeper)
+        if target.is_dir()
+        else []
     )
+
+    while deeper and not stats.truncated:
+        try:
+            deeper.extend(
+                entry for is_dir, entry, _ in _tree_entries(deeper.pop(), context, stats, show_hidden) if is_dir
+            )
+        except OSError:
+            continue
 
     # Apply pattern filter if provided
     if pattern:
@@ -203,14 +236,6 @@ def _run(input_data: dict, context) -> ToolResult:
                 ok=True,
                 output=f"No files match pattern '{pattern}'",
             )
-
-    # Count stats
-    try:
-        total_files = sum(1 for _ in target.rglob("*") if _.is_file() and not _.name.startswith("."))
-        total_dirs = sum(1 for _ in target.rglob("*") if _.is_dir() and not _.name.startswith("."))
-    except Exception:
-        total_files = 0
-        total_dirs = 0
 
     # Format output
     lines = [
@@ -233,11 +258,14 @@ def _run(input_data: dict, context) -> ToolResult:
             "",
             "-" * 60,
             "\U0001f4ca Stats:",
-            f"  Files: {total_files}",
-            f"  Directories: {total_dirs}",
+            f"  Files: {stats.files}",
+            f"  Directories: {stats.dirs}",
             f"  Max depth shown: {max_depth}",
         ]
     )
+
+    if stats.truncated:
+        lines.append(f"  [!] Tree truncated at {MAX_ENTRIES} entries.")
 
     # Legend
     lines.extend(

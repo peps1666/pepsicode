@@ -97,7 +97,7 @@
 
 写入类工具（`write_file`、`edit_file`、`modify_file`、`patch_file`、`multi_edit`）都会先给出 diff 再落盘，审批规则由当前权限模式决定。可用 `toolCoreTools` 配置按需加载时的初始工具。
 
-`grep_files` 支持在单个文件或目录中搜索。用 `delete_file` 删除工作区内的单个普通文件，审批时可查看删除预览。TUI 的 `run_command` 摘要会显示命令及参数。
+`grep_files` 支持在单个文件或目录中搜索。递归搜索跳过常见依赖、构建和缓存目录，单个文件超过 2 MiB 时跳过，每次最多扫描 5,000 个文件。`file_tree` 的统计遵循隐藏文件设置和目录忽略规则，最多统计 5,000 个条目。用 `delete_file` 删除工作区内的单个普通文件，审批时可查看删除预览。TUI 的 `run_command` 摘要会显示命令及参数。
 
 ## 子代理与后台任务
 

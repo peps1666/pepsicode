@@ -291,7 +291,7 @@ def test_hooks_system():
 
     # Format status
     status = manager.format_hook_status()
-    assert "Hooks Status" in status
+    assert status.startswith("Hooks v2 Status\n")
 
     return True
 

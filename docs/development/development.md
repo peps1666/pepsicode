@@ -27,6 +27,8 @@ python -m ruff check pepsicode tests
 python -m pytest -q
 ```
 
+日常开发可以运行 `python -m pytest -m "not slow" -q`，跳过标记为 `slow` 的重型集成测试。默认 pytest 命令和 CI 仍运行全量测试。
+
 行为评测与离线冒烟：
 
 ```bash

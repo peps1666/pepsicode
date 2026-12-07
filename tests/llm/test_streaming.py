@@ -1,6 +1,8 @@
 """Test the SSE parser and StreamToken generator without hitting the network."""
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 from pepsicode.core.agent_loop import _accumulate_stream_tokens, run_agent_turn_stream
 from pepsicode.llm.anthropic_adapter import (
@@ -105,11 +107,7 @@ def test_process_message_stop():
 
 def test_process_message_delta_usage():
     """Verify message_delta stashes usage for later consumption."""
-    # Reset
-    try:
-        delattr(_process_sse_event, "_pending_usage")
-    except AttributeError:
-        pass
+    _consume_pending_usage()
 
     event = {
         "event": "message_delta",
@@ -125,6 +123,18 @@ def test_process_message_delta_usage():
     assert usage is not None
     assert usage == {"input_tokens": 100, "output_tokens": 50}
     print("test_process_message_delta_usage: PASSED")
+
+
+def test_legacy_pending_usage_is_isolated_between_threads():
+    both_streams_started = Barrier(2, timeout=5)
+
+    def consume_for_stream(input_tokens):
+        list(_process_sse_event({"event": "message_delta", "data": {"usage": {"input_tokens": input_tokens}}}))
+        both_streams_started.wait()
+        return _consume_pending_usage()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert list(executor.map(consume_for_stream, [13, 29])) == [{"input_tokens": 13}, {"input_tokens": 29}]
 
 
 def test_end_to_end_text_stream():

@@ -125,7 +125,8 @@ class PromptCommandCatalog:
                             if len(raw) > MAX_TEMPLATE_BYTES:
                                 raise ValueError(f"template exceeds {MAX_TEMPLATE_BYTES} bytes")
                             markdown = raw.decode("utf-8-sig").replace("\r\n", "\n")
-                            fields, body = {}, markdown
+                            fields: dict[str, str] = {}
+                            body = markdown
                             if markdown.startswith("---\n"):
                                 lines = markdown.splitlines()
                                 end = next((index for index in range(1, len(lines)) if lines[index] == "---"), None)
@@ -146,7 +147,7 @@ class PromptCommandCatalog:
                             )
                             self.commands[name] = MarkdownPromptCommand(
                                 name,
-                                description[:240],
+                                (description or path.stem)[:240],
                                 fields.get("argument-hint", "")[:120],
                                 body,
                                 path.resolve(),

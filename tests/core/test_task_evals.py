@@ -158,7 +158,7 @@ def faux_endpoint():
             self.wfile.write(data)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         yield (
@@ -176,6 +176,7 @@ def faux_endpoint():
         thread.join(timeout=3)
 
 
+@pytest.mark.slow
 def test_complete_cohort_uses_actual_agent_http_checks_compaction_and_process_resume(tmp_path, faux_endpoint):
     runtime, bodies = faux_endpoint
     report = evaluate(tmp_path / "cohort", mode="real", cases=list(CASES), runtime=runtime, timeout=40)
@@ -201,6 +202,7 @@ def test_complete_cohort_uses_actual_agent_http_checks_compaction_and_process_re
         assert "eval-test-secret" not in path.read_text(encoding="utf-8")
 
 
+@pytest.mark.slow
 def test_smoke_runs_offline_but_never_claims_a_model_success_rate(tmp_path):
     report = evaluate(tmp_path / "smoke", mode="smoke", cases=[], runs=2)
 
@@ -210,6 +212,7 @@ def test_smoke_runs_offline_but_never_claims_a_model_success_rate(tmp_path):
     assert report["summary"]["estimated_cost_usd"] is None
 
 
+@pytest.mark.slow
 def test_missing_worker_result_withholds_headline_instead_of_counting_as_pass(tmp_path, monkeypatch):
     import pepsicode.evals.runner as runner
 
@@ -249,6 +252,7 @@ def test_false_completion_and_answer_blocking_have_separate_denominators():
     assert summary["task_failure_rate"] == pytest.approx(1 / 3)
 
 
+@pytest.mark.slow
 def test_model_acceptance_track_is_not_given_preset_public_test_criteria(tmp_path, faux_endpoint):
     runtime, _ = faux_endpoint
     report = evaluate(
@@ -267,6 +271,7 @@ def test_model_acceptance_track_is_not_given_preset_public_test_criteria(tmp_pat
     assert report["summary"]["externally_passed_but_internal_unfinished"] == 1
 
 
+@pytest.mark.slow
 def test_comparison_rejects_changed_protocol_and_keeps_each_pair(tmp_path):
     from pepsicode.evals.comparison import compare_reports
 
@@ -294,6 +299,7 @@ def test_comparison_rejects_changed_protocol_and_keeps_each_pair(tmp_path):
         compare_reports(tmp_path / "before/report.json", tmp_path / "after/report.json")
 
 
+@pytest.mark.slow
 def test_fixtures_cannot_pass_by_changing_public_tests_or_exiting_grader_early(tmp_path):
     workspace = tmp_path / "workspace"
     materialize(SMOKE, workspace)
@@ -315,6 +321,7 @@ def test_environment_does_not_leak_user_credentials_or_pythonpath(tmp_path, monk
     assert env["USERPROFILE"] == str(tmp_path / "home")
 
 
+@pytest.mark.slow
 def test_subprocess_deadline_is_recorded(tmp_path):
     env = isolated_environment(tmp_path / "home")
     result = run_process([sys.executable, "-c", "import time; time.sleep(30)"], cwd=tmp_path, env=env, timeout=0.2)

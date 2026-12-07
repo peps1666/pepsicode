@@ -278,7 +278,7 @@ class TraceManager:
                 for record in self._read_archive()
                 if record["trace_id"] not in nodes
             ]
-            if include_history and archived
+            if include_history and archived and self._read_archive is not None
             else []
         )
         return sequence, [*history, *nodes.values()]
@@ -294,7 +294,9 @@ class TraceManager:
 
     def serialize(self) -> dict:
         sequence, nodes, archived = self._snapshot()
-        history = [record for record in self._read_archive() if record["trace_id"] not in nodes] if archived else []
+        history = []
+        if archived and self._read_archive is not None:
+            history = [record for record in self._read_archive() if record["trace_id"] not in nodes]
         return {
             "version": TRACE_VERSION,
             "sequence": sequence,
@@ -376,7 +378,7 @@ class TraceManager:
             if node is not None:
                 return replace(node)
             archived = self._has_archive
-        if archived:
+        if archived and self._read_archive is not None:
             return next(
                 (
                     _decode_node({"session_id": self.session_id, **item})

@@ -131,7 +131,15 @@ def test_search_cannot_discover_tools_outside_filtered_registry(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "value", [{}, {"query": ""}, {"query": "docker", "limit": True}, {"query": "docker", "limit": 100}]
+    "value",
+    [
+        {},
+        {"query": ""},
+        {"query": "docker", "limit": True},
+        {"query": "docker", "limit": 100},
+        {"query": "*", "offset": -1},
+        {"query": "*", "offset": True},
+    ],
 )
 def test_tool_search_validates_arguments(tmp_path, value):
     assert not registry().execute("search_tools", value, ToolContext(str(tmp_path))).ok
@@ -195,11 +203,6 @@ def test_core_tool_overrides_are_used_instead_of_fixed_names():
         core_tools=["mcp__docker__logs"],
     )
     assert [tool.name for tool in tools.model_tools()] == ["mcp__docker__logs", "search_tools"]
-
-
-@pytest.mark.parametrize("value", [{"query": "*", "offset": -1}, {"query": "*", "offset": True}])
-def test_catalog_pagination_validates_arguments(tmp_path, value):
-    assert not registry().execute("search_tools", value, ToolContext(str(tmp_path))).ok
 
 
 def test_copying_discovery_into_filtered_registry_rebinds_its_scope(tmp_path):

@@ -11,6 +11,7 @@ availability checks, and multi-source loading.
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -257,8 +258,8 @@ class CommandRegistry:
                 for cmd in commands:
                     if cmd.name not in self._commands:
                         self.register(cmd)
-            except Exception:
-                pass
+            except Exception as error:
+                logging.getLogger(__name__).debug("Plugin command loader failed (%s)", type(error).__name__)
 
         # Filter by availability
         return [cmd for cmd in self._commands.values() if cmd.meets_availability(mode)]
@@ -298,13 +299,14 @@ def create_builtin_commands(
     Returns:
         List of built-in commands
     """
-    commands = []
+    commands: list[CommandBase] = []
 
     # /cost - Show cost report
     def cost_handler(args: str, context: dict) -> str:
         if cost_tracker:
             detailed = "--detailed" in args or "-d" in args
-            return cost_tracker.format_cost_report(detailed=detailed)
+            report: str = cost_tracker.format_cost_report(detailed=detailed)
+            return report
         return "Cost tracking not initialized."
 
     commands.append(

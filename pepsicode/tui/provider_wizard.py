@@ -110,7 +110,7 @@ def wizard_event(wizard: ProviderWizard, event) -> str | None:
                 wizard.error = "接口返回了空列表，请返回检查 API 地址或账号权限。"
                 return None
             if current == "authType":
-                value = ["bearer", "api_key"][wizard.selected]
+                value: str | bool = ["bearer", "api_key"][wizard.selected]
             elif current == "model" and models:
                 value = models[wizard.selected]["id"]
             elif current == "modelsUrl" and wizard.no_catalog:

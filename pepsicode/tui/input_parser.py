@@ -193,7 +193,7 @@ def parse_escape_sequence(chunk: str) -> tuple[ParsedInputEvent | None, int]:
     if csi_cursor_match:
         ctrl, meta, _ = _decode_csi_modifiers(csi_cursor_match.group(1))
         key_char = csi_cursor_match.group(2)
-        name_map: dict[str, str] = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end"}
+        name_map = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end"}
         return KeyEvent(name=name_map[key_char], ctrl=ctrl, meta=meta), csi_cursor_match.end()
 
     # xterm modifyOtherKeys: ESC[27;modifier;codepoint~ (e.g. Ctrl+Shift+C)
@@ -256,8 +256,8 @@ def parse_escape_sequence(chunk: str) -> tuple[ParsedInputEvent | None, int]:
     ss3_match = _SS3_RE.match(chunk)
     if ss3_match:
         key_char = ss3_match.group(1)
-        name_map: dict[str, str] = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end"}
-        return KeyEvent(name=name_map[key_char], ctrl=False, meta=False), ss3_match.end()
+        ss3_names = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end"}
+        return KeyEvent(name=ss3_names[key_char], ctrl=False, meta=False), ss3_match.end()
 
     # Terminals commonly encode Alt+Enter as ESC followed by CR or LF.
     # Decode it before Alt+char so it cannot become text in the draft.

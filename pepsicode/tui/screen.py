@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import re
 import sys
@@ -106,9 +107,9 @@ class FrameRenderer:
                     frame[index] = highlight_columns(frame[index], *span)
         elif self.selection is not None and not self.selection.is_empty:
             for index, line in enumerate(frame):
-                span = self.selection.columns_for_row(index)
-                if span is not None:
-                    frame[index] = highlight_columns(line, *span)
+                selection_span = self.selection.columns_for_row(index)
+                if selection_span is not None:
+                    frame[index] = highlight_columns(line, *selection_span)
         previous = self._lines if self._size == (cols, rows) else []
         updates: list[str] = []
         for index, line in enumerate(frame):
@@ -236,8 +237,8 @@ def _restore_windows_console_mode() -> None:
         kernel32.SetConsoleMode(h_in, _original_input_mode)
         _original_input_mode = None
         _vt_enabled = False
-    except Exception:
-        pass
+    except (OSError, AttributeError, ImportError) as error:
+        logging.getLogger(__name__).debug("Windows console mode restoration failed (%s)", type(error).__name__)
 
 
 # ---------------------------------------------------------------------------

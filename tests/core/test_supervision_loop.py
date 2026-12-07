@@ -52,6 +52,8 @@ from pepsicode.tools.task_state import task_state_tool
 from pepsicode.tools.write_file import write_file_tool
 from pepsicode.types import AgentStep, StreamToken
 
+pytestmark = pytest.mark.slow
+
 COMBINED_CHECK = """
 from pathlib import Path
 a, b = Path('alpha.txt'), Path('beta.txt')
@@ -90,11 +92,8 @@ def commit_args(name):
     return ["-c", f"user.name={name}", "-c", f"user.email={name}@example.invalid"]
 
 
-def build_project(tmp_path, monkeypatch, check_source):
-    git(tmp_path, "init")
-    (tmp_path / "check.py").write_text(check_source, encoding="utf-8")
-    git(tmp_path, "add", "check.py")
-    git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "baseline")
+def build_project(tmp_path, monkeypatch, git_repository, check_source):
+    git_repository(tmp_path, {"check.py": check_source}, message="baseline")
     monkeypatch.setattr(config, "PEPSI_CODE_DIR", tmp_path / "state")
     monkeypatch.setattr(sessions, "PEPSI_CODE_DIR", config.PEPSI_CODE_DIR)
     monkeypatch.setattr(sessions, "SESSIONS_DIR", config.PEPSI_CODE_DIR / "sessions")
@@ -104,8 +103,8 @@ def build_project(tmp_path, monkeypatch, check_source):
 
 
 @pytest.fixture
-def feature_project(tmp_path, monkeypatch):
-    session, permissions = build_project(tmp_path, monkeypatch, FEATURE_CHECK)
+def feature_project(tmp_path, monkeypatch, git_repository):
+    session, permissions = build_project(tmp_path, monkeypatch, git_repository, FEATURE_CHECK)
     try:
         yield session, permissions
     finally:
@@ -113,8 +112,8 @@ def feature_project(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def combined_project(tmp_path, monkeypatch):
-    session, permissions = build_project(tmp_path, monkeypatch, COMBINED_CHECK)
+def combined_project(tmp_path, monkeypatch, git_repository):
+    session, permissions = build_project(tmp_path, monkeypatch, git_repository, COMBINED_CHECK)
     try:
         yield session, permissions
     finally:
@@ -122,8 +121,8 @@ def combined_project(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def conflict_project(tmp_path, monkeypatch):
-    session, permissions = build_project(tmp_path, monkeypatch, CONFLICT_CHECK)
+def conflict_project(tmp_path, monkeypatch, git_repository):
+    session, permissions = build_project(tmp_path, monkeypatch, git_repository, CONFLICT_CHECK)
     try:
         yield session, permissions
     finally:

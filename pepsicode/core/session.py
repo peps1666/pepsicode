@@ -12,7 +12,8 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, cast
@@ -30,6 +31,7 @@ logger = get_logger("session")
 SESSIONS_DIR = PEPSI_CODE_DIR / "sessions"
 AUTOSAVE_INTERVAL_SECONDS = 30  # Minimum seconds between autosaves
 _STORE_LOCK = threading.RLock()
+_INDEX_CACHE: tuple[Path, Path, tuple[int, int], dict[str, SessionMetadata]] | None = None
 _GIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 
 
@@ -79,7 +81,7 @@ def _read_git_head(checkout: Path) -> str | None:
     return None
 
 
-def _atomic_write(path: Path, content: str) -> None:
+def _atomic_write(path: Path, content: str) -> tuple[int, int]:
     temporary = None
     try:
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False) as stream:
@@ -87,7 +89,9 @@ def _atomic_write(path: Path, content: str) -> None:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+        signature = _index_signature(temporary.stat())
         os.replace(temporary, path)
+        return signature
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -123,7 +127,7 @@ class SessionData:
     messages: list[dict[str, Any]] = field(default_factory=list)
     transcript_entries: list[dict[str, Any]] = field(default_factory=list)
     history: list[str] = field(default_factory=list)
-    permissions_summary: dict[str, Any] = field(default_factory=dict)
+    permissions_summary: dict[str, Any] | list[str] = field(default_factory=dict)
     skills: list[dict[str, Any]] = field(default_factory=list)
     mcp_servers: list[dict[str, Any]] = field(default_factory=list)
     permission_mode: str = "default"
@@ -214,35 +218,59 @@ def resolve_session_id(session_id: str) -> str | None:
 
 def _load_session_index() -> dict[str, SessionMetadata]:
     """Load the session index (lightweight metadata for all sessions)."""
+    global _INDEX_CACHE
     index_path = _session_index_file()
-    if not index_path.exists():
-        return {}
-    try:
-        raw = index_path.read_text(encoding="utf-8")
-        data = json.loads(raw)
-        return {sid: SessionMetadata(**meta) for sid, meta in data.items()}
-    except (json.JSONDecodeError, TypeError, KeyError):
-        return {}
+    with _STORE_LOCK:
+        try:
+            signature = _index_signature(index_path.stat())
+            key = (index_path, SESSIONS_DIR, signature)
+            if _INDEX_CACHE is not None and _INDEX_CACHE[:3] == key:
+                return _INDEX_CACHE[3].copy()
+            with index_path.open(encoding="utf-8") as stream:
+                signature = _index_signature(os.fstat(stream.fileno()))
+                data = json.load(stream)
+            if not isinstance(data, dict):
+                raise TypeError("Session index must be an object")
+            index = {sid: SessionMetadata(**meta) for sid, meta in data.items()}
+            _INDEX_CACHE = (index_path, SESSIONS_DIR, signature, index)
+            return index.copy()
+        except (FileNotFoundError, ValueError, TypeError):
+            _INDEX_CACHE = None
+            return {}
+
+
+def _index_signature(info: os.stat_result) -> tuple[int, int]:
+    return info.st_mtime_ns, info.st_size
+
+
+@contextmanager
+def _lock_session_index():
+    """Serialize index read/modify/write across local session processes."""
+    index_path = _session_index_file()
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    with index_path.with_suffix(".lock").open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        # Closing the handle releases the OS lock on both platforms.
+        yield
 
 
 def _save_session_index(index: dict[str, SessionMetadata]) -> None:
     """Save the session index."""
+    global _INDEX_CACHE
     PEPSI_CODE_DIR.mkdir(parents=True, exist_ok=True)
     SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-    serializable = {
-        sid: {
-            "session_id": meta.session_id,
-            "created_at": meta.created_at,
-            "updated_at": meta.updated_at,
-            "first_message": meta.first_message,
-            "last_message": meta.last_message,
-            "message_count": meta.message_count,
-            "workspace": meta.workspace,
-            "has_visible_content": meta.has_visible_content,
-        }
-        for sid, meta in index.items()
-    }
-    _atomic_write(_session_index_file(), json.dumps(serializable, indent=2) + "\n")
+    index_path = _session_index_file()
+    serializable = {sid: vars(meta) for sid, meta in index.items()}
+    signature = _atomic_write(index_path, json.dumps(serializable, separators=(",", ":")) + "\n")
+    _INDEX_CACHE = (index_path, SESSIONS_DIR, signature, index)
 
 
 def _has_recoverable_content(session: SessionData, *, include_service: bool = True) -> bool:
@@ -345,16 +373,20 @@ def _save_session_locked(session: SessionData) -> None:
             "has_visible_content": session.metadata.has_visible_content,
         },
     }
-    _atomic_write(session_path, json.dumps(serializable, indent=2, ensure_ascii=False) + "\n")
+    _atomic_write(session_path, json.dumps(serializable, separators=(",", ":"), ensure_ascii=False) + "\n")
     session.agent_traces.set_persistence_error(None)
     session.agent_traces.retain_recent(traces_payload["records"])
 
     # The session file is the authoritative commit. An auxiliary index failure
     # must not report rejection after input has already been durably accepted.
     try:
-        index = _load_session_index()
-        index[session.session_id] = session.metadata
-        _save_session_index(index)
+        with _lock_session_index():
+            index = _load_session_index()
+            previous = index.get(session.session_id)
+            # Background saves still refresh the authoritative timestamp.
+            if previous is None or replace(previous, updated_at=session.updated_at) != session.metadata:
+                index[session.session_id] = replace(session.metadata)
+                _save_session_index(index)
     except OSError as error:
         logger.warning("Session committed but its listing index could not be updated: %s", error)
 
@@ -506,7 +538,7 @@ def same_workspace(left: str, right: str) -> bool:
 def list_sessions(workspace: str | None = None) -> list[SessionMetadata]:
     """List available sessions, optionally scoped to one workspace."""
     index = _load_session_index()
-    sessions = [meta for sid, meta in index.items() if _session_file(sid).exists()]
+    sessions = [replace(meta) for sid, meta in index.items() if _session_file(sid).exists()]
     if workspace is not None:
         sessions = [meta for meta in sessions if same_workspace(meta.workspace, workspace)]
     visible = []
@@ -531,10 +563,11 @@ def delete_session(session_id: str) -> bool:
         return False
 
     try:
-        session_path.unlink()
-        index = _load_session_index()
-        index.pop(session_id, None)
-        _save_session_index(index)
+        with _STORE_LOCK, _lock_session_index():
+            session_path.unlink()
+            index = _load_session_index()
+            if index.pop(session_id, None) is not None:
+                _save_session_index(index)
         return True
     except OSError:
         return False

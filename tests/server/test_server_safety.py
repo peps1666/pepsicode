@@ -131,6 +131,7 @@ def test_slow_agent_subscriber_coalesces_updates_without_blocking_commit(isolate
     asyncio.run(scenario())
 
 
+@pytest.mark.slow
 def test_real_socket_cannot_read_session_metadata_without_authentication(isolated_sessions):
     root = isolated_sessions
     session = create_new_session(str(root))

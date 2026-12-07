@@ -12,6 +12,8 @@ from pepsicode.llm.cost_tracker import CostTracker
 from pepsicode.orchestration.process_channel import WorkerProcessError, WorkerProtocolError, run_worker_process
 from pepsicode.permissions import PermissionManager
 
+pytestmark = pytest.mark.slow
+
 _CHILD = """
 import json
 import os

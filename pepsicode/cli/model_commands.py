@@ -73,7 +73,7 @@ def handle_model_command(
             entries = provider_catalog(runtime)
             return (
                 "当前服务商："
-                + runtime.get("provider", "单接口配置")
+                + str(runtime.get("provider", "单接口配置"))
                 + "\n"
                 + (
                     "\n".join(
@@ -93,7 +93,7 @@ def handle_model_command(
             model = values[1] if len(values) == 2 else candidate.get("model", "")
             if not model or model_selection_error(candidate, model):
                 return (
-                    candidate.get("catalogError", "")
+                    str(candidate.get("catalogError", ""))
                     + "\n请指定模型：/provider "
                     + values[0]
                     + " <model-id>\n"
@@ -134,7 +134,7 @@ def handle_model_command(
         update_context_window(runtime, context_manager)
         source = "API 返回的模型" if runtime.get("_catalogAuthoritative") else "本地配置（未验证可用性）"
         return (
-            runtime.get("catalogError", "")
+            str(runtime.get("catalogError", ""))
             + f"\n{source}:\n"
             + "\n".join(
                 f"{'*' if item['id'] == runtime['model'] else ' '} {item['name']} ({item['id']})  [{', '.join(item['reasoningLevels'])}]"

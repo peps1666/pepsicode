@@ -201,6 +201,7 @@ def test_read_only_tool_never_implies_a_workspace_change(tmp_path):
     assert tools.mutation_count == 0
 
 
+@pytest.mark.slow
 def test_retry_budget_is_not_silently_capped_at_ten_and_patience_is_configurable(tmp_path):
     count = []
     runtime = {

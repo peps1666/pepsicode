@@ -49,9 +49,9 @@ def references(path: Path, name: str) -> list[dict]:
         except (tokenize.TokenError, IndentationError):
             pass
     else:
-        for token in _JS_TOKEN.finditer(text):
-            if token.group() == name:
-                start = token.start()
+        for match in _JS_TOKEN.finditer(text):
+            if match.group() == name:
+                start = match.start()
                 found.append({"line": text.count("\n", 0, start) + 1, "column": start - text.rfind("\n", 0, start)})
     lines = text.splitlines()
     return [

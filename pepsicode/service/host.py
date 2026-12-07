@@ -14,6 +14,7 @@ The host never runs turns itself — turns still start through the server's
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import asdict
@@ -296,8 +297,10 @@ class ServiceHost:
     def write_health(self) -> None:
         try:
             service_state.write_health(self.workspace, self.health_snapshot())
-        except Exception:  # noqa: BLE001 — health must never take the service down
-            pass
+        except Exception as error:
+            logging.getLogger(__name__).debug(
+                "Service health snapshot could not be persisted (%s)", type(error).__name__
+            )
 
     # -- credentials & shutdown ----------------------------------------------
 

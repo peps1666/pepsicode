@@ -96,7 +96,7 @@ def render_agent_panel(
         lines.append(f"{TEXT_FAINT}Ctrl+B 收起面板 · /panel auto{RESET}")
         return [truncate_plain(line, width) for line in lines[:height]], actions
 
-    lines: list[str] = []
+    lines = []
     if todo_items:
         todo_budget = min(len(todo_items) + 1, max(3, height // 2 - 1)) if has_agents else max(2, height - 2)
         lines.extend(_render_todo_section(todo_items, width, todo_budget))

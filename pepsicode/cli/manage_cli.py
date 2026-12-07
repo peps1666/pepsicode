@@ -99,7 +99,7 @@ def _handle_mcp_command(cwd: str, args: list[str]) -> bool:
             raise RuntimeError("Missing MCP server name or command.")
         name = head.pop(0)
         url = _take_option(head, "--url")
-        protocol = _take_option(head, "--protocol")
+        http_protocol = _take_option(head, "--protocol")
         env = _parse_env_pairs(_take_repeat_option(head, "--env"))
         headers = _parse_env_pairs(_take_repeat_option(head, "--header"))
         if head:
@@ -110,7 +110,7 @@ def _handle_mcp_command(cwd: str, args: list[str]) -> bool:
             "command": command,
             "args": command_args,
             "env": env or None,
-            "protocol": protocol,
+            "protocol": http_protocol,
         }
         if url:
             server_config["url"] = url
@@ -187,11 +187,11 @@ def _handle_skills_command(cwd: str, args: list[str]) -> bool:
     if subcommand == "remove":
         if not rest:
             raise RuntimeError("Missing skill name.")
-        result = remove_managed_skill(cwd, rest[0], scope=scope)
-        if not result["removed"]:
-            print(f"Skill {rest[0]} not found at {result['targetPath']}")
+        removal = remove_managed_skill(cwd, rest[0], scope=scope)
+        if not removal["removed"]:
+            print(f"Skill {rest[0]} not found at {removal['targetPath']}")
             return True
-        print(f"Removed skill {rest[0]} from {result['targetPath']}")
+        print(f"Removed skill {rest[0]} from {removal['targetPath']}")
         return True
     _print_usage()
     return True

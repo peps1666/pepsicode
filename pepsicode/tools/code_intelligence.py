@@ -56,7 +56,7 @@ def _apply_rename(edit: dict, manager: LanguageServers, context, client=None) ->
         if version is not None and not any(item and item[1] == version for item in client_versions):
             raise ValueError("Rename edit targets an unknown or stale document version")
         changes[uri] = document["edits"]
-    planned = []
+    planned: list[tuple[Path, bytes, bytes]] = []
     for uri, edits in changes.items():
         parsed = urlsplit(uri)
         if parsed.scheme != "file" or parsed.netloc not in {"", "localhost"}:
@@ -103,15 +103,15 @@ def _apply_rename(edit: dict, manager: LanguageServers, context, client=None) ->
         raise RuntimeError("Rename cancelled before writing")
     written = []
     try:
-        for path, previous, updated in planned:
+        for path, previous, updated_bytes in planned:
             if FILES.read_bytes(path) != previous:
                 raise ValueError(f"File changed while applying rename: {path}")
-            _replace_file(path, updated, expected=file_version(previous))
-            written.append((path, previous, updated))
+            _replace_file(path, updated_bytes, expected=file_version(previous))
+            written.append((path, previous, updated_bytes))
     except (OSError, ValueError):
-        for path, previous, updated in reversed(written):
-            if FILES.read_bytes(path) == updated:
-                _replace_file(path, previous, expected=file_version(updated))
+        for path, previous, updated_bytes in reversed(written):
+            if FILES.read_bytes(path) == updated_bytes:
+                _replace_file(path, previous, expected=file_version(updated_bytes))
         raise
     return {"changed_files": [str(path) for path, _, _ in planned]}
 

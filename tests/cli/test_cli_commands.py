@@ -45,3 +45,12 @@ def test_format_slash_commands_includes_history_and_retry() -> None:
     commands = format_slash_commands()
     assert "/history" in commands
     assert "/retry" in commands
+
+
+def test_config_diagnostic_format(tmp_path):
+    from pepsicode.config import format_config_diagnostic
+
+    result = format_config_diagnostic(tmp_path)
+    assert "Configuration Diagnostics" in result
+    assert "Status:" in result
+    assert "=" * 40 in result

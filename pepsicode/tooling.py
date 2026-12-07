@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 import json
 import logging
 import math
@@ -130,7 +131,7 @@ class ToolResult:
     output: str
     backgroundTask: BackgroundTaskResult | None = None
     awaitUser: bool = False
-    status: ToolStatus | None = None
+    status: ToolStatus | str | None = None
     exit_code: int | None = None
     execution_id: str | None = field(default=None, compare=False)
     details: dict[str, Any] | None = field(default=None, compare=False)
@@ -259,7 +260,7 @@ class ToolRegistry:
         self.mutation_count = 0
         self.verified_mutation_count = 0
         self.deferred = deferred
-        self._search_aliases = {
+        self._search_aliases: dict[str, str | list[str]] = {
             "数据库": "database sql db",
             "浏览器": "browser playwright",
             "测试": "test pytest",
@@ -470,10 +471,10 @@ class ToolRegistry:
     def list(self) -> list[ToolDefinition]:
         return list(self._tools)
 
-    def get_skills(self) -> list[dict[str, Any]]:
+    def get_skills(self) -> builtins.list[dict[str, Any]]:
         return list(self._skills)
 
-    def refresh_skills(self, cwd: str) -> list[dict[str, Any]]:
+    def refresh_skills(self, cwd: str) -> builtins.list[dict[str, Any]]:
         from dataclasses import asdict
 
         from pepsicode.context.skills import discover_skills
@@ -483,7 +484,7 @@ class ToolRegistry:
             self._skills = skills
         return self.get_skills()
 
-    def get_mcp_servers(self) -> list[dict[str, Any]]:
+    def get_mcp_servers(self) -> builtins.list[dict[str, Any]]:
         return list(self._mcp_servers)
 
     def record_mutations(self, count: int) -> None:

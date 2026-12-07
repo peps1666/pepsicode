@@ -97,7 +97,8 @@ def _get_table_row_count(conn: Any, table_name: str) -> int:
     """Get row count for a table."""
     cursor = conn.cursor()
     cursor.execute(f"SELECT COUNT(*) FROM {table_name}")
-    return cursor.fetchone()[0]
+    count: int = cursor.fetchone()[0]
+    return count
 
 
 def _get_table_indexes(conn: Any, table_name: str) -> list[dict[str, Any]]:
@@ -240,7 +241,7 @@ def _run(input_data: dict, context) -> ToolResult:
                     output=f"鉂?Table '{table}' not found. Available tables: {', '.join(tables)}",
                 )
 
-            columns = _get_table_schema(conn, table)
+            table_schema = _get_table_schema(conn, table)
             row_count = _get_table_row_count(conn, table)
             table_indexes = _get_table_indexes(conn, table)
 
@@ -249,7 +250,7 @@ def _run(input_data: dict, context) -> ToolResult:
             lines.append("")
             lines.append("Columns:")
 
-            for col in columns:
+            for col in table_schema:
                 pk_marker = " 🔑" if col["pk"] else ""
                 nullable = "" if col["notnull"] else " (nullable)"
                 default = f" = {col['default']}" if col["default"] is not None else ""
@@ -308,7 +309,6 @@ def _run(input_data: dict, context) -> ToolResult:
 
                 for row in rows[:50]:  # Limit display to 50 rows
                     row_dict = dict(row)
-                    row_str = {col: str(row_dict.get(col, ""))[:50] for col in columns}
                     row_strs.append(row_dict)
 
                     for col in columns:
@@ -333,6 +333,7 @@ def _run(input_data: dict, context) -> ToolResult:
 
             return ToolResult(ok=True, output="\n".join(lines))
 
+        return ToolResult(ok=False, output=f"Unknown action: {action}")
     finally:
         conn.close()
 

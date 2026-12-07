@@ -21,7 +21,7 @@ def usage_snapshot(context_manager: Any, usage: dict[str, Any] | None) -> dict[s
     if context_manager is not None:
         stats = context_manager.get_stats()
         input_total = prompt_tokens(usage) if usage else 0
-        counted = input_total + int(usage.get("output_tokens", 0) or 0) if input_total else stats.total_tokens
+        counted = input_total + int(usage.get("output_tokens", 0) or 0) if usage and input_total else stats.total_tokens
         context = {
             "total_tokens": counted,
             "max_tokens": stats.context_window,

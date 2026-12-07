@@ -468,8 +468,8 @@ class PepsiCodeServer:
                     }
                 )
             await emit("connection/ready", ready)
-        except Exception:
-            pass
+        except Exception as error:
+            logger.debug("Connection-ready notification failed (%s)", type(error).__name__)
 
         async def publish_agents():
             last = None
@@ -583,8 +583,8 @@ class PepsiCodeServer:
             # An explicit detach ends this control connection cleanly.
             try:
                 await websocket.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as error:
+                logger.debug("Detached WebSocket cleanup failed (%s)", type(error).__name__)
 
     async def _run_turn_background(
         self,

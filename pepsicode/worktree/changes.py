@@ -16,7 +16,7 @@ def _run_git(args: list[str], cwd: str, timeout: int = 30) -> subprocess.Complet
     from pepsicode.subprocess_utils import hide_window_kwargs
 
     env = {**os.environ, **GIT_ENV}
-    return process_service.run(
+    result: subprocess.CompletedProcess[str] = process_service.run(
         ["git"] + args,
         cwd=cwd,
         capture_output=True,
@@ -25,6 +25,7 @@ def _run_git(args: list[str], cwd: str, timeout: int = 30) -> subprocess.Complet
         **hide_window_kwargs(),
         env=env,
     )
+    return result
 
 
 @dataclass

@@ -27,8 +27,8 @@ def compare_reports(before_path: Path, after_path: Path):
     if set(indexes[0]) != set(indexes[1]) or not indexes[0]:
         raise ValueError("Paired run identities must match")
     pairs = []
-    for key in sorted(indexes[0]):
-        left, right = indexes[0][key], indexes[1][key]
+    for pair_key in sorted(indexes[0]):
+        left, right = indexes[0][pair_key], indexes[1][pair_key]
         if left.get("case_sha256") != right.get("case_sha256"):
             raise ValueError("Paired fixture digests differ")
         pairs.append(

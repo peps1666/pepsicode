@@ -43,7 +43,8 @@ class WindowsProcessJob:
         self._handle = self._kernel.CreateJobObjectW(None, None)
         if not self._handle:
             raise ctypes.WinError(ctypes.get_last_error())
-        if not self._kernel.AssignProcessToJobObject(self._handle, int(process._handle)):
+        process_handle = int(process._handle)  # type: ignore[attr-defined]  # Windows CPython handle
+        if not self._kernel.AssignProcessToJobObject(self._handle, process_handle):
             error = ctypes.WinError(ctypes.get_last_error())
             self.close()
             raise error
