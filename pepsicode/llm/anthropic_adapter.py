@@ -575,6 +575,7 @@ class AnthropicModelAdapter:
         """Summarize an old transcript into key durable facts (compression L2).
 
         The context manager chunks inputs. Incomplete summaries are rejected.
+        This one-off request omits prompt cache directives even when conversation caching is enabled.
         """
         system = (
             "Create a structured development checkpoint for another agent to continue the task. "

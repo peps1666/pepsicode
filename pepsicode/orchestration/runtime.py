@@ -498,8 +498,9 @@ def _schedule(
                             item = claim_launch(
                                 session,
                                 generation=generation,
-                                eligible=lambda row, cand=candidate: eligible(row)
-                                and (cand is None or cand["attempt_id"] == row["attempt_id"]),
+                                eligible=lambda row, cand=candidate: (
+                                    eligible(row) and (cand is None or cand["attempt_id"] == row["attempt_id"])
+                                ),
                             )
                             if item is not None and scope is not None:
                                 stop = stops[item["attempt_id"]] = Event()

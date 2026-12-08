@@ -289,6 +289,7 @@ class ToolRegistry:
             if core_tools is not None
             else {
                 "read_file",
+                "read_context_artifact",
                 "list_files",
                 "grep_files",
                 "edit_file",
@@ -297,6 +298,7 @@ class ToolRegistry:
                 "ask_user",
                 "exit_plan_mode",
                 "task",
+                "todo_write",
                 "load_skill",
                 "code_intelligence",
             }

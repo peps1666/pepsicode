@@ -83,11 +83,25 @@ def create_default_tool_registry(
             mcp["dispose"]()
 
     mode = (runtime or {}).get("toolLoading", "auto")
-    if not isinstance(mode, str) or mode not in {"auto", "eager", "lazy"}:
+    if not isinstance(mode, str) or mode not in {"auto", "eager", "lazy", "minimal"}:
         dispose()
-        raise ValueError("toolLoading must be auto, eager, or lazy")
+        raise ValueError("toolLoading must be auto, eager, lazy, or minimal")
     if mode == "auto" and (runtime or {}).get("toolDiscoveryEnabled", True) is False:
         mode = "eager"
+    core_tools = (runtime or {}).get("toolCoreTools")
+    if mode == "minimal" and core_tools is None:
+        core_tools = {
+            "read_file",
+            "write_file",
+            "edit_file",
+            "run_command",
+            "grep_files",
+            "list_files",
+            "read_context_artifact",
+            "ask_user",
+            "exit_plan_mode",
+            "load_skill",
+        }
     registry = ToolRegistry(
         [
             # User interaction
@@ -162,7 +176,7 @@ def create_default_tool_registry(
         mcp_servers=mcp["servers"],
         disposer=dispose,
         deferred=mode != "eager",
-        core_tools=(runtime or {}).get("toolCoreTools"),
+        core_tools=core_tools,
         search_aliases=(runtime or {}).get("toolSearchAliases"),
     )
     if mode == "auto":

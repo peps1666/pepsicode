@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -17,7 +18,7 @@ from typing import Any
 
 from pepsicode.config import PEPSI_CODE_DIR
 from pepsicode.context.context_artifacts import ARTIFACT_REFERENCE_PATTERN
-from pepsicode.context.summarization import SummaryError, summarize_transcript
+from pepsicode.context.summarization import SUMMARY_INPUT_TOKENS, SummaryError, summarize_transcript
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -35,8 +36,8 @@ DEFAULT_CONTEXT_WINDOWS = {
     "default": 128_000,  # Fallback
 }
 
-# Auto-compaction threshold (95% of context window)
-AUTOCOMPACT_THRESHOLD = 0.95
+# Auto-compaction threshold
+AUTOCOMPACT_THRESHOLD = 0.88
 
 # Estimated tokens per character (rough average for English/Code)
 CHARS_PER_TOKEN = 4.0
@@ -52,6 +53,63 @@ PROTECTED_RECENT_GROUPS = 3
 MAX_COMPACTION_ATTEMPTS = 3
 MAX_ROLLING_SUMMARY_CHARS = 6_000
 MAX_ROLLING_ARTIFACT_IDS = 50
+MAX_MODIFIED_FILES = 64
+_PROJECTION_KINDS = frozenset({"agent-instructions-projection", "session-context-projection", "task-policy-projection"})
+_FILE_MUTATORS = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "patch_file",
+        "modify_file",
+        "multi_edit",
+        "notebook_edit",
+        "delete_file",
+        "rename_symbol",
+        "apply_patch",
+    }
+)
+_CHECK_COMMANDS = frozenset({"pytest", "ruff", "mypy", "pyright", "unittest", "vitest", "jest", "tsc"})
+_TEST_COMMANDS = frozenset({"npm", "pnpm", "yarn", "cargo", "go"})
+
+
+def _verification_command(arguments: dict[str, Any]) -> str:
+    from pepsicode.tools.run_command import split_command_line
+
+    command, args = arguments.get("command"), arguments.get("args")
+    if not isinstance(command, str):
+        return ""
+    try:
+        argv = [command, *map(str, args)] if isinstance(args, list) and args else split_command_line(command)
+    except ValueError:
+        return ""
+    if not argv:
+        return ""
+
+    def executable(value: str) -> str:
+        name = re.split(r"[/\\]", value.strip("\"'"))[-1].lower()
+        return re.sub(r"\.(exe|cmd|bat)$", "", name)
+
+    name = executable(argv[0])
+    rest = list(argv[1:])
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?|py", name):
+        while rest and rest[0].startswith("-") and rest[0] != "-m":
+            flag = rest.pop(0)
+            if flag in {"-W", "-X"} and rest:
+                rest.pop(0)
+            elif flag == "-c":
+                rest.clear()
+        if rest[:1] == ["-m"]:
+            rest = rest[1:]
+            name = executable(rest.pop(0)) if rest else ""
+    elif name in {"npx", "uv", "poetry", "pipenv"}:
+        if rest[:1] in (["run"], ["exec"]):
+            rest = rest[1:]
+        name = executable(rest.pop(0)) if rest else ""
+    if name in _CHECK_COMMANDS or name in _TEST_COMMANDS and rest[:1] == ["test"]:
+        return " ".join(argv)[:400]
+    if name in {"npm", "pnpm", "yarn"} and rest[:2] == ["run", "test"]:
+        return " ".join(argv)[:400]
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +223,7 @@ def _heuristic_summary(messages: list[dict[str, Any]]) -> str:
     """Regex fallback: extract file paths, tools used, and error lines."""
     files: list[str] = []
     tools_used: list[str] = []
-    errors: list[str] = []
+    errors: deque[str] = deque(maxlen=5)
     seen_files: set[str] = set()
     for m in messages:
         role = m.get("role", "")
@@ -179,7 +237,7 @@ def _heuristic_summary(messages: list[dict[str, Any]]) -> str:
                 seen_files.add(path)
                 files.append(path)
         for line in text.splitlines():
-            if _ERROR_PATTERN.search(line) and len(errors) < 5:
+            if _ERROR_PATTERN.search(line):
                 errors.append(line.strip()[:160])
     lines: list[str] = []
     if files:
@@ -193,10 +251,51 @@ def _heuristic_summary(messages: list[dict[str, Any]]) -> str:
 
 
 def _merge_rolling_summary(previous: str, current: str) -> str:
-    combined = "\n\n".join(part.strip() for part in (previous, current) if part.strip())
-    if len(combined) <= MAX_ROLLING_SUMMARY_CHARS:
-        return combined
-    raise SummaryError("Extractive checkpoint exceeds its budget; original context retained")
+    files, tools, errors, other = [], [], [], []
+    for part in (previous, current):
+        in_errors = False
+        for line in part.splitlines():
+            if line.startswith("- Files referenced: "):
+                files.extend(line.removeprefix("- Files referenced: ").split(", "))
+            elif line.startswith("- Tools used: "):
+                tools.extend(line.removeprefix("- Tools used: ").split(", "))
+            elif line == "- Notable errors/warnings:":
+                in_errors = True
+                continue
+            elif in_errors and line.startswith("  - "):
+                errors.append(line[4:])
+                continue
+            elif line.strip():
+                other.append(line)
+            in_errors = False
+
+    def section(heading: str, items: list[str], separator: str, budget: int) -> str:
+        entries = []
+        remaining = budget - len(heading)
+        for item in dict.fromkeys(items):
+            space = len(separator) if entries else 0
+            if len(item) + space <= remaining:
+                entries.append(item)
+                remaining -= len(item) + space
+        return heading + separator.join(entries) if entries else ""
+
+    # Reserve space for recent errors even if earlier checkpoints reference many files.
+    # For old model-produced checkpoints, carry forward a bounded excerpt of other facts.
+    other_text = "\n".join(other)[: MAX_ROLLING_SUMMARY_CHARS // 6]
+    budget = MAX_ROLLING_SUMMARY_CHARS - len(other_text) - 3
+    file_text = section("- Files referenced: ", files, ", ", budget // 2)
+    tool_text = section("- Tools used: ", tools, ", ", budget // 8)
+    error_text = section(
+        "- Notable errors/warnings:\n  - ",
+        list(reversed(errors)),
+        "\n  - ",
+        budget - len(file_text) - len(tool_text),
+    )
+    # Store errors in chronological order so the newest entries keep priority at the next merge.
+    if error_text:
+        heading, *entries = error_text.splitlines()
+        error_text = "\n".join([heading, *reversed(entries)])
+    return "\n".join(part for part in (other_text, file_text, tool_text, error_text) if part)
 
 
 def _render_orchestration_recovery() -> str:
@@ -291,6 +390,7 @@ class RecoveryState:
     current_tasks: list[str] = field(default_factory=list)
     last_verification: str | None = None
     workspace: str = ""
+    modified_files: list[str] = field(default_factory=list)
 
     def remember_file(self, path: str, operation: str, reason: str = "") -> None:
         candidate = path.strip()[:500]
@@ -299,6 +399,12 @@ class RecoveryState:
         self.recent_files = [item for item in self.recent_files if item.path != candidate]
         self.recent_files.append(RecentFile(path=candidate, operation=operation, reason=reason))
         self.recent_files = self.recent_files[-12:]
+
+    def remember_modified_file(self, path: str) -> None:
+        candidate = path.strip()[:500]
+        if candidate and candidate not in self.modified_files:
+            self.modified_files.append(candidate)
+            self.modified_files = self.modified_files[-MAX_MODIFIED_FILES:]
 
     def render(self) -> str:
         lines = ["Recovered working state:"]
@@ -312,6 +418,9 @@ class RecoveryState:
         if self.recent_files:
             lines.append("- Recent files:")
             lines.extend(f"  - {item.path[:500]} ({item.operation[:40]})" for item in self.recent_files[-8:])
+        if self.modified_files:
+            lines.append("- Modified files:")
+            lines.extend(f"  - {path}" for path in self.modified_files)
         if self.current_tasks:
             lines.append("- Current tasks:")
             lines.extend(f"  - {task[:500]}" for task in self.current_tasks[-8:])
@@ -328,12 +437,13 @@ class RecoveryState:
             "current_tasks": list(self.current_tasks),
             "last_verification": self.last_verification,
             "workspace": self.workspace,
+            "modified_files": list(self.modified_files),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> RecoveryState:
         data = data or {}
-        return cls(
+        state = cls(
             recent_files=[
                 RecentFile.from_dict(item) for item in data.get("recent_files", []) if isinstance(item, dict)
             ],
@@ -344,6 +454,10 @@ class RecoveryState:
             last_verification=data.get("last_verification"),
             workspace=str(data.get("workspace", "")),
         )
+        for path in data.get("modified_files", []):
+            if isinstance(path, str):
+                state.remember_modified_file(path)
+        return state
 
 
 @dataclass(slots=True)
@@ -499,6 +613,15 @@ def validate_tool_pairs(messages: list[dict[str, Any]]) -> list[str]:
     return issues
 
 
+def _projection_kind(message: dict[str, Any]) -> str:
+    source = message.get("source")
+    if message.get("role") == "user" and message.get("internal") and isinstance(source, dict):
+        kind = source.get("kind")
+        if isinstance(kind, str) and kind in _PROJECTION_KINDS:
+            return kind
+    return ""
+
+
 @dataclass
 class ContextManager:
     """Manages context window tracking and auto-compaction."""
@@ -554,12 +677,16 @@ class ContextManager:
     def _summarize_dropped(self, dropped: list[dict[str, Any]], previous: str = "") -> tuple[str, int, int]:
         if self.summarizer is None:
             return _merge_rolling_summary(previous, _heuristic_summary(dropped)), 0, 0
+        input_budget = SUMMARY_INPUT_TOKENS
+        if self.context_window >= 16_000:
+            input_budget = max(input_budget, min(48_000, int(self.context_window * 0.4)))
         result = summarize_transcript(
             _render_messages_for_summary(dropped),
             previous=previous,
             summarize=self.summarizer,
             estimate=estimate_tokens,
             max_chars=MAX_ROLLING_SUMMARY_CHARS,
+            input_budget=input_budget,
         )
         return result.text, result.calls, result.chunks
 
@@ -592,30 +719,39 @@ class ContextManager:
         arguments: dict[str, Any],
         output: str,
         ok: bool,
+        *,
+        status: str | None = None,
     ) -> None:
         """Update durable recovery hints from a completed tool call."""
-        if tool_name in {
+        if tool_name in _FILE_MUTATORS | {
             "read_file",
-            "write_file",
-            "edit_file",
-            "patch_file",
-            "modify_file",
-            "notebook_edit",
             "code_intelligence",
-            "rename_symbol",
             "grep_files",
-            "apply_patch",
             "grep",
             "glob",
         }:
             path = arguments.get("path") or arguments.get("file_path")
-            if isinstance(path, str):
+            paths = [path] if isinstance(path, str) else []
+            if tool_name == "multi_edit":
+                changes = arguments.get("changes")
+                if isinstance(changes, list):
+                    paths.extend(
+                        change["file"]
+                        for change in changes
+                        if isinstance(change, dict) and isinstance(change.get("file"), str)
+                    )
+            if tool_name == "rename_symbol" and ok:
+                try:
+                    result = json.loads(output)
+                except ValueError:
+                    result = None
+                if isinstance(result, dict) and isinstance(result.get("changed_files"), list):
+                    paths = [item for item in result["changed_files"] if isinstance(item, str)]
+            for path in paths:
                 operation = "error" if not ok else tool_name.removesuffix("_file")
                 self.recovery_state.remember_file(path, operation)
-        elif tool_name == "multi_edit":
-            for change in arguments.get("changes", []):
-                if isinstance(change, dict) and isinstance(change.get("file"), str):
-                    self.recovery_state.remember_file(change["file"], "multi_edit" if ok else "error")
+                if ok and tool_name in _FILE_MUTATORS and not arguments.get("dry_run"):
+                    self.recovery_state.remember_modified_file(path)
         elif tool_name == "load_skill" and ok:
             name = arguments.get("name")
             if isinstance(name, str) and name.strip():
@@ -634,6 +770,12 @@ class ContextManager:
             status = "passed" if ok else "failed"
             first_line = next((line.strip() for line in output.splitlines() if line.strip()), "")
             self.recovery_state.last_verification = f"{tool_name} {status}: {first_line}"[:500]
+        elif tool_name == "run_command":
+            command = _verification_command(arguments)
+            if command and status not in {"blocked", "cancelled", "running", "unknown"}:
+                outcome = "passed" if ok else "failed"
+                first_line = next((line.strip() for line in output.splitlines() if line.strip()), "")
+                self.recovery_state.last_verification = f"run_command {outcome} ({command}): {first_line}"[:500]
         elif tool_name in {"task_dispatch", "task_retry"} and ok:
             work_key = arguments.get("work_key") or arguments.get("attempt_id") or "work"
             first_line = next((line.strip() for line in output.splitlines() if line.strip()), "")
@@ -693,9 +835,11 @@ class ContextManager:
 
     def compaction_ceiling(self) -> int:
         """Leave bounded room for output and estimation error, even mid-turn."""
-        if self.output_reserve <= 0:
-            return int(self.context_window * AUTOCOMPACT_THRESHOLD)
         reserve = min(self.output_reserve, self.context_window // 4)
+        if self.context_window >= 32_000:
+            reserve = max(reserve, min(16_384, int(self.context_window * 0.12)))
+        if reserve <= 0:
+            return int(self.context_window * AUTOCOMPACT_THRESHOLD)
         return min(int(self.context_window * AUTOCOMPACT_THRESHOLD), int(self.context_window * 0.99) - reserve)
 
     def should_auto_compact(self) -> bool:
@@ -720,24 +864,39 @@ class ContextManager:
         target_tokens = min(int(self.context_window * COMPACT_TARGET_RATIO), int(self.compaction_ceiling() * 0.8))
         system_messages = [m for m in self.messages if m.get("role") == "system" and not m.get("_compaction_marker")]
         prior_markers = [m for m in self.messages if m.get("role") == "system" and m.get("_compaction_marker")]
-        other_messages = [m for m in self.messages if m.get("role") != "system"]
-        retained_markers: list[dict[str, Any]] = []
-        groups = _group_atomic_messages(other_messages)
+        seen_projections = set()
+        retained_messages = []
+        expired_projections = 0
+        for message in reversed(self.messages):
+            kind = _projection_kind(message)
+            if kind and kind in seen_projections:
+                expired_projections += 1
+                continue
+            if kind:
+                seen_projections.add(kind)
+            retained_messages.append(message)
+        retained_messages.reverse()
+        groups = _group_atomic_messages([m for m in retained_messages if m.get("role") != "system"])
         protected_group_count = min(max(0, self.protected_recent_groups), len(groups))
         droppable_count = len(groups) - protected_group_count
+        retained_count = sum(map(len, groups))
+        retained_tokens = estimate_messages_tokens(system_messages) + sum(map(estimate_messages_tokens, groups))
+        kept_projections = []
         dropped: list[dict[str, Any]] = []
-        while droppable_count > 0:
-            retained = [message for group in groups for message in group]
-            candidate = system_messages + retained_markers + retained
-            if estimate_messages_tokens(candidate) <= target_tokens:
+        cutoff = 0
+        while cutoff < droppable_count and retained_tokens > target_tokens:
+            first_group = groups[cutoff]
+            to_drop = [message for message in first_group if not _projection_kind(message)]
+            if retained_count - len(to_drop) < MIN_MESSAGES_TO_KEEP:
                 break
-            first_group = groups[0]
-            if len(retained) - len(first_group) < MIN_MESSAGES_TO_KEEP:
-                break
-            dropped.extend(groups.pop(0))
-            droppable_count -= 1
+            kept_projections.extend(message for message in first_group if _projection_kind(message))
+            dropped.extend(to_drop)
+            retained_count -= len(to_drop)
+            retained_tokens -= estimate_messages_tokens(to_drop)
+            cutoff += 1
+        groups = groups[cutoff:]
 
-        filtered = [message for group in groups for message in group]
+        filtered = kept_projections + [message for group in groups for message in group]
         call_ids = {str(m.get("toolUseId")) for m in filtered if m.get("role") == "assistant_tool_call"}
         result_ids = {str(m.get("toolUseId")) for m in filtered if m.get("role") == "tool_result"}
         repaired: list[dict[str, Any]] = []
@@ -756,6 +915,11 @@ class ContextManager:
         filtered = repaired
 
         if not dropped:
+            if expired_projections and not validate_tool_pairs(retained_messages):
+                self._accept_compaction(
+                    retained_messages, stats, fingerprint, before_estimated, "projection-pruning", 0
+                )
+                return self.messages
             self.last_compaction_error = "no eligible atomic message groups could be removed"
             self.circuit_breaker.record(
                 fingerprint=fingerprint,
@@ -804,7 +968,7 @@ class ContextManager:
         if artifact_ids:
             marker_body += "\n- Recoverable context artifacts: " + ", ".join(artifact_ids)
         compaction_marker = {"role": "system", "content": marker_body, "_compaction_marker": True}
-        compacted = system_messages + retained_markers + [compaction_marker] + filtered
+        compacted = system_messages + [compaction_marker] + filtered
         pairing_issues = validate_tool_pairs(compacted)
         after_estimated = estimate_messages_tokens(compacted)
         reduction_ratio = (before_estimated - after_estimated) / max(1, before_estimated)
@@ -824,6 +988,35 @@ class ContextManager:
             return self.messages
 
         now = time.time()
+        method = "model" if self.summarizer is not None else "extractive"
+        boundary = CompactBoundary(
+            version=1,
+            summary=summary_text,
+            compacted_message_count=len(dropped) + expired_projections,
+            before_tokens=stats.total_tokens,
+            after_tokens=after_estimated,
+            protected_tail_count=protected_tail_count,
+            artifact_ids=artifact_ids,
+            created_at=now,
+            summary_method=method,
+            summary_calls=summary_calls,
+            summary_chunks=summary_chunks,
+            warning=warning,
+        )
+        self._accept_compaction(compacted, stats, fingerprint, before_estimated, method, summary_calls)
+        self.compact_boundaries.append(boundary)
+        self.compact_boundaries = self.compact_boundaries[-10:]
+        return compacted
+
+    def _accept_compaction(
+        self,
+        compacted: list[dict[str, Any]],
+        stats: ContextStats,
+        fingerprint: str,
+        before_estimated: int,
+        method: str,
+        summary_calls: int,
+    ) -> None:
         from pepsicode.execution.runtime import current_scope
 
         scope = current_scope()
@@ -832,28 +1025,13 @@ class ContextManager:
                 "context/compacted",
                 before=self.messages,
                 after=compacted,
-                summary_method="model" if self.summarizer else "extractive",
+                summary_method=method,
                 summary_calls=summary_calls,
             )
-        boundary = CompactBoundary(
-            version=1,
-            summary=summary_text,
-            compacted_message_count=len(dropped),
-            before_tokens=stats.total_tokens,
-            after_tokens=after_estimated,
-            protected_tail_count=protected_tail_count,
-            artifact_ids=artifact_ids,
-            created_at=now,
-            summary_method="model" if self.summarizer is not None else "extractive",
-            summary_calls=summary_calls,
-            summary_chunks=summary_chunks,
-            warning=warning,
-        )
-        self.compact_boundaries.append(boundary)
-        self.compact_boundaries = self.compact_boundaries[-10:]
+        after_estimated = estimate_messages_tokens(compacted)
         self.compaction_history.append(
             {
-                "timestamp": now,
+                "timestamp": time.time(),
                 "before_tokens": stats.total_tokens,
                 "after_tokens": after_estimated,
                 "messages_removed": max(0, stats.messages_count - len(compacted)),
@@ -869,7 +1047,6 @@ class ContextManager:
             after_tokens=after_estimated,
             accepted=True,
         )
-        return compacted
 
     def get_context_summary(self) -> str:
         """Get a human-readable context usage summary."""

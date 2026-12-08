@@ -40,8 +40,12 @@ def split_by_tokens(text: str, budget: int, estimate: Callable[[str], int]) -> l
         piece = text[offset : offset + low]
         if estimate(piece) > budget:
             raise SummaryError("A character exceeds the summary input budget")
+        if offset + low < len(text):
+            newline = piece.rfind("\n", low * 4 // 5)
+            if newline >= 0 and estimate(piece[: newline + 1]) <= budget:
+                piece = piece[: newline + 1]
         chunks.append(piece)
-        offset += low
+        offset += len(piece)
     return chunks
 
 
@@ -54,13 +58,14 @@ def summarize_transcript(
     max_chars: int,
     max_tokens: int = SUMMARY_OUTPUT_TOKENS,
     max_calls: int = SUMMARY_MAX_CALLS,
+    input_budget: int = SUMMARY_INPUT_TOKENS,
 ) -> SummaryResult:
     """Visit all input, then reduce summaries; never slice a checkpoint to fit."""
     source = f"[Previous checkpoint]\n{previous}\n\n[New transcript]\n{transcript}"
     calls = 0
     first_chunks = 0
     for reduction in range(6):
-        chunks = split_by_tokens(source, SUMMARY_INPUT_TOKENS - 150, estimate)
+        chunks = split_by_tokens(source, input_budget - 150, estimate)
         if not reduction:
             first_chunks = len(chunks)
         if calls + len(chunks) > max_calls:
