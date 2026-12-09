@@ -4,8 +4,7 @@ Wraps :func:`pepsicode.core.agent_loop.run_agent_turn` with the three "connector
 that turn a single agent turn into a self-closing loop:
 
 * **Verifier** — independently checks whether the agent's output actually
-  meets the goal (default impl runs the project's tests via the
-  ``test_runner`` tool).
+  meets the goal.
 * **Iteration Policy** — when verification fails, nudges the agent to retry,
   escalating the instruction as retries mount, and stops early when the same
   failure repeats (no-progress convergence).
@@ -21,15 +20,16 @@ unless the caller asks for it.
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Protocol
 
 from pepsicode.core.agent_loop import run_agent_turn
-from pepsicode.core.task_tracker import Task, TaskManager
 from pepsicode.llm.cost_tracker import BudgetExceededError, CostTracker
 from pepsicode.permissions import PermissionManager
-from pepsicode.tooling import ToolContext, ToolRegistry
+from pepsicode.tooling import ToolRegistry
 from pepsicode.types import ChatMessage, ModelAdapter
 
 # Re-export so callers can import the budget error from the loop module too.
@@ -37,7 +37,6 @@ __all__ = [
     "BudgetExceededError",
     "Verifier",
     "VerificationResult",
-    "TestRunnerVerifier",
     "IterationStrategy",
     "LoopResult",
     "run_loop",
@@ -86,44 +85,6 @@ class Verifier(Protocol):
     ) -> VerificationResult: ...
 
 
-class TestRunnerVerifier:
-    """Default verifier: run the project's tests via the ``test_runner`` tool.
-
-    A directory with no tests returns ``status="not_run"`` so callers can
-    distinguish unverified work from passing tests. A genuine test failure
-    yields ``ok=False`` with the tool's output as ``details``.
-    """
-
-    # Tell pytest this is not a test class despite the ``Test`` prefix.
-    __test__ = False
-
-    _NO_TESTS_MARKER = "No test files found"
-
-    def __init__(self, path: str = ".") -> None:
-        self.path = path
-
-    def verify(
-        self,
-        *,
-        messages: list[ChatMessage],
-        tools: ToolRegistry,
-        cwd: str,
-        permissions: PermissionManager | None,
-    ) -> VerificationResult:
-        if tools.find("test_runner") is None:
-            # No test_runner registered -> nothing to verify against.
-            return VerificationResult(ok=False, reason="no test_runner tool available", status="not_run")
-
-        context = ToolContext(cwd=cwd, permissions=permissions)
-        result = tools.execute("test_runner", {"path": self.path}, context)
-
-        if self._NO_TESTS_MARKER in (result.output or ""):
-            return VerificationResult(ok=False, reason="no tests found, skipping", status="not_run")
-        if result.ok:
-            return VerificationResult(ok=True, reason="tests passed", details=result.output)
-        return VerificationResult(ok=False, reason="tests failed", details=result.output)
-
-
 # ---------------------------------------------------------------------------
 # Iteration policy
 # ---------------------------------------------------------------------------
@@ -153,6 +114,77 @@ class IterationStrategy:
 # ---------------------------------------------------------------------------
 
 
+class TaskStatus(str, Enum):
+    """Task status enum."""
+
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
+    UNVERIFIED = "unverified"
+
+
+@dataclass
+class Task:
+    """A single task item."""
+
+    id: str
+    description: str
+    status: TaskStatus = TaskStatus.PENDING
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    completed_at: float | None = None
+    error: str | None = None
+    # Loop-engineering retry bookkeeping. Defaults keep existing callers
+    # (which construct Task with only id/description) unchanged.
+    retry_count: int = 0
+    max_retries: int = 3
+    last_error: str | None = None
+
+    def complete(self) -> None:
+        """Mark task as completed."""
+        self.status = TaskStatus.COMPLETED
+        self.completed_at = time.time()
+        self.updated_at = time.time()
+
+    def fail(self, error: str) -> None:
+        """Mark task as failed."""
+        self.status = TaskStatus.FAILED
+        self.error = error
+        self.updated_at = time.time()
+
+    def cancel(self) -> None:
+        """Mark task as cancelled."""
+        self.status = TaskStatus.CANCELLED
+        self.updated_at = time.time()
+
+    def start(self) -> None:
+        """Mark task as in progress."""
+        self.status = TaskStatus.IN_PROGRESS
+        self.updated_at = time.time()
+
+    def increment_retry(self, error: str) -> bool:
+        """Record a failed attempt.
+
+        Args:
+            error: The reason this attempt failed.
+
+        Returns:
+            True if retries remain, False once the cap is reached (i.e. the
+            task is now blocked and should not be retried again).
+        """
+        self.retry_count += 1
+        self.last_error = error
+        self.updated_at = time.time()
+        return self.retry_count < self.max_retries
+
+    @property
+    def is_blocked(self) -> bool:
+        """Whether the retry cap has been reached (no further retries)."""
+        return self.retry_count >= self.max_retries
+
+
 @dataclass
 class LoopResult:
     """Final outcome of a :func:`run_loop` call."""
@@ -177,7 +209,6 @@ def run_loop(
     messages: list[ChatMessage],
     cwd: str,
     task: Task | None = None,
-    task_manager: TaskManager | None = None,
     cost_tracker: CostTracker | None = None,
     cost_limit_usd: float | None = None,
     max_iterations: int = 3,
@@ -321,7 +352,7 @@ def run_loop(
             elif last_verification.status == "blocked":
                 task.fail(last_verification.reason)
             else:
-                task.status = task.status.__class__.UNVERIFIED
+                task.status = TaskStatus.UNVERIFIED
             return LoopResult(False, iteration, messages, last_verification, task, last_verification.status)
 
         if last_verification.ok:

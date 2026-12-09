@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
 
+from pepsicode.atomic_io import atomic_write_json
 from pepsicode.llm.providers import auth_headers
 
 CACHE_SECONDS = 300
@@ -65,21 +64,11 @@ def _load_capability_cache(runtime: dict) -> list[dict]:
 
 def _save_capability_cache(runtime: dict, models: list[dict]) -> None:
     path = _cache_path(runtime)
-    tmp = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as out:
-            tmp = out.name
-            json.dump({"updatedAt": time.time(), "models": models}, out, ensure_ascii=False)
-        os.replace(tmp, path)
+        atomic_write_json(path, {"updatedAt": time.time(), "models": models}, indent=None, trailing_newline=False)
     except OSError:
         pass  # A read-only home must not prevent connecting to the provider.
-    finally:
-        if tmp and os.path.exists(tmp):
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
 
 
 class ModelDiscoveryError(ValueError):

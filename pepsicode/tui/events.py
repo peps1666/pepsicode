@@ -20,6 +20,7 @@ from pepsicode.llm.model_discovery import refresh_model_catalog
 from pepsicode.llm.model_settings import apply_model_settings, update_context_window
 from pepsicode.llm.provider_setup import probe_provider_setup, save_provider_setup
 from pepsicode.llm.providers import provider_runtime
+from pepsicode.runtime_bootstrap import RuntimeFactories, swap_provider_runtime
 from pepsicode.tui.chrome import get_permission_prompt_max_scroll_offset
 from pepsicode.tui.image_input import pasted_image_path
 from pepsicode.tui.input import line_edge_offset, move_cursor_vertical
@@ -212,24 +213,22 @@ def _handle_provider_wizard_event(
             else:
                 if state.is_busy:
                     raise ValueError("请等待当前对话结束后再保存")
-                runtime = args.runtime if args.runtime is not None else {"model": ""}
-                save_provider_setup(runtime, wizard.draft, wizard.candidate)
-                args.runtime = runtime
-                # Bootstrap first-run mock fallback into a real adapter without dropping history.
-                if isinstance(args.model, MockModelAdapter):
-                    old_tools = args.tools
-                    verification = snapshot_verification_state(old_tools, args.runtime)
-                    args.tools = app.create_default_tool_registry(
-                        args.cwd, runtime=runtime, cost_tracker=args.cost_tracker, trace_manager=args.trace_manager
-                    )
-                    args.model = AnthropicModelAdapter(runtime, args.tools)
-                    restore_verification_state(args.tools, runtime, verification)
-                    old_tools.dispose()
-                args.messages[:] = [message for message in args.messages if message.get("role") != "assistant_thinking"]
-                if args.context_manager is None:
-                    args.context_manager = ContextManager(model=runtime["model"])
-                apply_model_settings(runtime, runtime["model"], "default", context_manager=args.context_manager)
-                args.context_manager.summarizer = args.model.summarize
+                swap_provider_runtime(
+                    args,
+                    wizard.draft,
+                    wizard.candidate,
+                    factories=RuntimeFactories(
+                        make_tools=app.create_default_tool_registry,
+                        make_model=AnthropicModelAdapter,
+                        make_context=ContextManager,
+                    ),
+                    mock_model_type=MockModelAdapter,
+                    save_setup=save_provider_setup,
+                    snapshot_verification=snapshot_verification_state,
+                    restore_verification=restore_verification_state,
+                    apply_settings=apply_model_settings,
+                )
+                runtime = args.runtime
                 _sync_model_settings_state(args, state)
                 app._push_transcript_entry(
                     state, kind="assistant", body=f"已保存并启用 {runtime['providerName']}，模型：{runtime['model']}。"

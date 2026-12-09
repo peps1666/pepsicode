@@ -11,12 +11,12 @@ existing "will not auto-rerun" rule.
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 import threading
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+
+from pepsicode.atomic_io import atomic_write_json
 
 OUTBOX_VERSION = 1
 MAX_ITEMS = 512
@@ -49,19 +49,9 @@ class NotificationOutbox:
 
     def _save(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self._path.parent, suffix=".tmp", delete=False
-            ) as stream:
-                temporary = Path(stream.name)
-                json.dump({"version": OUTBOX_VERSION, "items": self._items}, stream, ensure_ascii=False, indent=2)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self._path)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        atomic_write_json(
+            self._path, {"version": OUTBOX_VERSION, "items": self._items}, trailing_newline=False, fsync=True
+        )
 
     # -- operations ----------------------------------------------------------
 

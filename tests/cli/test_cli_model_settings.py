@@ -11,7 +11,6 @@ import pytest
 from pepsicode.cli.cli_commands import find_matching_slash_commands, format_slash_commands, try_handle_local_command
 from pepsicode.context.context_manager import ContextManager
 from pepsicode.core.session import AutosaveManager, create_new_session, load_session
-from pepsicode.core.state import create_app_store
 from pepsicode.llm.anthropic_adapter import AnthropicModelAdapter
 from pepsicode.llm.mock_model import MockModelAdapter
 from pepsicode.main import _handle_local_command
@@ -52,7 +51,7 @@ def terminal(tmp_path, monkeypatch):
         context_manager=ContextManager(model=runtime["model"]),
     )
     session = create_new_session(str(tmp_path))
-    state = ScreenState(session=session, autosave=AutosaveManager(session), app_state=create_app_store())
+    state = ScreenState(session=session, autosave=AutosaveManager(session))
     return args, state
 
 
@@ -77,7 +76,6 @@ def test_tty_switches_live_adapter_and_persists_session(terminal):
     assert args.runtime is original_runtime is args.model.runtime
     assert args.messages is original_messages
     assert [message["role"] for message in args.messages] == ["system", "user"]
-    assert state.app_state.get_state().model == "deepseek-v4-pro"
     body = json.loads(args.model._build_stream_request(args.runtime["model"], "sys", []).data)
     assert body["model"] == "deepseek-v4-pro"
     assert body["thinking"] == {"type": "enabled"}

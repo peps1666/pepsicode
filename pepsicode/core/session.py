@@ -13,10 +13,10 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Any, cast
 
 from pepsicode.agents.trace import TraceManager
+from pepsicode.atomic_io import atomic_write_text
 from pepsicode.config import PEPSI_CODE_DIR
 from pepsicode.core.git_meta import _GIT_SHA as _GIT_SHA
 from pepsicode.core.git_meta import read_git_head
@@ -39,17 +39,7 @@ def _read_git_head(checkout: Path) -> str | None:
 
 
 def _atomic_write(path: Path, content: str) -> None:
-    temporary = None
-    try:
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    atomic_write_text(path, content, fsync=True)
 
 
 # ---------------------------------------------------------------------------

@@ -56,7 +56,7 @@ pepsicode/
   config.py              配置加载
   tooling.py             工具协议与注册表
   permissions.py         权限与 Plan 模式边界
-  core/                  代理引擎：agent_loop（主循环）、session、state、任务编排
+  core/                  代理引擎：agent_loop（主循环）、session、task_control、任务编排
   llm/                   模型层：anthropic_adapter、mock_model、重试与成本统计
   context/               上下文层：压缩恢复、记忆系统、系统提示词、skills
   intelligence/          语言服务接入与代码智能

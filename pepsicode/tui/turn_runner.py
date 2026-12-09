@@ -165,12 +165,6 @@ def _start_agent_turn(
     state._spinner_last_tick_at = 0.0
     state.cancellation_event.clear()
 
-    # Update app state
-    if state.app_state:
-        from pepsicode.core.state import set_busy
-
-        state.app_state.set_state(set_busy())
-
     rerender()
 
     pending_tool_entries: dict[str, list[int]] = defaultdict(list)

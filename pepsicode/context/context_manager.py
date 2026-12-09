@@ -7,14 +7,12 @@ auto-compaction to prevent context overflow in long conversations.
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Any
 
+from pepsicode.atomic_io import atomic_write_json
 from pepsicode.config import PEPSI_CODE_DIR
 from pepsicode.context.compaction import (  # noqa: F401 - compatibility exports
     _ERROR_PATTERN,
@@ -459,19 +457,7 @@ def save_context_state(manager: ContextManager) -> None:
         "circuit_breaker": manager.circuit_breaker.to_dict(),
     }
 
-    temporary = None
-    try:
-        with NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=state_path.parent, suffix=".tmp", delete=False
-        ) as stream:
-            temporary = stream.name
-            stream.write(json.dumps(state, indent=2, ensure_ascii=False))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, state_path)
-    finally:
-        if temporary is not None:
-            Path(temporary).unlink(missing_ok=True)
+    atomic_write_json(state_path, state, trailing_newline=False, fsync=True)
 
 
 def load_context_state() -> ContextManager | None:

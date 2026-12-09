@@ -169,7 +169,7 @@ def deliver_integration(
                 for rel in changes.get("deleted") or []:
                     target = repo / Path(rel)
                     if target.exists():
-                        target.unlink()
+                        FILES.delete(context, target)
 
             _journalled(
                 scope, context, f"m4-deliver:{integration['integration_id']}:local", "m4_deliver_directory", apply_local

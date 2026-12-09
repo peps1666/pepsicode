@@ -26,7 +26,7 @@ from pepsicode.llm.providers import model_settings_snapshot
 from pepsicode.permissions import PermissionManager
 from pepsicode.tooling import ToolRegistry
 from pepsicode.tools import create_default_tool_registry
-from pepsicode.types import ChatMessage
+from pepsicode.types import ChatMessage, ModelAdapter
 from pepsicode.workspace_permissions import get_workspace_default
 
 
@@ -56,6 +56,22 @@ class RuntimeServices:
     cost_tracker: CostTracker
     trace_manager: TraceManager
     memory_manager: MemoryManager
+
+
+def create_context_manager(
+    runtime: dict[str, Any] | None,
+    model: ModelAdapter,
+    *,
+    make_context: Callable[..., ContextManager] = ContextManager,
+) -> ContextManager | None:
+    if not runtime:
+        return None
+    context = make_context(model=runtime.get("model", "default"))
+    update_context_window(runtime, context)
+    summarize = getattr(model, "summarize", None)
+    if summarize is not None:
+        context.summarizer = summarize
+    return context
 
 
 def assemble_runtime(
@@ -98,13 +114,7 @@ def assemble_runtime(
         emit_runtime_hook(hook_engine, HookEvent.STARTUP, cwd, permissions)
 
         model = factories.make_mock_model() if runtime is None or use_mock else factories.make_model(runtime, tools)
-        context_manager = None
-        if runtime:
-            context_manager = factories.make_context(model=runtime.get("model", "default"))
-            update_context_window(runtime, context_manager)
-            summarize = getattr(model, "summarize", None)
-            if summarize is not None:
-                context_manager.summarizer = summarize
+        context_manager = create_context_manager(runtime, model, make_context=factories.make_context)
 
         memory_manager = (factories.make_memory or create_memory_manager)(cwd)
         cleanup.pop_all()
@@ -203,11 +213,11 @@ def capture_session_snapshot(
 BRANCH_METHODS = {"/tree": "session/checkout", "/fork": "session/fork", "/clone": "session/clone"}
 
 
-def parse_branch_command(text: str, *, include_retry: bool = False) -> tuple[str, str | None]:
+def parse_branch_command(text: str, *, include_retry: bool = False, usage: str | None = None) -> tuple[str, str | None]:
     parts = text.split()
     command = parts[0]
     if len(parts) > (1 if command in {"/clone", "/retry"} else 2):
-        usage = (
+        usage = usage or (
             "Usage: /tree [id], /fork [user-id], /clone, /retry"
             if include_retry
             else "Usage: /tree [entry-id], /fork [user-entry-id], /clone"

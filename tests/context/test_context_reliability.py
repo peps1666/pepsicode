@@ -161,11 +161,11 @@ def test_failed_checkpoint_replacement_preserves_previous_state(monkeypatch, tmp
     def fail(*_args):
         raise OSError("simulated replacement failure")
 
-    monkeypatch.setattr(module.os, "replace", fail)
+    monkeypatch.setattr("pepsicode.atomic_io.os.replace", fail)
     with pytest.raises(OSError):
         module.save_context_state(manager)
     assert (tmp_path / "context_state.json").read_bytes() == original
-    assert not list(tmp_path.glob("*.tmp"))
+    assert list(tmp_path.iterdir()) == [tmp_path / "context_state.json"]
 
 
 def test_summary_budget_exhaustion_is_an_error_instead_of_partial_success():

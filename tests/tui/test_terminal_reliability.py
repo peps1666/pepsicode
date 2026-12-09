@@ -201,6 +201,31 @@ def test_startup_resume_rejects_foreign_session_before_entering_raw_mode(termina
     raw.assert_not_called()
 
 
+@pytest.mark.parametrize("provided_context", [False, True])
+def test_tty_startup_reuses_supplied_context_manager(terminal, monkeypatch, provided_context):
+    args, _ = terminal
+    context = object() if provided_context else None
+    initialize = Mock(return_value=None)
+    monkeypatch.setattr(app, "_initialize_screen_state", initialize)
+    runtime = {"model": "test-model"}
+    app.run_tty_app(
+        runtime=runtime,
+        tools=args.tools,
+        model=args.model,
+        messages=args.messages,
+        cwd=args.cwd,
+        permissions=args.permissions,
+        memory=Mock(),
+        context_manager=context,
+    )
+
+    received = initialize.call_args.args[0].context_manager
+    if provided_context:
+        assert received is context
+    else:
+        assert received.model == runtime["model"]
+
+
 def test_finished_turn_autosaves_messages_and_transcript_before_exit(terminal):
     args, state = terminal
     messages = [*args.messages, {"role": "user", "content": "hello"}, {"role": "assistant", "content": "answer"}]

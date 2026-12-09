@@ -59,11 +59,6 @@ from pepsicode.core.session_tree import (
     recording_session,
     tree_view,
 )
-from pepsicode.core.state import (
-    AppState,
-    Store,
-    create_app_store,
-)
 from pepsicode.core.verification import (
     restore_verification_state,
     run_verified_turn,
