@@ -17,12 +17,12 @@ from __future__ import annotations
 import json
 import os
 import sys
-import tempfile
 import warnings
 from pathlib import Path
 from typing import Any
 
 from pepsicode.approval.types import ApprovalDecision, ApprovalKind, ApprovalOutcome
+from pepsicode.atomic_io import atomic_write_json
 from pepsicode.config import PEPSI_CODE_PERMISSIONS_PATH
 
 
@@ -317,15 +317,4 @@ def _write_permission_store(store: dict[str, Any]) -> None:
     """Persist the permission store atomically to avoid race conditions."""
     PEPSI_CODE_PERMISSIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-    fd, tmp_path = tempfile.mkstemp(dir=PEPSI_CODE_PERMISSIONS_PATH.parent, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(store, f, indent=2)
-            f.write("\n")
-        os.replace(tmp_path, PEPSI_CODE_PERMISSIONS_PATH)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    atomic_write_json(PEPSI_CODE_PERMISSIONS_PATH, store, ensure_ascii=True)
