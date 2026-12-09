@@ -38,6 +38,12 @@ class ToolDefinition:
 
     def __post_init__(self):
         original = self.run
+        module = getattr(original, "__module__", "")
+        if module.startswith("pepsicode.tools."):
+            from pepsicode.tools import _READ_ONLY_TOOLS
+
+            if (module, self.name) in _READ_ONLY_TOOLS:
+                self.capabilities.add(ToolCapability.READ_ONLY)
 
         @wraps(original)
         def scoped(arguments, context):

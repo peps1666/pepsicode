@@ -6,9 +6,7 @@ import argparse
 import os
 import sys
 
-from pepsicode.hooks import HookEvent
 from pepsicode.logging_config import get_logger
-from pepsicode.runtime_bootstrap import emit_runtime_hook
 
 
 def _print_hook_notifications(hook_engine) -> None:
@@ -152,6 +150,9 @@ def shutdown_runtime(cwd, tools, permissions, hook_engine, print_notifications=_
     logger.info("Shutting down...")
 
     try:
+        from pepsicode.hooks import HookEvent
+        from pepsicode.runtime_bootstrap import emit_runtime_hook
+
         emit_runtime_hook(hook_engine, HookEvent.SHUTDOWN, cwd, permissions)
         hook_engine.close()
         print_notifications(hook_engine)
