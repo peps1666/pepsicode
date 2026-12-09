@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import threading
 import time
 import uuid
@@ -19,6 +18,9 @@ from typing import Any, cast
 
 from pepsicode.agents.trace import TraceManager
 from pepsicode.config import PEPSI_CODE_DIR
+from pepsicode.core.git_meta import _GIT_SHA as _GIT_SHA
+from pepsicode.core.git_meta import read_git_head
+from pepsicode.core.session_recovery import _has_recoverable_content, recover_session, serialize_session
 from pepsicode.logging_config import get_logger
 
 logger = get_logger("session")
@@ -30,53 +32,10 @@ logger = get_logger("session")
 SESSIONS_DIR = PEPSI_CODE_DIR / "sessions"
 AUTOSAVE_INTERVAL_SECONDS = 30  # Minimum seconds between autosaves
 _STORE_LOCK = threading.RLock()
-_GIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 
 
 def _read_git_head(checkout: Path) -> str | None:
-    """Read the Git HEAD commit SHA of ``checkout`` without spawning a subprocess."""
-    dot_git = checkout / ".git"
-    try:
-        if dot_git.is_file():
-            marker = dot_git.read_text(encoding="utf-8").strip()
-            if not marker.startswith("gitdir:"):
-                return None
-            raw_dir = marker[len("gitdir:") :].strip()
-            git_dir = Path(raw_dir)
-            if not git_dir.is_absolute():
-                git_dir = (checkout / git_dir).resolve()
-        elif dot_git.is_dir():
-            git_dir = dot_git
-        else:
-            return None
-        commondir_file = git_dir / "commondir"
-        if commondir_file.is_file():
-            common_dir = (git_dir / commondir_file.read_text(encoding="utf-8").strip()).resolve()
-        else:
-            common_dir = git_dir
-        head_text = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
-        if _GIT_SHA.fullmatch(head_text):
-            return head_text
-        if not head_text.startswith("ref:"):
-            return None
-        ref_name = head_text[len("ref:") :].strip()
-        for base in (git_dir, common_dir):
-            ref_path = base / ref_name
-            if ref_path.is_file():
-                sha = ref_path.read_text(encoding="utf-8").strip()
-                return sha if _GIT_SHA.fullmatch(sha) else None
-        packed = common_dir / "packed-refs"
-        if packed.is_file():
-            for line in packed.read_text(encoding="utf-8").splitlines():
-                if not line or line.startswith("#") or line.startswith("^"):
-                    continue
-                parts = line.split(" ", 1)
-                if len(parts) == 2 and parts[1].strip() == ref_name:
-                    sha = parts[0].strip()
-                    return sha if _GIT_SHA.fullmatch(sha) else None
-    except OSError:
-        return None
-    return None
+    return read_git_head(checkout)
 
 
 def _atomic_write(path: Path, content: str) -> None:
@@ -245,51 +204,6 @@ def _save_session_index(index: dict[str, SessionMetadata]) -> None:
     _atomic_write(_session_index_file(), json.dumps(serializable, indent=2) + "\n")
 
 
-def _has_recoverable_content(session: SessionData, *, include_service: bool = True) -> bool:
-    """Do not create blank sessions, but keep unfinished work and archived branches."""
-
-    def conversation_message(message: Any) -> bool:
-        if not isinstance(message, dict) or message.get("internal") or message.get("role") not in {"user", "assistant"}:
-            return False
-        content = message.get("displayContent", message.get("content"))
-        return bool(content.strip()) if isinstance(content, str) else bool(content)
-
-    if any(conversation_message(message) for message in session.messages):
-        return True
-    if any(
-        conversation_message(node.get("message")) for node in session.tree.get("nodes", []) if isinstance(node, dict)
-    ):
-        return True
-    if any(
-        entry.get("kind") == "user" and str(entry.get("body", "")).strip()
-        for entry in session.transcript_entries
-        if isinstance(entry, dict)
-    ):
-        return True
-    # The QQ bridge stores the session ID immediately after creation and must
-    # be able to resume it after a restart even before the first message.
-    if (
-        session.execution_state
-        or session.agent_traces.has_records()
-        or (session.plan_file_path and (not session._default_plan_start or Path(session.plan_file_path).is_file()))
-        or (include_service and session.profile != "default")
-    ):
-        return True
-    if session.verification_state and (
-        session.verification_state.get("pending") or session.verification_state.get("last_report")
-    ):
-        return True
-
-    def populated(value: Any) -> bool:
-        if isinstance(value, dict):
-            return any(populated(item) for key, item in value.items() if key != "version")
-        if isinstance(value, (list, tuple)):
-            return any(populated(item) for item in value)
-        return bool(value)
-
-    return populated(session.task_control)
-
-
 def save_session(session: SessionData) -> None:
     """Persist a complete session to disk."""
     with session._tree_lock, _STORE_LOCK:
@@ -310,41 +224,7 @@ def _save_session_locked(session: SessionData) -> None:
     # Save full session data
     session_path = _session_file(session.session_id)
     traces_payload = session.agent_traces.serialize()
-    serializable = {
-        "session_id": session.session_id,
-        "created_at": session.created_at,
-        "updated_at": session.updated_at,
-        "workspace": session.workspace,
-        "messages": session.messages,
-        "transcript_entries": session.transcript_entries,
-        "history": session.history,
-        "permissions_summary": session.permissions_summary,
-        "skills": session.skills,
-        "mcp_servers": session.mcp_servers,
-        "permission_mode": session.permission_mode,
-        "access_mode": session.access_mode,
-        "profile": session.profile,
-        "plan_file_path": session.plan_file_path,
-        "model_settings": session.model_settings,
-        "verification_state": session.verification_state,
-        "execution_state": session.execution_state,
-        "task_control": session.task_control,
-        "agent_traces": traces_payload,
-        "loaded_tools": session.loaded_tools,
-        "tree": session.tree,
-        "parent_session_id": session.parent_session_id,
-        "parent_entry_id": session.parent_entry_id,
-        "metadata": {
-            "session_id": session.metadata.session_id,
-            "created_at": session.metadata.created_at,
-            "updated_at": session.metadata.updated_at,
-            "first_message": session.metadata.first_message,
-            "last_message": session.metadata.last_message,
-            "message_count": session.metadata.message_count,
-            "workspace": session.metadata.workspace,
-            "has_visible_content": session.metadata.has_visible_content,
-        },
-    }
+    serializable = serialize_session(session, traces_payload)
     _atomic_write(session_path, json.dumps(serializable, indent=2, ensure_ascii=False) + "\n")
     session.agent_traces.set_persistence_error(None)
     session.agent_traces.retain_recent(traces_payload["records"])
@@ -372,116 +252,7 @@ def load_session(session_id: str) -> SessionData | None:
     try:
         raw = session_path.read_text(encoding="utf-8")
         data = json.loads(raw)
-        metadata = SessionMetadata(**data.get("metadata", {}))
-        from pepsicode.core.session_tree import validate_tree
-        from pepsicode.core.task_control import validate_control
-
-        validate_tree(data.get("tree", {}))
-        validate_control(data.get("task_control", {}))
-        control = data.get("task_control", {})
-        task = control.get("task")
-        if task:
-            from pepsicode.core.file_contract import migrate_file_contract
-            from pepsicode.orchestration.reporting import restore_worker_output
-
-            migrate_file_contract(task)
-            restore_worker_output(control)
-        current_proof = False
-        if task and task.get("status") == "complete":
-            proof = task.get("acceptance") or {}
-        else:
-            proof = {}
-        if proof.get("kind") == "worker_reports":
-            from pepsicode.orchestration.reporting import worker_report_only, worker_results
-
-            workers = worker_results(control, task)
-            current_proof = bool(
-                proof.get("valid")
-                and proof.get("task_revision") == task["revision"]
-                and worker_report_only(task)
-                and bool(workers)
-                and workers == proof.get("workers")
-                and all(w["state"] == "result_ready" for w in workers)
-            )
-        elif task and task.get("status") == "complete":
-            from pepsicode.core.workspace_state import digest, task_paths, workspace_state
-
-            # Acceptance rooted at a delivered integration froze the digest of
-            # that checkout, so the proof is rechecked against the delivered
-            # version. If the checkout is gone the recorded digest can no
-            # longer be reproduced and the main workspace comparison fails
-            # conservatively.
-            delivered = proof.get("delivered") or {}
-            proof_workspace = data["workspace"]
-            delivered_ok = True
-            if delivered:
-                checkout_path = delivered.get("checkout")
-                expected_sha = delivered.get("head_sha")
-                if (
-                    not isinstance(checkout_path, str)
-                    or not checkout_path
-                    or not Path(checkout_path).is_dir()
-                    or not isinstance(expected_sha, str)
-                    or not _GIT_SHA.fullmatch(expected_sha)
-                ):
-                    delivered_ok = False
-                else:
-                    proof_workspace = checkout_path
-                    delivered_ok = _read_git_head(Path(checkout_path)) == expected_sha
-            try:
-                current_proof = bool(
-                    delivered_ok
-                    and proof.get("valid")
-                    and proof.get("task_revision") == task["revision"]
-                    and proof.get("criteria_digest") == digest(task["criteria"])
-                    and proof.get("workspace", {}).get("digest")
-                    == workspace_state(proof_workspace, include_paths=task_paths(task))["digest"]
-                )
-            except (OSError, ValueError):
-                current_proof = False
-        if task and task.get("status") == "complete" and not current_proof:
-            # Retain archived evidence verbatim; it has no proof for the current workspace.
-            task["legacy_evidence"] = task.get("evidence", [])
-            task.update(status="incomplete", evidence=[], assurance="needs_recheck")
-        session = SessionData(
-            session_id=data["session_id"],
-            created_at=data["created_at"],
-            updated_at=data["updated_at"],
-            workspace=data["workspace"],
-            messages=data.get("messages", []),
-            transcript_entries=data.get("transcript_entries", []),
-            history=data.get("history", []),
-            permissions_summary=data.get("permissions_summary", {}),
-            skills=data.get("skills", []),
-            mcp_servers=data.get("mcp_servers", []),
-            permission_mode=data.get("permission_mode", "default"),
-            access_mode={
-                "trust_commands": "auto",
-                "default": "ask",
-            }.get(data.get("access_mode", "auto"), data.get("access_mode", "auto")),
-            profile=data.get("profile", "default"),
-            plan_file_path=data.get("plan_file_path"),
-            model_settings=data.get("model_settings", {}),
-            verification_state=data.get("verification_state"),
-            execution_state=data.get("execution_state"),
-            task_control=control,
-            loaded_tools=data.get("loaded_tools")
-            if isinstance(data.get("loaded_tools"), list) and all(isinstance(x, str) for x in data["loaded_tools"])
-            else None,
-            tree=data.get("tree", {}),
-            parent_session_id=data.get("parent_session_id"),
-            parent_entry_id=data.get("parent_entry_id"),
-            metadata=metadata,
-        )
-        session.agent_traces.restore(data.get("agent_traces", {}))
-        if session.agent_traces.has_records() and session.execution_state:
-            from pepsicode.execution.runtime import recover_execution_calls
-
-            unresolved = recover_execution_calls(session.workspace, session.execution_state)
-            session.execution_state["unknown_trace_ids"] = sorted(
-                {item["trace_id"] for item in unresolved if item.get("trace_id")}
-            )
-        return session
+        return recover_session(data, head_reader=_read_git_head)
     except (json.JSONDecodeError, KeyError, TypeError, ValueError):
         return None
 

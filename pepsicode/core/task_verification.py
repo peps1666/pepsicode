@@ -2,125 +2,23 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-import re
 import uuid
 from dataclasses import asdict
 from functools import wraps
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
+from pepsicode.core.acceptance_runner import evaluate_criterion, recheck_file_versions
 from pepsicode.core.loop_engine import VerificationResult
 from pepsicode.core.session_tree import current_session
 from pepsicode.core.task_control import edit_control, pending_questions, snapshot
+from pepsicode.core.task_delivery import _DELIVERED_STATUSES as _DELIVERED_STATUSES
+from pepsicode.core.task_delivery import delivered_acceptance_root
 from pepsicode.core.workspace_state import digest, summary, task_paths, workspace_state
 from pepsicode.execution.filesystem import FILES
 from pepsicode.execution.runtime import current_scope
 from pepsicode.orchestration.reporting import worker_report_only, worker_results
 from pepsicode.tooling import ToolContext
 from pepsicode.tools.run_command import run_command_tool
-
-_DELIVERED_STATUSES = {"local", "delivered"}
-
-
-def delivered_acceptance_root(session, task, scope):
-    """Root parent acceptance at the task's delivered version when one exists.
-
-    Returns ``(checkout, head_sha, problem)``. When the current task revision
-    has a delivered integration whose record still validates (accepted,
-    acceptance valid, clean checkout at the recorded HEAD, candidates intact),
-    parent acceptance and required-artifact checks run against that checkout —
-    the version actually delivered, not the orchestrator's working directory.
-
-    A problem string means a delivery exists for the current revision but its
-    recorded version can no longer be trusted (stale integration, failed or
-    missing acceptance, unconfirmed delivery). Acceptance then fails with that
-    reason instead of silently checking a different version; the coordinator
-    must re-integrate, re-verify and deliver again.
-    """
-    if session is None or not task:
-        return None, None, None
-    state = (getattr(session, "task_control", None) or {}).get("orchestration") or {}
-    revision = (task["id"], task["revision"])
-    integrations = [
-        record
-        for record in (state.get("integrations") or {}).values()
-        if (record.get("task_id"), record.get("revision")) == revision
-    ]
-    deliveries = [
-        record
-        for record in (state.get("deliveries") or {}).values()
-        if (record.get("task_id"), record.get("revision")) == revision
-    ]
-    if not integrations and not deliveries:
-        return None, None, None
-    if not integrations:
-        return (
-            None,
-            None,
-            "A delivery exists but its integration record is missing; re-integrate and deliver the current version",
-        )
-    latest = None
-    for record in integrations:  # insertion-ordered; a later record wins a timestamp tie
-        if latest is None or (record.get("created_at") or 0.0) >= (latest.get("created_at") or 0.0):
-            latest = record
-    integration_deliveries = [
-        record for record in deliveries if record.get("integration_id") == latest["integration_id"]
-    ]
-    if not any(record.get("status") in _DELIVERED_STATUSES for record in integration_deliveries):
-        return None, None, "The latest integration for this task is not delivered yet; deliver it before acceptance"
-    if any(record.get("status") == "uncertain" for record in integration_deliveries):
-        return (
-            None,
-            None,
-            "An external delivery for this integration has an uncertain outcome; reconcile it before acceptance",
-        )
-    delivery_target = (task.get("requirements") or {}).get("delivery_target")
-    objective_text = "\n".join([task.get("objective", ""), *(task.get("instructions") or [])])
-    if delivery_target == "merge_or_deploy" or re.search(
-        r"合并\s*PR|合并到主分支|合入主分支|上线生产|部署生产|\b(?:merge\s+(?:the\s+)?(?:pr|pull\s+request)|deploy\s+to\s+prod(?:uction)?)\b",
-        objective_text,
-        re.I,
-    ):
-        if not any(
-            record.get("status") == "delivered"
-            and (
-                (record.get("external_refs") or {}).get("merged") is True
-                or (record.get("external_refs") or {}).get("deployed") is True
-            )
-            for record in integration_deliveries
-        ):
-            return (
-                None,
-                None,
-                "Creating a pull request or local branch does not satisfy a merge or deployment objective",
-            )
-    elif delivery_target == "pull_request" or re.search(
-        r"(?:提交|创建|发起|提一个|开一个)\s*PR\b|\b(?:open|create|submit)\s+(?:a\s+)?(?:pr|pull\s+request)\b",
-        objective_text,
-        re.I,
-    ):
-        if not any(
-            record.get("kind") == "pull_request"
-            and record.get("status") == "delivered"
-            and (record.get("external_refs") or {}).get("pr_number")
-            for record in integration_deliveries
-        ):
-            return None, None, "This task requires a delivered pull request before completion"
-    from pepsicode.orchestration.integration import validate_integration
-
-    try:
-        record = validate_integration(session, scope, latest["integration_id"])
-    except (ValueError, PermissionError, RuntimeError) as error:
-        return None, None, f"The delivered version could not be revalidated: {error}"
-    acceptance = record.get("acceptance") or {}
-    if record.get("state") != "accepted" or not acceptance.get("valid"):
-        return None, None, "The delivered version changed after delivery; re-integrate, re-verify and deliver again"
-    checkout = Path(record["worktree"])
-    if not checkout.is_dir():
-        return None, None, "The delivered integration checkout is missing; re-integrate and deliver again"
-    return checkout, record.get("head_sha"), None
 
 
 def settle_task_failure(function):
@@ -154,6 +52,10 @@ def settle_task_failure(function):
             raise
 
     return wrapped
+
+
+def _allows_conversational_answer_bypass(session):
+    return session.profile == "qq_private"
 
 
 class TaskVerifier:
@@ -221,7 +123,7 @@ class TaskVerifier:
         if (
             plain_answer
             and session is not None
-            and session.profile == "qq_private"
+            and _allows_conversational_answer_bypass(session)
             and tools.mutation_count <= self.project.turn_start_count
         ):
             # QQ conversation makes no claim about project behavior. Prior
@@ -494,10 +396,11 @@ class TaskVerifier:
                 status="failed",
                 reason_code="behavior_unverified",
             )
+        from pepsicode.core.verification import execution_argv
+
         evidence = []
         roots = {}
         for criterion in task["criteria"]:
-            item = {"criterion_id": criterion["id"], "task_revision": task["revision"], "status": "unknown"}
             # The delivered version carries the artifact and behavior claims.
             # ``file_unchanged`` protects the user's own workspace and keeps
             # its baseline comparison at the orchestrator's working directory.
@@ -513,63 +416,19 @@ class TaskVerifier:
                 cancellation_event=self.project.cancellation_event,
                 for_verification=True,
             )
-            try:
-                if criterion["kind"].startswith("file_"):
-                    file = FILES.snapshot(context, criterion["path"], observe=False)
-                    passed = file.content is not None
-                    if criterion["kind"] == "file_absent":
-                        passed = file.content is None
-                    if criterion["kind"] == "file_unchanged":
-                        baseline = task.get("file_baselines", {}).get(criterion["path"])
-                        if baseline is None:
-                            raise ValueError("file_unchanged requires a host baseline captured before task execution")
-                        passed = file.version == baseline
-                    if passed and criterion["kind"] == "file_contains":
-                        passed = criterion["text"] in file.text
-                    item.update(
-                        status="satisfied" if passed else "unsatisfied", path=str(file.path), version=file.version
-                    )
-                else:
-                    # The normal registry supplies approvals, cancellation,
-                    # hooks, durable dispatch and truthful unknown outcomes.
-                    import os
-
-                    from pepsicode.core.verification import execution_argv
-                    from pepsicode.tooling import ToolRegistry
-
-                    command_tools = tools if tools.find("run_command") else ToolRegistry([run_command_tool])
-                    context.command_is_argv = True
-                    context.hooks = self.project.hook_engine
-                    argv = execution_argv(criterion["argv"], windows=os.name == "nt")
-                    with TemporaryDirectory(prefix="pepsi-accept-cache-") as cache:
-                        context.environment = {"PYTHONPYCACHEPREFIX": cache, "PYTHONDONTWRITEBYTECODE": "1"}
-                        result = command_tools.execute(
-                            "run_command",
-                            {"command": argv[0], "args": argv[1:], "timeout": 30},
-                            context,
-                        )
-                    item.update(
-                        status="satisfied" if result.ok else "unsatisfied",
-                        argv=criterion["argv"],
-                        exit_code=result.exit_code,
-                        output=result.output[:2000],
-                        output_sha256=hashlib.sha256(result.output.encode()).hexdigest(),
-                    )
-                    if result.status in {"blocked", "unknown", "cancelled", "timed_out"}:
-                        item["status"] = "unknown"
-            except (OSError, ValueError) as error:
-                item.update(status="unknown", error=str(error))
-            evidence.append(item)
-        # Commands and human steering can change the world while acceptance
-        # runs. No earlier file result or task revision may silently survive.
-        for item in evidence:
-            if "path" in item:
-                try:
-                    context = ToolContext(roots[item["criterion_id"]], permissions=permissions, execution=scope)
-                    if FILES.snapshot(context, item["path"], observe=False).version != item["version"]:
-                        item.update(status="unknown", error="File changed during acceptance")
-                except (OSError, ValueError) as error:
-                    item.update(status="unknown", error=str(error))
+            evidence.append(
+                evaluate_criterion(
+                    criterion,
+                    task,
+                    context,
+                    tools,
+                    hook_engine=self.project.hook_engine if not criterion["kind"].startswith("file_") else None,
+                    files=FILES,
+                    fallback_tool=run_command_tool,
+                    argv_builder=execution_argv,
+                )
+            )
+        recheck_file_versions(evidence, roots, permissions=permissions, scope=scope, files=FILES)
         with edit_control() as control:
             latest = control["task"]
             stale = (latest["id"], latest["revision"]) != ref or latest.get("admitted_revision") != latest["revision"]

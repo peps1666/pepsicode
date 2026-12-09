@@ -199,9 +199,9 @@ class AgentLoader:
             disallowed_tools = [disallowed_tools]
         if not isinstance(disallowed_tools, list) or not all(isinstance(t, str) for t in disallowed_tools):
             raise ValueError(f"Agent {name}: disallowedTools must be a list of tool names")
-        from pepsicode.tools.task import _SUB_AGENT_TOOL_POOL
+        from pepsicode.agents.runner import sub_agent_tool_pool
 
-        known = {tool.name for tool in _SUB_AGENT_TOOL_POOL.list()} | {"notebook_edit", "agent_report"}
+        known = {tool.name for tool in sub_agent_tool_pool().list()} | {"notebook_edit", "agent_report"}
         unknown = (set(allowed_tools) | set(disallowed_tools)) - known
         if unknown:
             raise ValueError(f"Agent {name}: unknown tools: {', '.join(sorted(unknown))}")
