@@ -17,6 +17,7 @@ from pepsicode.config import PEPSI_CODE_DIR
 from pepsicode.context.compaction import (  # noqa: F401 - compatibility exports
     _ERROR_PATTERN,
     _PATH_PATTERN,
+    _PROJECTION_KINDS,
     AUTOCOMPACT_THRESHOLD,
     COMPACT_TARGET_RATIO,
     MAX_COMPACTION_ATTEMPTS,
@@ -33,6 +34,7 @@ from pepsicode.context.compaction import (  # noqa: F401 - compatibility exports
     _heuristic_summary,
     _merge_rolling_summary,
     _message_text,
+    _projection_kind,
     _render_messages_for_summary,
     context_fingerprint,
     select_compaction_messages,
@@ -43,8 +45,15 @@ from pepsicode.context.compaction import (
     _render_orchestration_recovery as _render_recovery,
 )
 from pepsicode.context.context_artifacts import ARTIFACT_REFERENCE_PATTERN
-from pepsicode.context.recovery_state import RecentFile as RecentFile
-from pepsicode.context.recovery_state import RecoveryState as RecoveryState
+from pepsicode.context.recovery_state import (  # noqa: F401 - compatibility exports
+    _CHECK_COMMANDS,
+    _FILE_MUTATORS,
+    _TEST_COMMANDS,
+    MAX_MODIFIED_FILES,
+    RecentFile,
+    RecoveryState,
+    _verification_command,
+)
 from pepsicode.context.summarization import SummaryError as SummaryError
 from pepsicode.context.summarization import summarize_transcript as summarize_transcript
 from pepsicode.context.tokens import (  # noqa: F401 - compatibility exports
@@ -140,7 +149,7 @@ class ContextManager:
         self.update_runtime_state(workspace, permissions)
 
     def _summarize_dropped(self, dropped: list[dict[str, Any]], previous: str = "") -> tuple[str, int, int]:
-        return summarize_dropped(dropped, previous, self.summarizer)
+        return summarize_dropped(dropped, previous, self.summarizer, context_window=self.context_window)
 
     def update_model(self, model: str) -> None:
         """Update model and adjust context window."""
@@ -171,10 +180,12 @@ class ContextManager:
         arguments: dict[str, Any],
         output: str,
         ok: bool,
+        *,
+        status: str | None = None,
     ) -> None:
         """Update durable recovery hints from a completed tool call."""
 
-        self.recovery_state.observe_tool_result(tool_name, arguments, output, ok)
+        self.recovery_state.observe_tool_result(tool_name, arguments, output, ok, status=status)
 
     def get_stats(self) -> ContextStats:
         """Calculate current context statistics."""
@@ -223,9 +234,11 @@ class ContextManager:
 
     def compaction_ceiling(self) -> int:
         """Leave bounded room for output and estimation error, even mid-turn."""
-        if self.output_reserve <= 0:
-            return int(self.context_window * AUTOCOMPACT_THRESHOLD)
         reserve = min(self.output_reserve, self.context_window // 4)
+        if self.context_window >= 32_000:
+            reserve = max(reserve, min(16_384, int(self.context_window * 0.12)))
+        if reserve <= 0:
+            return int(self.context_window * AUTOCOMPACT_THRESHOLD)
         return min(int(self.context_window * AUTOCOMPACT_THRESHOLD), int(self.context_window * 0.99) - reserve)
 
     def should_auto_compact(self) -> bool:
@@ -248,11 +261,22 @@ class ContextManager:
             return self.messages
 
         target_tokens = min(int(self.context_window * COMPACT_TARGET_RATIO), int(self.compaction_ceiling() * 0.8))
-        system_messages, prior_markers, filtered, dropped, protected_tail_count = select_compaction_messages(
-            self.messages, target_tokens, self.protected_recent_groups
-        )
+        (
+            system_messages,
+            prior_markers,
+            filtered,
+            dropped,
+            protected_tail_count,
+            retained_messages,
+            expired_projections,
+        ) = select_compaction_messages(self.messages, target_tokens, self.protected_recent_groups)
 
         if not dropped:
+            if expired_projections and not validate_tool_pairs(retained_messages):
+                self._accept_compaction(
+                    retained_messages, stats, fingerprint, before_estimated, "projection-pruning", 0
+                )
+                return self.messages
             self.last_compaction_error = "no eligible atomic message groups could be removed"
             self.circuit_breaker.record(
                 fingerprint=fingerprint,
@@ -318,6 +342,35 @@ class ContextManager:
             return self.messages
 
         now = time.time()
+        method = "model" if self.summarizer is not None else "extractive"
+        boundary = CompactBoundary(
+            version=1,
+            summary=summary_text,
+            compacted_message_count=len(dropped) + expired_projections,
+            before_tokens=stats.total_tokens,
+            after_tokens=after_estimated,
+            protected_tail_count=protected_tail_count,
+            artifact_ids=artifact_ids,
+            created_at=now,
+            summary_method=method,
+            summary_calls=summary_calls,
+            summary_chunks=summary_chunks,
+            warning=warning,
+        )
+        self._accept_compaction(compacted, stats, fingerprint, before_estimated, method, summary_calls)
+        self.compact_boundaries.append(boundary)
+        self.compact_boundaries = self.compact_boundaries[-10:]
+        return compacted
+
+    def _accept_compaction(
+        self,
+        compacted: list[dict[str, Any]],
+        stats: ContextStats,
+        fingerprint: str,
+        before_estimated: int,
+        method: str,
+        summary_calls: int,
+    ) -> None:
         from pepsicode.execution.runtime import current_scope
 
         scope = current_scope()
@@ -326,28 +379,13 @@ class ContextManager:
                 "context/compacted",
                 before=self.messages,
                 after=compacted,
-                summary_method="model" if self.summarizer else "extractive",
+                summary_method=method,
                 summary_calls=summary_calls,
             )
-        boundary = CompactBoundary(
-            version=1,
-            summary=summary_text,
-            compacted_message_count=len(dropped),
-            before_tokens=stats.total_tokens,
-            after_tokens=after_estimated,
-            protected_tail_count=protected_tail_count,
-            artifact_ids=artifact_ids,
-            created_at=now,
-            summary_method="model" if self.summarizer is not None else "extractive",
-            summary_calls=summary_calls,
-            summary_chunks=summary_chunks,
-            warning=warning,
-        )
-        self.compact_boundaries.append(boundary)
-        self.compact_boundaries = self.compact_boundaries[-10:]
+        after_estimated = estimate_messages_tokens(compacted)
         self.compaction_history.append(
             {
-                "timestamp": now,
+                "timestamp": time.time(),
                 "before_tokens": stats.total_tokens,
                 "after_tokens": after_estimated,
                 "messages_removed": max(0, stats.messages_count - len(compacted)),
@@ -363,7 +401,6 @@ class ContextManager:
             after_tokens=after_estimated,
             accepted=True,
         )
-        return compacted
 
     def get_context_summary(self) -> str:
         """Get a human-readable context usage summary."""

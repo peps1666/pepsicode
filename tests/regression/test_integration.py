@@ -639,7 +639,7 @@ class TestPatchFileIntegration:
         messages.append(
             {
                 "role": "user",
-                "content": "/patch src/main.py::greet::welcome::Hello::Hi",
+                "content": '/patch src/main.py::def greet::def welcome::greet("pepsicode")::welcome("pepsicode")::Hello::Hi',
             }
         )
 
@@ -654,6 +654,7 @@ class TestPatchFileIntegration:
         content = (tmp_workspace / "src" / "main.py").read_text(encoding="utf-8")
         assert "welcome" in content
         assert "Hi" in content
+        assert "greet(" not in content
 
 
 # ---------------------------------------------------------------------------

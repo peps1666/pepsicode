@@ -239,8 +239,9 @@ def _execute_tool_step(
             context_manager.observe_tool_result(
                 raw_call["toolName"],
                 raw_call.get("input") or {},
-                bounded_output,
+                result.output if raw_call["toolName"] == "rename_symbol" else bounded_output,
                 result.ok,
+                status=result.status,
             )
         if result.awaitUser and await_user_result is None:
             await_user_result = result

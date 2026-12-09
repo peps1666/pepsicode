@@ -3,6 +3,7 @@ from __future__ import annotations
 from pepsicode.core.file_review import apply_reviewed_file_change
 from pepsicode.execution.filesystem import FILES
 from pepsicode.tooling import ToolDefinition, ToolResult
+from pepsicode.tools.text_edit import Edit, TextEditError, edit_snapshot
 from pepsicode.workspace import resolve_tool_path
 
 
@@ -22,39 +23,22 @@ def _validate(input_data: dict) -> dict:
     for replacement in replacements:
         if not isinstance(replacement, dict):
             raise ValueError("replacement entries must be objects")
-        search = replacement.get("search")
-        replace = replacement.get("replace")
-        replace_all = bool(replacement.get("replaceAll", replacement.get("replace_all", False)))
-        if not isinstance(search, str) or not search:
-            raise ValueError("replacement search must be a non-empty string")
-        if not isinstance(replace, str):
-            raise ValueError("replacement replace must be a string")
-        # Normalize \r\n → \n so search/replace strings always match
-        # file content (read_text uses universal newlines).
-        search = search.replace("\r\n", "\n")
-        replace = replace.replace("\r\n", "\n")
-        normalized.append({"search": search, "replace": replace, "replace_all": replace_all})
+        normalized.append(Edit.from_input(replacement).to_input())
     return {"path": path, "replacements": normalized}
 
 
 def _run(input_data: dict, context):
     target = resolve_tool_path(context, input_data["path"], "write")
     snapshot = FILES.snapshot(context, target, for_edit=True)
-    content = snapshot.text
-    applied: list[str] = []
-    for index, replacement in enumerate(input_data["replacements"], start=1):
-        if replacement["search"] not in content:
-            return ToolResult(ok=False, output=f"Replacement {index} not found in {input_data['path']}")
-        replace_all = bool(replacement.get("replace_all", replacement.get("replaceAll", False)))
-        if replace_all:
-            content = replacement["replace"].join(content.split(replacement["search"]))
-            applied.append(f"#{index} replaceAll")
-        else:
-            content = content.replace(replacement["search"], replacement["replace"], 1)
-            applied.append(f"#{index} replaceOnce")
+    edits = [Edit.from_input(entry) for entry in input_data["replacements"]]
+    try:
+        content = edit_snapshot(snapshot.content or b"", input_data["path"], edits, allow_dependencies=True)
+    except TextEditError as error:
+        return ToolResult(False, str(error), status="error")
     result = apply_reviewed_file_change(context, input_data["path"], target, content, expected_version=snapshot.version)
     if not result.ok:
         return result
+    applied = [f"#{index} {'replaceAll' if edit.replace_all else 'replaceOnce'}" for index, edit in enumerate(edits, 1)]
     return ToolResult(
         ok=True,
         output=f"Patched {input_data['path']} with {len(applied)} replacement(s): {', '.join(applied)}",
@@ -63,7 +47,7 @@ def _run(input_data: dict, context):
 
 patch_file_tool = ToolDefinition(
     name="patch_file",
-    description="Apply multiple exact-text replacements to one file in a single operation.",
+    description="Apply multiple text replacements to one file in a single operation. Use unique search text or set replaceAll.",
     input_schema={
         "type": "object",
         "properties": {

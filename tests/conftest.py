@@ -25,7 +25,6 @@ BOUND_PATH_MODULES = (
     "context.memory",
     "context.memory_store",
     "core.session",
-    "core.task_tracker",
     "hooks.loader",
     "hooks.trust",
     "logging_config",

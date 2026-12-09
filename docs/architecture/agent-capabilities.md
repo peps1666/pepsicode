@@ -92,6 +92,8 @@ python -m pip install -e ".[intelligence]"
 
 可以直接要求代理“搜索数据库工具”“查找 Git 工具”或“查找 rename_symbol”。旧配置 `toolDiscoveryEnabled: false` 在自动模式下仍表示预加载；显式 `toolLoading` 优先。此机制不延迟 MCP 服务器连接，也不改变权限规则。工具注册或配置发生变化时，恢复后的工具视图可能不同。
 
+`toolLoading: "minimal"` 使用更小的初始集合，包括 `read_file`、`write_file`、`edit_file`、`run_command`、`grep_files`、`list_files`、`read_context_artifact`、`ask_user`、`exit_plan_mode`、`load_skill`，以及 `search_tools` 和常驻工具。默认 `"lazy"` 的初始集合也包括 `read_context_artifact` 和 `todo_write`。
+
 需求尚未收敛时，`search_tools` 可用 `{"query":"*","limit":5,"offset":0}` 浏览全部能力，按 `offset` 翻页，不必命中预设关键词。工具名称、描述、参数名、`tags`、`aliases` 均参与搜索。`toolCoreTools` 可覆盖初始工具名单，`toolSearchAliases` 可扩展领域术语：
 
 ```json
@@ -103,7 +105,7 @@ python -m pip install -e ".[intelligence]"
 
 扩展工具可声明 `always_loaded` 及 `affects_workspace` 元数据；后者支持布尔值或按参数判断的函数。未知非只读工具保守触发验证，即使执行中先写入后抛错也会记录，不再通过固定工具名称判断是否修改项目。只更新交互、任务列表或记忆的内置工具显式退出这类验证。
 
-可选 `promptCaching: true` 会在 Anthropic 兼容请求中启用自动缓存参数，默认关闭；仅在接口明确支持该参数时开启。多厂商配置可在对应 `providers.<id>` 内单独设置。缓存是否命中、费用和可用性以实际接口返回为准。
+可选 `promptCaching: true` 会在 Anthropic 兼容对话请求中启用自动缓存参数，默认关闭；仅在接口明确支持该参数时开启。一次性摘要请求省略缓存参数。多厂商配置可在对应 `providers.<id>` 内单独设置。缓存是否命中、费用和可用性以实际接口返回为准。
 
 ## 4. 对话分支
 
@@ -118,6 +120,8 @@ python -m pip install -e ".[intelligence]"
 摘要为空、请求失败、输出被截断、归并无进展或超过调用预算时，本次压缩不提交，原上下文保留，并在上下文状态中显示跳过原因。取消信号继续向上传播。只有没有配置语义摘要器时，才使用显式标为降级的抽取式 checkpoint。每个成功的压缩边界记录摘要方式、调用次数和分块数；上下文状态以临时文件加原子替换保存，写入失败不会截断已有 checkpoint。
 
 分块预算使用项目的中英文 token 估算器，不是厂商精确 tokenizer。完整读取和保守失败处理能避免确定性的截断丢失，语义摘要仍可能遗漏信息；用[真实任务评测](../development/task-evaluations.md)中的 `compaction` 和 `resume` 场景测量这种风险。
+
+自动压缩在估算使用量达到窗口的 88% 或输出预留水位时触发。较大窗口采用自适应的单次摘要输入预算，最高 48,000 token，分块优先在接近上限的换行处切分。抽取式摘要去重保留早期文件引用和近期错误。恢复状态在多轮压缩间保留最多 64 个修改路径，并记录近期可识别的测试或静态检查结果。压缩会丢弃被新版替代的内部指令、会话和任务投影。
 
 ## 6. Harness 执行边界
 

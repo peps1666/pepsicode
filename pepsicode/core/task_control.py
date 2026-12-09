@@ -370,7 +370,14 @@ def task_context():
         return None
     import json
 
-    view = {key: value for key, value in task.items() if key not in {"evidence", "acceptance_changes"}}
+    historical_fields = {
+        "evidence",
+        "acceptance_changes",
+        "request_sources",
+        "classification_history",
+        "acceptance_history",
+    }
+    view = {key: value for key, value in task.items() if key not in historical_fields}
     view["evidence"] = [
         {key: value for key, value in item.items() if key not in {"output", "argv"}} for item in task["evidence"]
     ]
@@ -396,21 +403,28 @@ def task_context():
             + "\nThe deliverable is a summary of the current Workers' reports. The host checks collection, "
             "revision and pending questions. Summarize what the Workers actually reported.",
         }
+    if task.get("kind") == "answer" and not task.get("criteria") and not task.get("required_artifacts"):
+        guidance = (
+            "\nAnswer the current request using read-only investigation as needed. "
+            "Use task_state classify with a reason if the request needs reclassification."
+        )
+    else:
+        guidance = (
+            "\nFor change/operation tasks use task_state to define concrete acceptance criteria before claiming completion. "
+            "Use file_contains for expected content, file_exists for required artifacts, or command for a targeted behavior check. "
+            "Use file_absent for deletion and file_unchanged for a protected file with a host baseline. "
+            "File mentions have roles; inputs and references need not exist at delivery. correct_files with a reason can fix inferred roles, never silently drop explicit caller requirements. "
+            "Project tests alone do not prove this objective. Read the current task id/revision before updating. "
+            "Do not downgrade explicit actionable requests or discard existing requirements; classify may correct uncertain rule inference with a reason. When a human changes requirements, "
+            "task_state revise must cite the latest inputs ID and explain the changes. Reconfirm acceptance for the current revision. "
+            "Required unanswered questions block completion. Classification is a scheduling hint, never permission. "
+            "Use task_state classify with a reason to correct an uncertain rule inference during this normal request. "
+            "For behavior changes prefer a targeted command check; static file checks only demonstrate artifacts. "
+            "Do not request user approval for routine acceptance definitions or uncertain wording; investigate first."
+        )
     return {
         "role": "system",
         "internal": True,
         "source": {"kind": "task-policy"},
-        "content": "Current task contract: "
-        + json.dumps(view, ensure_ascii=False)
-        + "\nFor change/operation tasks use task_state to define concrete acceptance criteria before claiming completion. "
-        "Use file_contains for expected content, file_exists for required artifacts, or command for a targeted behavior check. "
-        "Use file_absent for deletion and file_unchanged for a protected file with a host baseline. "
-        "File mentions have roles; inputs and references need not exist at delivery. correct_files with a reason can fix inferred roles, never silently drop explicit caller requirements. "
-        "Project tests alone do not prove this objective. Read the current task id/revision before updating. "
-        "Do not downgrade explicit actionable requests or discard existing requirements; classify may correct uncertain rule inference with a reason. When a human changes requirements, "
-        "task_state revise must cite the latest inputs ID and explain the changes. Reconfirm acceptance for the current revision. "
-        "Required unanswered questions block completion. Classification is a scheduling hint, never permission. "
-        "Use task_state classify with a reason to correct an uncertain rule inference during this normal request. "
-        "For behavior changes prefer a targeted command check; static file checks only demonstrate artifacts. "
-        "Do not request user approval for routine acceptance definitions or uncertain wording; investigate first.",
+        "content": "Current task contract: " + json.dumps(view, ensure_ascii=False) + guidance,
     }
