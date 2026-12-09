@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from pepsicode.config import PEPSI_CODE_DIR
+from pepsicode.context.tokens import estimate_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -188,19 +189,6 @@ class MemoryFile:
         return "\n".join(lines)
 
 
-# Import MemoryStore at runtime *after* MemoryScope/MemoryEntry/MemoryFile are
-# defined.  memory_store imports those three names from this module at its own
-# load time, so importing it earlier would cause a circular-import failure.
-# Placed here (not at module top) so the names it needs are already bound, and
-# so the ``MemoryStore`` annotation on MemoryManager resolves for both static
-# checkers and runtime get_type_hints().
-from pepsicode.context.memory_store import MemoryStore  # noqa: E402
-
-# ---------------------------------------------------------------------------
-# Memory Manager
-# ---------------------------------------------------------------------------
-
-
 @dataclass
 class MemoryPaths:
     """Paths for memory files at different scopes."""
@@ -219,6 +207,15 @@ class MemoryPaths:
             project_memory=workspace_path / ".pepsi-code-memory",
             local_memory=workspace_path / ".pepsi-code-memory-local",
         )
+
+
+# Import after defining the types used by memory_store so either module can
+# be imported first and the MemoryStore annotation resolves at runtime.
+from pepsicode.context.memory_store import MemoryStore  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Memory Manager
+# ---------------------------------------------------------------------------
 
 
 class MemoryManager:
@@ -240,12 +237,11 @@ class MemoryManager:
         }
         # Lazily build the default file store to avoid an import cycle:
         # memory_store imports names from this module at module load time.
-        from pepsicode.context.memory_store import FileMemoryStore  # noqa: F401
+        from pepsicode.context.memory_store import FileMemoryStore
 
-        self.store: MemoryStore = store if store is not None else FileMemoryStore(workspace)
-        # File store is always kept around for mirroring / fallback, even when
-        # the primary backend is PostgreSQL.
-        self._file_store = self.store if isinstance(self.store, FileMemoryStore) else FileMemoryStore(workspace)
+        # The file store is also used for mirroring and fallback with PostgreSQL.
+        self._file_store = store if isinstance(store, FileMemoryStore) else FileMemoryStore(workspace, paths=self.paths)
+        self.store: MemoryStore = store if store is not None else self._file_store
         self._load_all()
 
     def _load_all(self) -> None:
@@ -359,8 +355,6 @@ class MemoryManager:
         ``max_entries`` is reached. A lower-priority entry whose content was
         already included is skipped. This does not write ``usage_count``.
         """
-        from pepsicode.context.context_manager import estimate_tokens
-
         parts: list[str] = []
         total_tokens = 0
         seen_content: set[str] = set()
@@ -445,11 +439,11 @@ def create_memory_manager(workspace: str) -> MemoryManager:
     set. A missing password, missing driver, or unreachable database falls
     back to the file store.
     """
-    from pepsicode.context.memory_store import FileMemoryStore, PostgresMemoryStore, postgres_requested
+    from pepsicode.context.memory_store import PostgresMemoryStore, postgres_requested
 
     if not postgres_requested():
         logger.info("Memory backend: file")
-        return MemoryManager(workspace=workspace, store=FileMemoryStore(workspace))
+        return MemoryManager(workspace=workspace)
 
     try:
         store = PostgresMemoryStore(workspace)
@@ -457,7 +451,7 @@ def create_memory_manager(workspace: str) -> MemoryManager:
         return MemoryManager(workspace=workspace, store=store)
     except Exception as error:  # noqa: BLE001 - fallback is the whole point
         logger.info("Memory backend: file (PostgreSQL unavailable: %s)", error)
-        return MemoryManager(workspace=workspace, store=FileMemoryStore(workspace))
+        return MemoryManager(workspace=workspace)
 
 
 # ---------------------------------------------------------------------------

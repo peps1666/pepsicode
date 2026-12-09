@@ -51,6 +51,37 @@ class APIRetryExhaustedError(Exception):
 # ---------------------------------------------------------------------------
 
 
+def exponential_delay(base: float, attempt: int) -> float:
+    """Return the uncapped delay for a zero-based retry attempt."""
+    return base * (2**attempt)
+
+
+def _parse_retry_after_seconds(retry_after: str) -> float | None:
+    try:
+        return float(retry_after)
+    except ValueError:
+        return None
+
+
+def parse_retry_after_ms(retry_after: str | None) -> int | None:
+    """Read Retry-After as relative seconds or an HTTP date."""
+    if not retry_after:
+        return None
+    seconds = _parse_retry_after_seconds(retry_after)
+    if seconds is not None and seconds >= 0:
+        return int(seconds * 1000)
+    # Try HTTP-date format: "Thu, 01 Dec 2025 16:00:00 GMT"
+    try:
+        from email.utils import parsedate_to_datetime
+
+        target = parsedate_to_datetime(retry_after)
+        delta_ms = int((target.timestamp() - time.time()) * 1000)
+        return max(0, delta_ms)
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
 def calculate_backoff(
     attempt: int,
     retry_after: float | None = None,
@@ -75,7 +106,7 @@ def calculate_backoff(
         return min(retry_after, max_wait)
 
     # Exponential backoff: base * 2^attempt
-    backoff = base * (2**attempt)
+    backoff = exponential_delay(base, attempt)
 
     # Add jitter: backoff * (1 ± jitter)
     jitter_range = backoff * jitter
@@ -225,8 +256,8 @@ def raise_for_status(response: Any, error_class: type[HTTPError] = HTTPError) ->
 
     if retry_after_str:
         try:
-            retry_after = float(retry_after_str)
-        except (ValueError, TypeError):
+            retry_after = _parse_retry_after_seconds(retry_after_str)
+        except TypeError:
             pass
 
     # Check if error status
