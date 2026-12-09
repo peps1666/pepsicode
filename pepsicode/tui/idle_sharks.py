@@ -31,6 +31,7 @@ SOFTWARE.
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
 from .chrome import RESET, string_display_width, strip_ansi
 from .theme import CYAN
@@ -78,6 +79,7 @@ def _smoothstep(edge0: float, edge1: float, x: float) -> float:
     return t * t * (3.0 - 2.0 * t)
 
 
+@lru_cache(maxsize=128)
 def _half_width(s: float) -> float:
     """Classic top-down half-width at s ∈ [0, 1] (snout → tail), in lengths."""
     if s < 0.13:
@@ -95,6 +97,7 @@ def _length(width: int, rows: int) -> float:
     return _clamp(min(width * 0.33, rows * 1.45), 16.0, 42.0)
 
 
+@lru_cache(maxsize=1024)
 def _swim_path(t: float, width: float, height: float) -> tuple[float, float]:
     """A slow oval patrol: long straights, wide turns at either end.
 
@@ -173,10 +176,8 @@ def _pose(t: float, width: float, height: float) -> tuple[list[tuple[float, floa
     x1, y1 = _swim_path(t - 0.1, width, height)
     speed = math.hypot(x0 - x1, y0 - y1) / 0.1
     heading = math.atan2(y0 - y1, x0 - x1)
-    turned = math.atan2(
-        y1 - _swim_path(t - 0.45, width, height)[1],
-        x1 - _swim_path(t - 0.45, width, height)[0],
-    )
+    x2, y2 = _swim_path(t - 0.45, width, height)
+    turned = math.atan2(y1 - y2, x1 - x2)
     turn = math.atan2(math.sin(heading - turned), math.cos(heading - turned)) / 0.35
     phase = t * (2.2 + speed * 0.10)
     swim = _clamp(speed / 4.5, 0.55, 1.3)
@@ -397,45 +398,45 @@ def _quantize(level: int) -> int:
     return max(0, min(_MAX_LEVEL // _QUANT, level // _QUANT))
 
 
-def _cells(width: int, height: int, elapsed: float) -> list[list[tuple[str, str]]]:
-    """Ocean layer for the whole viewport: half-block cells, (" ", "") for water."""
+def _cells(width: int, height: int, elapsed: float) -> dict[int, dict[int, tuple[str, str]]]:
+    """Half-block cells indexed by row and column, omitting empty water."""
     if not can_render(width, height):
-        return []
-    sub_rows = height * 2
+        return {}
     spine, info = _pose(max(0.0, elapsed), float(width), height * ROW_UNITS)
-    marks = _rasterize(spine, width, sub_rows, info)
-    if not marks:
-        return []
+    marks = _rasterize(spine, width, height * 2, info)
 
     length = info["length"]
-    levels: dict[tuple[int, int], int] = {}
+    levels: dict[tuple[int, int], list[int]] = {}
     for (row, col), hit in marks.items():
         if hit[0] == 1:
-            levels[(row, col)] = 64
-            continue
-        _, margin, s, v, nx, ny = hit
-        levels[(row, col)] = _body_level(s, v, _half_width(s) * length, nx, ny, margin)
+            level = 64
+        else:
+            _, margin, s, v, nx, ny = hit
+            level = _body_level(s, v, _half_width(s) * length, nx, ny, margin)
+        levels.setdefault((row // 2, col), [-1, -1])[row % 2] = _quantize(level)
 
-    grid: list[list[tuple[str, str]]] = [[(" ", "")] * width for _ in range(height)]
-    for row in range(height):
-        top_row = row * 2
-        for col in range(width):
-            top = levels.get((top_row, col))
-            bottom = levels.get((top_row + 1, col))
-            if top is None and bottom is None:
-                continue
-            if top is not None and bottom is not None:
-                grid[row][col] = _BLOCK_TOP, _ansi(_quantize(top), _quantize(bottom))
-            elif top is not None:
-                grid[row][col] = _BLOCK_TOP, _ansi(_quantize(top), -1)
-            else:
-                grid[row][col] = _BLOCK_BOTTOM, _ansi(_quantize(bottom), -1)
+    grid: dict[int, dict[int, tuple[str, str]]] = {}
+    for (row, col), (top, bottom) in levels.items():
+        cell = (_BLOCK_TOP, _ansi(top, bottom)) if top >= 0 else (_BLOCK_BOTTOM, _ansi(bottom, -1))
+        grid.setdefault(row, {})[col] = cell
     return grid
 
 
 def render_ocean(width: int, height: int, elapsed: float) -> list[str]:
     """Full viewport glyph layer, before foreground text and input are applied."""
-    return ["".join(char for char, _ in row) for row in _cells(width, height, elapsed)]
+    grid = _cells(width, height, elapsed)
+    if not grid:
+        return []
+    water = " " * width
+    result = [water] * height
+    for y, row in grid.items():
+        parts: list[str] = []
+        pos = 0
+        for col, (char, _) in sorted(row.items()):
+            parts.extend((water[pos:col], char))
+            pos = col + 1
+        result[y] = "".join(parts) + water[pos:]
+    return result
 
 
 def _paint(cells: list[tuple[str, str]]) -> str:
@@ -469,18 +470,45 @@ def compose_ocean(
     grid = _cells(width, visible, elapsed)
     if not grid:
         return foreground
+    water = " " * width
     result: list[str] = []
     for y in range(height):
         text = foreground[y] if y < len(foreground) else ""
         if y >= visible or y in protected_rows:
             result.append(text)
-        elif strip_ansi(text).strip():
-            # Keep foreground ANSI, spaces between words, cursor and wide glyphs
-            # intact. The background never writes into any part of this span.
-            end = min(width, string_display_width(text))
-            result.append(text + RESET + _paint(grid[y][end:]))
-        else:
-            result.append(_paint(grid[y]))
+            continue
+        # Keep foreground ANSI and all of its text span opaque.
+        opaque = bool(strip_ansi(text).strip())
+        start = min(width, string_display_width(text)) if opaque else 0
+        prefix = text + RESET if opaque else ""
+        if isinstance(grid, list):
+            # Also accept a dense layer from callers injecting a custom layer.
+            result.append(prefix + _paint(grid[y][start:]))
+            continue
+        row = grid.get(y)
+        if not row:
+            result.append(prefix + water[start:])
+            continue
+        parts: list[str] = [prefix]
+        previous = ""
+        pos = start
+        for col, (char, style) in sorted(row.items()):
+            if col < start:
+                continue
+            if pos < col:
+                if previous:
+                    parts.append(RESET)
+                    previous = ""
+                parts.append(water[pos:col])
+            if style != previous:
+                parts.append(style or RESET)
+                previous = style
+            parts.append(char)
+            pos = col + 1
+        if previous:
+            parts.append(RESET)
+        parts.append(water[pos:])
+        result.append("".join(parts))
     return result
 
 

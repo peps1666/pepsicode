@@ -88,7 +88,7 @@ APP_VERSION = DISPLAY_VERSION
 
 def strip_ansi(text: str) -> str:
     """Strip ANSI escape codes from text."""
-    return _ANSI_RE.sub("", text)
+    return _ANSI_RE.sub("", text) if "\x1b" in text else text
 
 
 # ---------------------------------------------------------------------------
@@ -96,7 +96,7 @@ def strip_ansi(text: str) -> str:
 # ---------------------------------------------------------------------------
 _ts_cache: tuple[int, int] | None = None
 _ts_cache_time: float = 0.0
-_TS_TTL: float = 0.5
+_TS_TTL: float = 0.1
 
 
 def _cached_terminal_size() -> tuple[int, int]:
@@ -137,9 +137,11 @@ def char_display_width(char: str) -> int:
     """CJK/Emoji width detection (return 2 for wide chars, 1 otherwise)."""
     if not char:
         return 0
+    code = ord(char)
+    if 0x20 <= code < 0x7F:
+        return 1
     if unicodedata.category(char) in ("Mn", "Me", "Cf"):
         return 0
-    code = ord(char)
     if (
         0x1100 <= code <= 0x115F
         or code == 0x2329
@@ -176,8 +178,11 @@ def _stripped_display_width(stripped: str) -> int:
 
 def string_display_width(text: str) -> int:
     """Sum of char_display_width for stripped text. Uses LRU cache on stripped content."""
-    stripped = _ANSI_RE.sub("", text)
-    return _stripped_display_width(stripped)
+    if "\x1b" not in text:
+        return len(text) if text.isascii() else _stripped_display_width(text)
+    stripped = strip_ansi(text)
+    # Control characters retain their legacy single-cell width, too.
+    return len(stripped) if stripped.isascii() else _stripped_display_width(stripped)
 
 
 def truncate_plain(text: str, width: int) -> str:
@@ -189,35 +194,39 @@ def truncate_plain(text: str, width: int) -> str:
     if width <= 3:
         return "." * width
 
-    limit = max(0, width - 3)
-    res = ""
-    w = 0
-    i = 0
-    while i < len(text):
-        match = _ANSI_RE.match(text, i)
+    limit = width - 3
+    if text.isascii() and "\x1b" not in text:
+        return text[:limit] + "..."
+
+    parts: list[str] = []
+    used = 0
+    for match, start, end in _ansi_spans(text, _ANSI_RE):
         if match:
-            res += match.group()
-            i = match.end()
-            continue
+            parts.append(match.group())
+        else:
+            for index in range(start, end):
+                char = text[index]
+                used += char_display_width(char)
+                if used > limit:
+                    parts.extend((text[start:index], "..."))
+                    parts.extend(tail.group() for tail in _ANSI_RE.finditer(text, end))
+                    return "".join(parts)
+            else:
+                parts.append(text[start:end])
+    return "".join(parts)
 
-        char = text[i]
-        cw = char_display_width(char)
-        if w + cw > limit:
-            res += "..."
-            i += 1
-            while i < len(text):
-                m = _ANSI_RE.match(text, i)
-                if m:
-                    res += m.group()
-                    i = m.end()
-                else:
-                    i += 1
-            return res
 
-        res += char
-        w += cw
-        i += 1
-    return res
+def _ansi_spans(text: str, pattern: re.Pattern[str]):
+    """Yield visible chunks and escape codes."""
+    start = 0
+    if "\x1b" in text:
+        for match in pattern.finditer(text):
+            if start < match.start():
+                yield None, start, match.start()
+            yield match, match.start(), match.end()
+            start = match.end()
+    if start < len(text):
+        yield None, start, len(text)
 
 
 def wrap_text(text: str, width: int) -> str:
@@ -242,31 +251,14 @@ def wrap_text(text: str, width: int) -> str:
             result_lines.append(raw_line)
             continue
 
-        # Tokenise the line into (is_ansi, segment) pairs so we can
-        # measure display width of visible segments only.
-        tokens: list[tuple[bool, str]] = []
-        i = 0
-        while i < len(raw_line):
-            m = _ANSI_RE.match(raw_line, i)
-            if m:
-                tokens.append((True, m.group()))
-                i = m.end()
-            else:
-                # Collect consecutive visible characters.
-                j = i
-                while j < len(raw_line) and not _ANSI_RE.match(raw_line, j):
-                    j += 1
-                tokens.append((False, raw_line[i:j]))
-                i = j
-
-        # Wrap tokens into output lines.
-        current_line = ""
+        current_line: list[str] = []
         current_width = 0
         active_sgr = ""
 
-        for is_ansi, seg in tokens:
-            if is_ansi:
-                current_line += seg
+        for match, start, end in _ansi_spans(raw_line, _ANSI_RE):
+            seg = raw_line[start:end]
+            if match:
+                current_line.append(seg)
                 active_sgr = "" if seg in ("\x1b[0m", "\x1b[m") else active_sgr + seg
                 continue
 
@@ -278,11 +270,11 @@ def wrap_text(text: str, width: int) -> str:
                     # Preserve trailing / inter-word spaces.
                     space_w = 1
                     if current_width + space_w <= width:
-                        current_line += " "
+                        current_line.append(" ")
                         current_width += space_w
                     else:
-                        result_lines.append(current_line + ("\x1b[0m" if active_sgr else ""))
-                        current_line = active_sgr
+                        result_lines.append("".join(current_line) + ("\x1b[0m" if active_sgr else ""))
+                        current_line = [active_sgr] if active_sgr else []
                         current_width = 0
                     continue
 
@@ -292,31 +284,32 @@ def wrap_text(text: str, width: int) -> str:
                 # Does the word (with its leading space) fit on the current line?
                 if current_width + space_w + word_w <= width:
                     if not first_word:
-                        current_line += " "
+                        current_line.append(" ")
                         current_width += space_w
-                    current_line += word
+                    if word:
+                        current_line.append(word)
                     current_width += word_w
                     first_word = False
                     continue
 
                 # Word doesn't fit -- start a new line.
                 if current_width > 0:
-                    result_lines.append(current_line + ("\x1b[0m" if active_sgr else ""))
-                current_line = active_sgr
+                    result_lines.append("".join(current_line) + ("\x1b[0m" if active_sgr else ""))
+                current_line = [active_sgr] if active_sgr else []
                 current_width = 0
                 # Paths, identifiers and CJK text may have no word boundaries.
                 for char in word:
                     char_width = char_display_width(char)
                     if current_width + char_width > width and current_width:
-                        result_lines.append(current_line + ("\x1b[0m" if active_sgr else ""))
-                        current_line = active_sgr
+                        result_lines.append("".join(current_line) + ("\x1b[0m" if active_sgr else ""))
+                        current_line = [active_sgr] if active_sgr else []
                         current_width = 0
-                    current_line += char
+                    current_line.append(char)
                     current_width += char_width
                 first_word = False
 
         if current_line:
-            result_lines.append(current_line + ("\x1b[0m" if active_sgr else ""))
+            result_lines.append("".join(current_line) + ("\x1b[0m" if active_sgr else ""))
 
     return "\n".join(result_lines)
 
@@ -354,16 +347,16 @@ def truncate_path_middle(path: str, width: int) -> str:
         start_chars += c
         start_w += cw
 
-    end_chars = ""
+    end_chars: list[str] = []
     end_w = 0
     for c in reversed(path):
         cw = char_display_width(c)
         if end_w + cw > (width - 3 - start_w):
             break
-        end_chars = c + end_chars
+        end_chars.append(c)
         end_w += cw
 
-    return start_chars + "..." + end_chars
+    return start_chars + "..." + "".join(reversed(end_chars))
 
 
 def color_badge(label: str, value: str, color: str, icon: str = "") -> str:

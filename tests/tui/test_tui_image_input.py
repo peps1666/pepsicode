@@ -74,6 +74,16 @@ def test_windows_clipboard_dib_converts_to_png():
     assert zlib.decompress(png[41 : 41 + idat_length]) == b"\x00\xff\x00\x00"
 
 
+def test_windows_top_down_bgra_preserves_rgb_row_order():
+    import struct
+    import zlib
+
+    header = struct.pack("<IiiHHIIiiII", 40, 1, -2, 1, 32, 0, 8, 0, 0, 0, 0)
+    png = _dib_to_png(header + bytes([3, 2, 1, 255, 30, 20, 10, 0]))
+    idat_length = struct.unpack_from(">I", png, 33)[0]
+    assert zlib.decompress(png[41 : 41 + idat_length]) == bytes([0, 1, 2, 3, 0, 10, 20, 30])
+
+
 def test_text_only_model_rejects_image_before_request():
     runtime = {
         "provider": "deepseek",

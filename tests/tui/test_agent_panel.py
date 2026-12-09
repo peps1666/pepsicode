@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -36,6 +38,20 @@ def add_worker(manager, name="Explore"):
     node = manager.create(agent_type="explore", name=name, task="只读调查。\n调查主题：前端状态展示")
     manager.activity(node.trace_id, "read", Activity("read", "tool", "读取 src/client/provider.tsx"))
     return node
+
+
+def test_trace_projection_does_not_wait_for_session_disk_lock(terminal):
+    _, state, _ = terminal
+    add_worker(state.session.agent_traces)
+    cached = app._screen_trace_view(state)
+    assert cached is not None
+
+    with ThreadPoolExecutor(max_workers=1) as worker, state.session._tree_lock:
+        deferred = worker.submit(app._screen_trace_view, state)
+        assert deferred.result(timeout=2) is cached
+        assert state.trace_refresh_deferred
+    assert app._screen_trace_view(state) is cached
+    assert not state.trace_refresh_deferred
 
 
 @pytest.mark.parametrize("cols, rows", [(132, 30), (110, 20), (80, 24), (40, 12), (24, 8)])
@@ -79,6 +95,24 @@ def test_sidebar_click_and_session_switch(terminal, monkeypatch):
     app._render_stream_screen(args, state)
     assert state.agent_panel_start_col is None
     assert not state.agent_panel_actions
+
+
+def test_status_and_sidebar_share_trace_projection(terminal, monkeypatch):
+    args, state, frames = terminal
+    monkeypatch.setattr(app, "_get_terminal_size", lambda: (132, 30))
+    project = Mock(wraps=app.session_trace_view)
+    monkeypatch.setattr(app, "session_trace_view", project)
+    node = add_worker(state.session.agent_traces)
+
+    app._render_stream_screen(args, state)
+    app._render_stream_screen(args, state)
+    assert project.call_count == 1
+    assert "provider.tsx" in "\n".join(frames[-1])
+
+    state.session.agent_traces.activity(node.trace_id, "read", Activity("read", "tool", "Read README.md"))
+    app._render_stream_screen(args, state)
+    assert project.call_count == 2
+    assert "README.md" in "\n".join(frames[-1])
 
 
 def test_active_worker_stays_visible_ahead_of_many_finished_attempts(terminal, monkeypatch):

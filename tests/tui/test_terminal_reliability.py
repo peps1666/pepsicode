@@ -231,6 +231,39 @@ def test_snapshot_preserves_in_progress_transcript(terminal):
     app._snapshot_session(args, state)
     assert state.autosave.save_if_needed()
     assert load_session(state.session.session_id).transcript_entries[0]["body"] == "partial answer, continued"
+    state.stream_fragments[1] = [" again"]
+    app._snapshot_session(args, state)
+    assert not state.stream_fragments
+    assert state.autosave.save_if_needed()
+    assert load_session(state.session.session_id).transcript_entries[0]["body"] == "partial answer, continued again"
+
+
+def test_stream_fragments_are_flushed_for_progress_and_final_answer(terminal, monkeypatch):
+    args, state = terminal
+
+    def turn(*, on_token, on_progress_message, on_assistant_message, messages, **_):
+        on_token(StreamToken(type="thinking", content="First"))
+        on_token(StreamToken(type="thinking", content=" thought"))
+        on_token(StreamToken(type="text", content="Before"))
+        on_token(StreamToken(type="text", content=" the tool"))
+        on_progress_message("Before the tool")
+        on_token(StreamToken(type="text", content="Partial"))
+        on_token(StreamToken(type="text", content=" answer"))
+        on_assistant_message("Final answer")
+        return [*messages, {"role": "assistant", "content": "Final answer"}]
+
+    monkeypatch.setattr(app, "run_verified_turn", turn)
+    app._handle_input(args, state, lambda: None, "start")
+    state.agent_thread.join(3)
+
+    assert not state.agent_thread.is_alive()
+    assert not state.stream_fragments
+    assert [(entry.kind, entry.body) for entry in state.transcript[-3:]] == [
+        ("thinking", "First thought"),
+        ("progress", "Before the tool"),
+        ("assistant", "Final answer"),
+    ]
+    assert state.transcript[-3].status is None
 
 
 def test_ctrl_c_stops_stream_without_exiting_and_allows_next_turn(terminal):
