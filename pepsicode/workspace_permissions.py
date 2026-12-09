@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 from pathlib import Path
 
+from pepsicode.atomic_io import atomic_write_json
 from pepsicode.config import PEPSI_CODE_DIR
 
 WORKSPACE_PERMISSIONS_PATH = PEPSI_CODE_DIR / "workspace-permissions.json"
@@ -55,15 +55,4 @@ def set_workspace_default(workspace: str, mode: str) -> None:
         raise ValueError("Invalid workspace defaults")
     data["workspaceDefaults"] = {**defaults, _workspace_key(workspace): mode}
     WORKSPACE_PERMISSIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=WORKSPACE_PERMISSIONS_PATH.parent, delete=False
-        ) as handle:
-            temporary = Path(handle.name)
-            json.dump(data, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-        os.replace(temporary, WORKSPACE_PERMISSIONS_PATH)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    atomic_write_json(WORKSPACE_PERMISSIONS_PATH, data)

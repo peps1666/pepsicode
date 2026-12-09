@@ -12,14 +12,44 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from pepsicode.cancellation import TurnCancelledError
-from pepsicode.execution.runtime import current_scope, current_tool_context, run_policy_checkpoint
+from pepsicode.execution.paths import resolve_tool_path
+from pepsicode.execution.scope import current_scope, current_tool_context, run_policy_checkpoint
 from pepsicode.execution.windows import popen_args, resolve_argv
 from pepsicode.sandbox import SandboxPolicy
 from pepsicode.sandbox.backend import SandboxUnavailableError
 from pepsicode.sandbox.types import SandboxMode
 from pepsicode.subprocess_utils import WindowsProcessJob, hide_window_kwargs
+from pepsicode.tooling_types import ToolContext
 
 logger = logging.getLogger(__name__)
+
+
+class ManagedProcesses:
+    """Track subprocesses owned by one permission/session instance."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.children = set()
+
+    def close(self):
+        """Drain every process owned by this permission/session instance."""
+        with self.lock:
+            children = list(self.children)
+            self.children.clear()
+        failures = []
+        for process in children:
+            job = getattr(process, "_pepsi_job", None)
+            try:
+                with process._pepsi_stop_lock:
+                    try:
+                        stop(process, job)
+                    finally:
+                        if job is not None:
+                            job.close()
+            except Exception as error:
+                failures.append(error)
+        if failures:
+            raise failures[0]
 
 
 def _context(context, cwd):
@@ -33,8 +63,6 @@ def _context(context, cwd):
     context = current_tool_context()
     if context is not None:
         return _context(context, cwd)
-    from pepsicode.tooling import ToolContext
-
     scope = current_scope()
     return ToolContext(
         str(scope.cwd if scope else cwd or Path.cwd()),
@@ -45,8 +73,6 @@ def _context(context, cwd):
 
 
 def checked_argv(argv, *, context=None, cwd=None, reason=None, environment=None):
-    from pepsicode.workspace import resolve_tool_path
-
     if (
         not isinstance(argv, (list, tuple))
         or not argv
