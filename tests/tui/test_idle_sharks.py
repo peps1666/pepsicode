@@ -74,13 +74,13 @@ def test_clock_limits_idle_refresh_to_ten_fps():
 
 def test_home_motion_preserves_brand_and_composer(home, monkeypatch):
     args, state = home
-    monkeypatch.setattr(app, "time", SimpleNamespace(monotonic=lambda: 100))
+    monkeypatch.setattr(app, "_ui_clock", lambda: 100)
     app._render_home_screen(args, state, 100, 26)
     first = list(state.frame_renderer.frame)
     assert state.home_sharks_visible
     assert not app._home_sharks_tick_due(args, state, 100.05)
     assert app._home_sharks_tick_due(args, state, 100.11)
-    monkeypatch.setattr(app, "time", SimpleNamespace(monotonic=lambda: 102))
+    monkeypatch.setattr(app, "_ui_clock", lambda: 102)
     app._render_home_screen(args, state, 100, 26)
     second = state.frame_renderer.frame
     assert first[-4:] == second[-4:]
@@ -95,12 +95,28 @@ def test_home_motion_preserves_brand_and_composer(home, monkeypatch):
             assert strip_ansi(composed).startswith(strip_ansi(original))
 
 
+def test_animation_tick_draws_cached_foreground(home, monkeypatch):
+    args, state = home
+    monkeypatch.setattr(app, "_ui_clock", lambda: 100)
+    app._render_home_screen(args, state, 100, 26)
+    first = state.frame_renderer.frame
+    cached = state.home_foreground
+    monkeypatch.setattr(app, "_ui_clock", lambda: 102)
+
+    app._draw_home_foreground(state)
+
+    assert state.home_foreground is cached
+    second = state.frame_renderer.frame
+    assert second[:-4] != first[:-4]
+    assert second[-4:] == first[-4:]
+
+
 @pytest.mark.parametrize("cols,rows", [(80, 24), (100, 26), (160, 40)])
 def test_home_animation_does_not_add_ellipsis_at_right_edge(home, monkeypatch, capsys, cols, rows):
     args, state = home
     state.frame_renderer = FrameRenderer()
     for now in (100, 102, 105):
-        monkeypatch.setattr(app, "time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr(app, "_ui_clock", lambda: now)
         app._render_home_screen(args, state, cols, rows)
         assert state.home_sharks_visible
         for line in state.frame_renderer._content[:-4]:
@@ -163,11 +179,11 @@ def test_no_ocean_behind_menus_or_overlays(home, monkeypatch, reason):
 
 def test_selecting_terminal_text_freezes_ocean(home, monkeypatch):
     args, state = home
-    monkeypatch.setattr(app, "time", SimpleNamespace(monotonic=lambda: 100))
+    monkeypatch.setattr(app, "_ui_clock", lambda: 100)
     app._render_home_screen(args, state, 100, 26)
     first = list(state.frame_renderer.frame)
     state.frame_renderer.selection = object()
-    monkeypatch.setattr(app, "time", SimpleNamespace(monotonic=lambda: 102))
+    monkeypatch.setattr(app, "_ui_clock", lambda: 102)
     assert not app._home_sharks_tick_due(args, state, 102)
     app._render_home_screen(args, state, 100, 26)
     assert first == state.frame_renderer.frame

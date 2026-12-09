@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 from .chrome import pad_plain, paint_row, string_display_width, strip_ansi, truncate_plain, wrap_text
 from .theme import (
@@ -51,7 +52,10 @@ def _inline_replace(m: re.Match) -> str:
     return m.group(0)
 
 
+@lru_cache(maxsize=4096)
 def _inline(text: str, resume: str = "") -> str:
+    if not resume:
+        return _RE_INLINE_COMBINED.sub(_inline_replace, text)
     return _RE_INLINE_COMBINED.sub(lambda m: _inline_replace(m) + resume, text)
 
 
@@ -118,31 +122,57 @@ def _table_separator(widths: list[int]) -> str:
 def _render_table(header: list[str], rows: list[list[str]], width: int | None) -> list[str]:
     if not rows:
         return [_table_row(header, header=True)]
-    columns = max(len(header), *(len(row) for row in rows))
-    all_rows = [header, *rows]
-    widths = [
-        max(string_display_width(_inline(row[i])) if i < len(row) else 0 for row in all_rows) for i in range(columns)
+    style = f"{BRIGHT_WHITE}{BOLD}"
+    # Record the inline matches once. Narrow labels restore bold only,
+    # while the wide header restores both foreground and bold.
+    header_parts = [
+        ([(match.start(), match.end(), _inline_replace(match)) for match in _RE_INLINE_COMBINED.finditer(cell)])
+        for cell in header
     ]
-    total_width = sum(widths) + 3 * (columns - 1)
+
+    def render_header_cell(cell: str, matches: list[tuple[int, int, str]], resume: str) -> str:
+        parts = []
+        start = 0
+        for left, right, rendered in matches:
+            parts.extend((cell[start:left], rendered, resume))
+            start = right
+        parts.append(cell[start:])
+        return "".join(parts)
+
+    wide_header = [
+        f"{style}{render_header_cell(cell, matches, style)}{RESET}"
+        for cell, matches in zip(header, header_parts, strict=True)
+    ]
+    rendered_rows = [[_inline(cell) for cell in row] for row in rows]
+    all_rows = [wide_header, *rendered_rows]
+    widths = [0] * max(map(len, all_rows))
+    measured = [[string_display_width(cell) for cell in row] for row in all_rows]
+    for row in measured:
+        for index, cell_width in enumerate(row):
+            widths[index] = max(widths[index], cell_width)
+
+    total_width = sum(widths) + 3 * (len(widths) - 1)
     if width is None or total_width <= width:
-        return [
-            _table_row(header, header=True, widths=widths),
-            _table_separator(widths),
-            *(_table_row(row, widths=widths) for row in rows),
-        ]
+        result = []
+        for row, cell_widths in zip(all_rows, measured, strict=True):
+            padded = [
+                cell + " " * (widths[index] - cell_widths[index]) if index < len(row) - 1 else cell
+                for index, cell in enumerate(row)
+            ]
+            result.append(f" {BORDER}│{RESET} ".join(padded))
+        result.insert(1, _table_separator(widths))
+        return result
 
     # Narrow screens use labeled fields, so wrapping cannot obscure which
     # value belongs to which column. An explicit empty value remains visible.
-    result: list[str] = []
-    for row_index, row in enumerate(rows):
+    labels = [render_header_cell(cell, matches, BOLD) for cell, matches in zip(header, header_parts, strict=True)]
+    result = []
+    for row_index, row in enumerate(rendered_rows):
         if row_index:
             result.append("")
         for index, value in enumerate(row):
-            label = _inline(header[index], BOLD) if index < len(header) else ""
-            if label:
-                result.append(f"{BOLD}{label}{RESET}: {_inline(value)}")
-            else:
-                result.append(_inline(value))
+            label = labels[index] if index < len(labels) else ""
+            result.append(f"{BOLD}{label}{RESET}: {value}" if label else value)
     return result
 
 
@@ -431,6 +461,7 @@ _CONFIG_TOKEN_RE = re.compile(
 )
 
 
+@lru_cache(maxsize=4096)
 def _highlight_code_line(line: str, lang: str) -> str:
     """Apply lightweight single-pass ANSI syntax coloring when terminal colors are enabled."""
     if not CODE_FG or not line:
@@ -474,33 +505,41 @@ def _highlight_code_line(line: str, lang: str) -> str:
     return pattern.sub(replace, line)
 
 
+@lru_cache(maxsize=4096)
+def _code_line_layout(raw: str, lang: str, block_w: int) -> tuple[str, ...]:
+    """Reuse completed code rows while text is appended to the active line."""
+    raw = raw.expandtabs(4)
+    inner_text_w = max(1, block_w - 2)
+    highlighted = _highlight_code_line(raw, lang)
+    wrapped = (
+        [highlighted]
+        if string_display_width(raw) <= inner_text_w and "\x1b" not in raw
+        else wrap_text(highlighted, inner_text_w).split("\n")
+    )
+    rendered = []
+    for part in wrapped:
+        body = paint_row(f" {pad_plain(part, inner_text_w)} ", block_w, CODE_BG) if CODE_BG else f" {part}"
+        rendered.append(f"{BORDER}│{RESET}{body}")
+    return tuple(rendered)
+
+
 def _render_code_block(code_lines: list[str], lang: str, width: int | None, *, closed: bool) -> list[str]:
     """Render a fenced code block with a uniform background width and rounded borders."""
-    expanded = [line.expandtabs(4) for line in code_lines]
-    max_line_w = max((string_display_width(line) for line in expanded), default=0)
+    max_line_w = max((string_display_width(line.expandtabs(4)) for line in code_lines), default=0)
     lang_label = truncate_plain(lang, max(1, (width - 6) if width is not None else 32)) if lang else ""
-    lang_need = (string_display_width(lang_label) + 4) if lang_label else 4
+    lang_need = string_display_width(lang_label) + 4
     desired = max(16, max_line_w + 2, lang_need)
     block_w = min(desired, max(8, width - 2)) if width is not None else desired
 
-    if lang_label and block_w >= string_display_width(lang_label) + 4:
-        dash_count = max(1, block_w - string_display_width(lang_label) - 3)
+    if lang_label and block_w >= lang_need:
+        dash_count = max(1, block_w - lang_need + 1)
         top = f"{BORDER}╭─{RESET}{CYAN} {lang_label} {RESET}{BORDER}{'─' * dash_count}{RESET}"
     else:
         top = f"{BORDER}╭{'─' * block_w}{RESET}"
 
     rendered = [top]
-    inner_text_w = max(1, block_w - 2)
-    for raw in expanded:
-        highlighted = _highlight_code_line(raw, lang)
-        wrapped = wrap_text(highlighted, inner_text_w).split("\n") if raw else [""]
-        for part in wrapped:
-            text_cell = f" {pad_plain(part, inner_text_w)} "
-            if CODE_BG:
-                body = paint_row(text_cell, block_w, CODE_BG)
-            else:
-                body = f" {part}"
-            rendered.append(f"{BORDER}│{RESET}{body}")
+    for raw in code_lines:
+        rendered.extend(_code_line_layout(raw, lang, block_w))
     if closed:
         rendered.append(f"{BORDER}╰{'─' * block_w}{RESET}")
     return rendered
@@ -546,8 +585,8 @@ def render_markdownish(input_text: str, width: int | None = None) -> str:
             continue
 
         # Recognize tables only when a header is followed by a delimiter row.
-        header = _table_cells(line)
-        delimiter = _table_cells(lines[index + 1]) if index + 1 < len(lines) else None
+        header = _table_cells(line) if "|" in line else None
+        delimiter = _table_cells(lines[index + 1]) if header and index + 1 < len(lines) else None
         if header and _is_table_separator(delimiter, len(header)):
             rows: list[list[str]] = []
             skip_until = index + 2

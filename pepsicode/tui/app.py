@@ -12,15 +12,23 @@ including:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import random
+import struct
 import sys
 import threading
 import time
+from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import lru_cache, partial
+from itertools import groupby
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import Any
 
 from pepsicode.agents.status import format_trace_view, session_trace_view
@@ -108,6 +116,8 @@ from pepsicode.tui.chrome import (
     _cached_terminal_size,
     center_box_frame,
     get_permission_prompt_max_scroll_offset,
+    invalidate_terminal_size_cache,
+    pad_plain,
     paint_row,
     render_banner,
     render_box,
@@ -120,6 +130,7 @@ from pepsicode.tui.chrome import (
     render_status_line,
     render_tool_panel,
     spinner_char,
+    string_display_width,
     strip_ansi,
     truncate_path_middle,
     truncate_plain,
@@ -128,7 +139,7 @@ from pepsicode.tui.chrome import (
 from pepsicode.tui.clipboard import copy_to_clipboard
 from pepsicode.tui.clipboard_image import read_clipboard_image
 from pepsicode.tui.command_picker import CommandOption, CommandPicker, render_command_picker
-from pepsicode.tui.idle_sharks import IdleSharks, can_render
+from pepsicode.tui.idle_sharks import FRAME_INTERVAL, IdleSharks, can_render
 from pepsicode.tui.image_input import image_message, pasted_image_path
 from pepsicode.tui.input import (
     line_edge_offset,
@@ -187,6 +198,11 @@ _get_terminal_size = _cached_terminal_size
 # ---------------------------------------------------------------------------
 
 
+def _ui_clock() -> float:
+    # CPython 3.11/3.12 monotonic() on Windows can advance in 15.625 ms steps.
+    return time.perf_counter()
+
+
 class _ThrottledRenderer:
     """Coalesces rapid rerender() calls into at most one actual render per interval.
 
@@ -198,14 +214,17 @@ class _ThrottledRenderer:
     thread.
     """
 
-    __slots__ = ("_render_fn", "_min_interval", "_pending", "_last_render_time", "_lock")
+    __slots__ = ("_render_fn", "_min_interval", "_pending", "_last_render_time", "_lock", "_wake")
 
-    def __init__(self, render_fn: Callable[[], None], min_interval: float = 0.033) -> None:
+    def __init__(
+        self, render_fn: Callable[[], None], min_interval: float = 0.016, *, wake: Callable[[], None] | None = None
+    ) -> None:
         self._render_fn = render_fn
-        self._min_interval = min_interval  # ~30 fps cap (sufficient for terminal UI)
+        self._min_interval = min_interval
         self._pending = False
         self._last_render_time: float = 0.0
         self._lock = threading.Lock()
+        self._wake = wake
 
     def request(self) -> None:
         """Mark that a rerender is needed.
@@ -215,23 +234,30 @@ class _ThrottledRenderer:
         call from the main event loop.
         """
         with self._lock:
+            first = not self._pending
             self._pending = True
+        if first and self._wake is not None:
+            self._wake()
 
-    def flush(self) -> None:
+    def deadline(self, *, include_idle: bool = False) -> float | None:
+        with self._lock:
+            return self._last_render_time + self._min_interval if self._pending or include_idle else None
+
+    def flush(self, idle_render: Callable[[], None] | None = None) -> None:
         """Execute a pending render if the throttle interval has elapsed.
 
         Must be called from the main UI thread only.
         """
-        now = time.monotonic()
+        now = _ui_clock()
         with self._lock:
-            if not self._pending:
+            render = self._render_fn if self._pending else idle_render
+            if render is None:
                 return
-            elapsed = now - self._last_render_time
-            if elapsed < self._min_interval:
+            if now < self._last_render_time + self._min_interval:
                 return  # Still within throttle window -- defer
             self._pending = False
             self._last_render_time = now
-        self._render_fn()
+        render()
 
     def force(self) -> None:
         """Unconditionally render now, ignoring throttle.
@@ -240,8 +266,185 @@ class _ThrottledRenderer:
         """
         with self._lock:
             self._pending = False
-            self._last_render_time = time.monotonic()
+            self._last_render_time = _ui_clock()
         self._render_fn()
+
+
+class _TerminalWakeup:
+    """Wait for native input readiness, background work or the next UI timer."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._pipe: tuple[int, int] | None = None
+        self._event = threading.Event()
+        self.resized = False
+        self._console = None
+        self._native_event = None
+        self._native_timer = None
+        self._kernel = None
+        self._skip_console_once = False
+        if sys.platform != "win32":
+            self._pipe = os.pipe()
+            for fd in self._pipe:
+                os.set_blocking(fd, False)
+            return
+
+        import ctypes
+        from ctypes import wintypes
+
+        try:
+            kernel = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel.GetStdHandle.restype = wintypes.HANDLE
+            kernel.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+            kernel.CreateEventW.restype = wintypes.HANDLE
+            kernel.WaitForMultipleObjects.argtypes = [
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.HANDLE),
+                wintypes.BOOL,
+                wintypes.DWORD,
+            ]
+            kernel.WaitForMultipleObjects.restype = wintypes.DWORD
+            for function in (kernel.SetEvent, kernel.CloseHandle):
+                function.argtypes = [wintypes.HANDLE]
+            for function in (kernel.PeekConsoleInputW, kernel.ReadConsoleInputW):
+                function.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+            console = kernel.GetStdHandle(-10)
+            if kernel.GetConsoleMode(console, ctypes.byref(wintypes.DWORD())):
+                self._native_event = kernel.CreateEventW(None, False, False, None)
+                if self._native_event:
+                    self._console = console
+                    self._kernel = kernel
+                    self._native_timer = self._open_precise_timer()
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
+
+    def _open_precise_timer(self) -> Any:
+        """Use the high-resolution timer available on current Windows consoles."""
+        import ctypes
+        from ctypes import wintypes
+
+        create_timer = getattr(self._kernel, "CreateWaitableTimerExW", None)
+        if create_timer is None:
+            return None
+        create_timer.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+        create_timer.restype = wintypes.HANDLE
+        self._kernel.SetWaitableTimer.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(ctypes.c_longlong),
+            ctypes.c_long,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.BOOL,
+        ]
+        # CREATE_WAITABLE_TIMER_HIGH_RESOLUTION and TIMER_MODIFY_STATE | SYNCHRONIZE.
+        return create_timer(None, None, 2, 0x100002)
+
+    def notify(self) -> None:
+        with self._lock:
+            if self._pipe is not None:
+                try:
+                    os.write(self._pipe[1], b"\0")
+                except BlockingIOError:
+                    pass  # A full pipe is already readable.
+            elif self._native_event is not None:
+                self._kernel.SetEvent(self._native_event)
+            else:
+                self._event.set()
+
+    def wait(self, timeout: float | None, *, active: bool) -> bool:
+        """Return true when stdin can be read without blocking."""
+        if self._pipe is not None:
+            import select
+
+            fd = sys.stdin.fileno()
+            read_fd = self._pipe[0]
+            ready, _, _ = select.select([fd, read_fd], [], [], timeout)
+            if read_fd in ready:
+                try:
+                    os.read(read_fd, 4096)
+                except BlockingIOError:
+                    pass
+            return fd in ready
+
+        import msvcrt
+
+        if msvcrt.kbhit():
+            self._skip_console_once = False
+            return True
+        if self._native_event is not None:
+            import ctypes
+            from ctypes import wintypes
+
+            # msvcrt ignores non-key records. A signalled console with no
+            # readable key must yield to the timers instead of spinning.
+            handles = [self._native_event]
+            if self._skip_console_once:
+                timeout = min(0.016, timeout) if timeout is not None else 0.016
+            else:
+                handles.append(self._console)
+            console_index = 1 if len(handles) > 1 else None
+            millis = 0xFFFFFFFF if timeout is None else math.ceil(timeout * 1000)
+            if self._native_timer is not None and timeout is not None and timeout > 0:
+                due = ctypes.c_longlong(-max(1, math.ceil(timeout * 10_000_000)))
+                if self._kernel.SetWaitableTimer(self._native_timer, ctypes.byref(due), 0, None, None, False):
+                    handles.append(self._native_timer)
+                    millis = 0xFFFFFFFF
+            array = (wintypes.HANDLE * len(handles))(*handles)
+            result = self._kernel.WaitForMultipleObjects(len(handles), array, False, millis)
+            if result != 0xFFFFFFFF:
+                self._skip_console_once = False
+                if result != console_index:
+                    return False
+                if msvcrt.kbhit():
+                    return True
+                self._skip_console_once = self._discard_console_notifications()
+                return False
+            with self._lock:
+                self._kernel.CloseHandle(self._native_event)
+                self._native_event = None
+
+        # Redirected stdin and test consoles still get instant worker wakeups.
+        poll = 0.016 if active else 0.1
+        self._event.wait(min(poll, timeout) if timeout is not None else poll)
+        self._event.clear()
+        return False
+
+    def _discard_console_notifications(self) -> bool:
+        """Consume non-key notifications and indicate if more records remain."""
+        import ctypes
+        from ctypes import wintypes
+
+        # INPUT_RECORD has a WORD type, two alignment bytes and a 16-byte union.
+        record = ctypes.create_string_buffer(20)
+        count = wintypes.DWORD()
+        for _ in range(64):
+            if not self._kernel.PeekConsoleInputW(self._console, record, 1, ctypes.byref(count)) or not count.value:
+                return False
+            event_type, key_down, _, virtual_key, _, char, _ = struct.unpack("<H2xiHHHHI", record.raw)
+            # Ordinary key-up records can remain after getwch consumes a
+            # key press. Alt release can carry a composed character.
+            key_press = key_down and (char or virtual_key not in (0x10, 0x11, 0x12))
+            alt_character = not key_down and virtual_key == 0x12 and char
+            if event_type == 1 and (key_press or alt_character):
+                return True
+            if not self._kernel.ReadConsoleInputW(self._console, record, 1, ctypes.byref(count)):
+                return True
+            self.resized |= event_type == 4  # WINDOW_BUFFER_SIZE_EVENT
+        return True
+
+    def close(self) -> None:
+        with self._lock:
+            if self._pipe is not None:
+                for fd in self._pipe:
+                    os.close(fd)
+                self._pipe = None
+            if self._native_event is not None:
+                self._kernel.CloseHandle(self._native_event)
+                self._native_event = None
+            if self._native_timer is not None:
+                self._kernel.CloseHandle(self._native_timer)
+                self._native_timer = None
 
 
 # ---------------------------------------------------------------------------
@@ -336,6 +539,8 @@ class ScreenState:
     composer_scroll_row: int = 0
     composer_prompt_width: int = 0
     transcript: list[TranscriptEntry] = field(default_factory=list)
+    entry_by_id: dict[int, TranscriptEntry] = field(default_factory=dict, init=False, repr=False)
+    _indexed_transcript: list[TranscriptEntry] | None = field(default=None, init=False, repr=False)
     transcript_scroll_offset: int = 0
     transcript_total_lines: int = 0
     # Rows and width of the last rendered stream transcript viewport.
@@ -363,6 +568,11 @@ class ScreenState:
     # Session persistence
     session: SessionData | None = None
     autosave: AutosaveManager | None = None
+    io_worker: ThreadPoolExecutor | None = field(default=None, init=False, repr=False)
+    io_wake: Callable[[], None] | None = field(default=None, init=False, repr=False)
+    io_completions: SimpleQueue[Callable[[], None]] = field(default_factory=SimpleQueue, init=False, repr=False)
+    autosave_pending: Future | None = field(default=None, init=False, repr=False)
+    session_changed: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     # State management (Zustand-style)
     app_state: Store[AppState] | None = None
     # Cost tracking
@@ -379,18 +589,24 @@ class ScreenState:
     tool_start_time: float | None = None
     # Streaming state: the entry currently being streamed into (if any).
     streaming_entry_id: int | None = None
-    streaming_text: str = ""
+    stream_fragments: dict[int, list[str]] = field(default_factory=dict, init=False, repr=False)
+    stream_lock: Any = field(default_factory=threading.RLock, init=False, repr=False)
     # The model's reasoning streams into its own entry, separate from answer text.
     thinking_entry_id: int | None = None
     frame_renderer: FrameRenderer = field(default_factory=FrameRenderer, repr=False)
     home_sharks: IdleSharks = field(default_factory=IdleSharks, repr=False)
     home_sharks_visible: bool = False
+    home_foreground: tuple[list[str], int, int, set[int]] | None = field(default=None, init=False, repr=False)
+    trace_cache_key: tuple | None = field(default=None, init=False, repr=False)
+    trace_cache_view: dict | None = field(default=None, init=False, repr=False)
+    trace_cache_summary: str | None = field(default=None, init=False, repr=False)
+    trace_refresh_deferred: bool = field(default=False, init=False, repr=False)
     # Mouse text selection (drawn by frame_renderer.selection or row_highlights).
     selection_dragging: bool = False
     selection_notice: str | None = None
     transcript_top_row: int = 0
     transcript_content_cols: int = 0
-    transcript_rendered_lines: list[str] = field(default_factory=list, repr=False)
+    transcript_rendered_lines: list[str] | _StreamLayout = field(default_factory=list, repr=False)
     transcript_window_rows: list[int | None] = field(default_factory=list, repr=False)
     transcript_selection: Selection | None = None
     selection_drag_pos: tuple[int, int] | None = None
@@ -419,49 +635,160 @@ class ScreenState:
 # ---------------------------------------------------------------------------
 
 
+def _stream_entry(state: ScreenState, entry_id: int) -> TranscriptEntry | None:
+    _sync_transcript_index(state)
+    return state.entry_by_id.get(entry_id)
+
+
+def _sync_transcript_index(state: ScreenState) -> None:
+    if state._indexed_transcript is not state.transcript or len(state.entry_by_id) != len(state.transcript):
+        state.entry_by_id = {entry.id: entry for entry in state.transcript}
+        state._indexed_transcript = state.transcript
+
+
+def _merge_stream_fragments(state: ScreenState, entry_id: int) -> TranscriptEntry | None:
+    """Merge one pending buffer while holding stream_lock."""
+    fragments = state.stream_fragments.pop(entry_id, None)
+    entry = _stream_entry(state, entry_id)
+    if entry is not None and fragments:
+        entry.body = "".join((entry.body, *fragments))
+        state.session_changed.set()
+    return entry
+
+
+def _flush_stream_fragments(state: ScreenState) -> None:
+    if not state.stream_fragments:
+        return
+    with state.stream_lock:
+        for entry_id in tuple(state.stream_fragments):
+            _merge_stream_fragments(state, entry_id)
+
+
 def _snapshot_session(args: TtyAppArgs, state: ScreenState) -> None:
     """Copy live state before every save, including an in-progress transcript."""
-    if state.session is None:
+    session = state.session
+    if session is None:
         return
-    if not state.is_busy:
-        record_messages(state.session, args.messages)
-    with state.session._tree_lock:
-        live = state.session.messages if state.is_busy and state.session.tree else args.messages
-        messages = [dict(message) for message in live]
-    transcript = [
-        {
-            "id": entry.id,
-            "kind": entry.kind,
-            "toolName": entry.toolName,
-            "status": entry.status,
-            "body": entry.body,
-            "collapsed": entry.collapsed,
-            "collapsedSummary": entry.collapsedSummary,
-            "collapsePhase": entry.collapsePhase,
-            "toolSummary": entry.toolSummary,
-        }
-        for entry in list(state.transcript)
-    ]
-    verification = snapshot_verification_state(args.tools, args.runtime)
-    if state.autosave and (
-        state.session.messages != messages
-        or state.session.transcript_entries != transcript
-        or state.session.history != state.history
-        or state.session.verification_state != verification
-    ):
+    if state.io_worker is None and state.autosave:
+        state.session_changed.clear()
         state.autosave.mark_dirty()
-    state.session.messages = messages
-    state.session.verification_state = verification
-    state.session.transcript_entries = transcript
-    state.session.history = list(state.history)
-    state.session.permissions_summary = args.permissions.get_summary()
-    state.session.skills = args.tools.get_skills()
-    state.session.mcp_servers = args.tools.get_mcp_servers()
-    state.session.access_mode = args.permissions.access_mode.value
-    state.session.permission_mode = args.permissions.mode.value
-    state.session.plan_file_path = args.permissions.plan_file_path
-    if args.runtime and not isinstance(args.model, MockModelAdapter):
-        state.session.model_settings = model_settings_snapshot(args.runtime)
+    with session._tree_lock:
+        if not state.is_busy:
+            record_messages(session, args.messages)
+        live = session.messages if state.is_busy and session.tree else args.messages
+        messages = [dict(message) for message in live]
+        with state.stream_lock:
+            _flush_stream_fragments(state)
+            transcript = [
+                {
+                    "id": entry.id,
+                    "kind": entry.kind,
+                    "toolName": entry.toolName,
+                    "status": entry.status,
+                    "body": entry.body,
+                    "collapsed": entry.collapsed,
+                    "collapsedSummary": entry.collapsedSummary,
+                    "collapsePhase": entry.collapsePhase,
+                    "toolSummary": entry.toolSummary,
+                }
+                for entry in state.transcript
+            ]
+        verification = snapshot_verification_state(args.tools, args.runtime)
+        session.messages = messages
+        session.verification_state = verification
+        session.transcript_entries = transcript
+        session.history = list(state.history)
+        session.permissions_summary = args.permissions.get_summary()
+        session.skills = args.tools.get_skills()
+        session.mcp_servers = args.tools.get_mcp_servers()
+        session.access_mode = args.permissions.access_mode.value
+        session.permission_mode = args.permissions.mode.value
+        session.plan_file_path = args.permissions.plan_file_path
+        if args.runtime and not isinstance(args.model, MockModelAdapter):
+            session.model_settings = model_settings_snapshot(args.runtime)
+
+
+def _queue_ui_write(state: ScreenState, write: Callable, *args: Any) -> Future | None:
+    if state.io_worker is None:
+        write(*args)
+        return None
+    future = state.io_worker.submit(write, *args)
+
+    def report_failure(result: Future) -> None:
+        if error := result.exception():
+            logging.error("TUI persistence failed: %s", error)
+
+    future.add_done_callback(report_failure)
+    return future
+
+
+def _complete_input_write(state: ScreenState, write: Callable, complete: Callable[[Future], None]) -> None:
+    """Publish a durable-input result on the UI thread after the write has settled."""
+    if state.io_worker is None:
+        result: Future = Future()
+        try:
+            result.set_result(write())
+        except (ValueError, OSError) as error:
+            result.set_exception(error)
+        complete(result)
+        return
+
+    def notify(result: Future) -> None:
+        state.io_completions.put(partial(complete, result))
+        if state.io_wake is not None:
+            state.io_wake()
+
+    state.io_worker.submit(write).add_done_callback(notify)
+
+
+def _drain_input_writes(state: ScreenState) -> bool:
+    changed = False
+    while True:
+        try:
+            complete = state.io_completions.get_nowait()
+        except Empty:
+            return changed
+        complete()
+        changed = True
+
+
+def _autosave_if_due(args: TtyAppArgs, state: ScreenState) -> float | None:
+    """Queue a dirty snapshot and return seconds until another check is needed."""
+    autosave = state.autosave
+    if autosave is None:
+        return None
+    if state.session_changed.is_set():
+        # Clear before copying so updates arriving during the save can trigger
+        # the next one, even though AutosaveManager clears its own dirty bit.
+        state.session_changed.clear()
+        autosave.mark_dirty()
+    pending = state.autosave_pending
+    if pending:
+        if not pending.done():
+            return None  # Its completion wakes the loop.
+        state.autosave_pending = None
+        if pending.exception():
+            autosave.mark_dirty()
+    if not autosave._dirty:
+        return None
+    remaining = autosave.interval - (time.time() - autosave._last_save_time)
+    if remaining > 0:
+        return remaining
+    if state.io_worker is None:
+        _snapshot_session(args, state)
+        autosave.save_if_needed()
+        return None
+    if not autosave.session._tree_lock.acquire(blocking=False):
+        # A core checkpoint or an explicit save may be writing this session.
+        return 0.016
+    try:
+        _snapshot_session(args, state)
+    finally:
+        autosave.session._tree_lock.release()
+    autosave._dirty = False
+    autosave._last_save_time = time.time()
+    state.autosave_pending = _queue_ui_write(state, save_session, autosave.session)
+    return None
 
 
 def _collect_agent_result(args: TtyAppArgs, state: ScreenState) -> bool:
@@ -474,14 +801,20 @@ def _collect_agent_result(args: TtyAppArgs, state: ScreenState) -> bool:
         if result.get("messages") is not None:
             args.messages = result["messages"]
         result["done"] = False
-    if state.returned_inputs:
-        state.input = "\n\n".join([*state.returned_inputs, *([state.input] if state.input else [])])
-        state.returned_inputs = []
-        state.cursor_offset = len(state.input)
-    _snapshot_session(args, state)
+    _restore_returned_inputs(state)
+    if state.io_worker is None:
+        _snapshot_session(args, state)
     if state.autosave:
         state.autosave.mark_dirty()
     return True
+
+
+def _restore_returned_inputs(state: ScreenState) -> None:
+    with state.stream_lock:
+        returned, state.returned_inputs = state.returned_inputs, []
+    if returned:
+        state.input = "\n\n".join([*returned, *([state.input] if state.input else [])])
+        state.cursor_offset = len(state.input)
 
 
 def _sync_model_settings_state(args: TtyAppArgs, state: ScreenState) -> None:
@@ -556,7 +889,7 @@ def _handle_settings_picker_event(
                         state.session.plan_file_path = args.permissions.plan_file_path
                         if state.autosave:
                             state.autosave.mark_dirty()
-                            state.autosave.force_save()
+                            _queue_ui_write(state, save_session, state.session)
                 except (ValueError, OSError) as error:
                     picker.error = str(error)
                 else:
@@ -704,11 +1037,16 @@ def _push_transcript_entry(state: ScreenState, **kwargs: Any) -> int:
 
     Returns the unique entry ID for later updates.
     """
-    entry_id = state.next_entry_id
-    state.next_entry_id += 1
-    if kwargs.get("kind") == "tool":
-        kwargs.setdefault("toolSummary", kwargs.get("body"))
-    state.transcript.append(TranscriptEntry(id=entry_id, **kwargs))
+    with state.stream_lock:
+        _sync_transcript_index(state)
+        entry_id = state.next_entry_id
+        state.next_entry_id += 1
+        if kwargs.get("kind") == "tool":
+            kwargs.setdefault("toolSummary", kwargs.get("body"))
+        entry = TranscriptEntry(id=entry_id, **kwargs)
+        state.entry_by_id[entry_id] = entry
+        state.transcript.append(entry)
+    state.session_changed.set()
     return entry_id
 
 
@@ -768,9 +1106,11 @@ def _restore_session_into_state(
     _restore_model_settings(args, session)
     state.session = session
     state.autosave = AutosaveManager(session)
+    state.session_changed.clear()
     if not session.transcript_entries and session.messages:
         rebuild_transcript(session)
     state.transcript = [_restore_transcript_entry(entry) for entry in session.transcript_entries]
+    _sync_transcript_index(state)
     state.next_entry_id = max((entry.id for entry in state.transcript), default=0) + 1
     state.expanded_activity_groups.clear()
     state.activity_anchor = None
@@ -839,16 +1179,18 @@ def _mark_running_tools_as_error(state: ScreenState, message: str) -> None:
 
     This is used when a turn ends unexpectedly while tools are still running.
     """
-    for entry in state.transcript:
-        if entry.kind == "tool" and entry.status == "running":
-            entry.status = "error"
-            entry.body = message
-            entry.collapsed = False
-            entry.collapsedSummary = None
-            entry.collapsePhase = None
-            state.recent_tools.append({"name": entry.toolName or "unknown", "status": "error"})
-    if any(e.kind == "tool" and e.status == "error" for e in state.transcript):
-        state.active_tool = None
+    with state.stream_lock:
+        for entry in state.transcript:
+            if entry.kind == "tool" and entry.status == "running":
+                entry.status = "error"
+                entry.body = message
+                entry.collapsed = False
+                entry.collapsedSummary = None
+                entry.collapsePhase = None
+                state.session_changed.set()
+                state.recent_tools.append({"name": entry.toolName or "unknown", "status": "error"})
+        if any(e.kind == "tool" and e.status == "error" for e in state.transcript):
+            state.active_tool = None
 
 
 def _update_tool_entry(
@@ -861,22 +1203,24 @@ def _update_tool_entry(
 
     Automatically un-collapses the entry so the new content is visible.
     """
-    for entry in state.transcript:
-        if entry.id == entry_id and entry.kind == "tool":
+    with state.stream_lock:
+        entry = _stream_entry(state, entry_id)
+        if entry is not None and entry.kind == "tool":
             entry.status = status
             entry.body = body
             entry.collapsed = False
             entry.collapsedSummary = None
             entry.collapsePhase = None
-            return
+            state.session_changed.set()
 
 
 def _set_tool_entry_collapse_phase(state: ScreenState, entry_id: int, phase: int) -> None:
     """Set the collapse animation phase for a tool entry."""
-    for entry in state.transcript:
-        if entry.id == entry_id and entry.kind == "tool" and entry.status != "running":
+    with state.stream_lock:
+        entry = _stream_entry(state, entry_id)
+        if entry is not None and entry.kind == "tool" and entry.status != "running":
             entry.collapsePhase = phase
-            return
+            state.session_changed.set()
 
 
 def _collapse_tool_entry(state: ScreenState, entry_id: int, summary: str) -> None:
@@ -884,17 +1228,19 @@ def _collapse_tool_entry(state: ScreenState, entry_id: int, summary: str) -> Non
 
     Used for completed tools to reduce visual clutter in the transcript.
     """
-    for entry in state.transcript:
-        if entry.id == entry_id and entry.kind == "tool" and entry.status != "running":
+    with state.stream_lock:
+        entry = _stream_entry(state, entry_id)
+        if entry is not None and entry.kind == "tool" and entry.status != "running":
             entry.collapsePhase = None
             entry.collapsed = True
             entry.collapsedSummary = summary
-            return
+            state.session_changed.set()
 
 
 def _get_running_tool_entries(state: ScreenState) -> list[TranscriptEntry]:
     """Get all transcript entries that are still in 'running' status."""
-    return [e for e in state.transcript if e.kind == "tool" and e.status == "running"]
+    with state.stream_lock:
+        return [entry for entry in state.transcript if entry.kind == "tool" and entry.status == "running"]
 
 
 def _finalize_dangling_running_tools(state: ScreenState) -> None:
@@ -930,14 +1276,15 @@ def _finish_tool_entry(state: ScreenState, entry_id: int, status: str, body: str
     before the status/body change means no frame ever shows the full output
     for an instant and then shrinks it, which made the screen jump.
     """
-    for entry in state.transcript:
-        if entry.id == entry_id and entry.kind == "tool":
+    with state.stream_lock:
+        entry = _stream_entry(state, entry_id)
+        if entry is not None and entry.kind == "tool":
             entry.collapsedSummary = _summarize_collapsed_tool_body(body) if status == "success" else None
             entry.collapsePhase = None
             entry.collapsed = status == "success"
             entry.body = body
             entry.status = status
-            return
+            state.session_changed.set()
 
 
 def _get_contextual_help(state: ScreenState, args: TtyAppArgs) -> str | None:
@@ -1153,10 +1500,12 @@ def _history_down(state: ScreenState) -> bool:
 def _get_visible_commands(input_text: str, cwd: str | None = None) -> list[Any]:
     if not input_text.startswith("/"):
         return []
+    commands = get_slash_commands(cwd)
     if input_text == "/":
-        return get_slash_commands(cwd)
-    matches = find_matching_slash_commands(input_text, cwd)
-    return [cmd for cmd in get_slash_commands(cwd) if getattr(cmd, "usage", str(cmd)) in matches]
+        return commands
+    has_space = any(char.isspace() for char in input_text)
+    matches = {cmd.usage for cmd in commands if cmd.usage.startswith(input_text) and not (cmd.is_prompt and has_space)}
+    return [cmd for cmd in commands if cmd.usage in matches]
 
 
 # ---------------------------------------------------------------------------
@@ -1249,23 +1598,21 @@ def _truncate_frame_lines(lines: list[str], cols: int, rows: int) -> list[str]:
 
 
 def _visible_width(text: str) -> int:
-    from pepsicode.tui.chrome import string_display_width, strip_ansi
-
-    return string_display_width(strip_ansi(text))
+    return string_display_width(text)
 
 
 def _pad_visible(text: str, cols: int) -> str:
-    return text + " " * max(0, cols - _visible_width(text))
+    return pad_plain(text, cols)
 
 
 def _center_line(text: str, cols: int) -> str:
-    pad = max(0, (cols - _visible_width(text)) // 2)
+    pad = max(0, (cols - string_display_width(text)) // 2)
     return " " * pad + text
 
 
 def _paint_line(text: str, cols: int, bg: str) -> str:
     painted = text.replace(RESET, RESET + bg) if RESET else text
-    return bg + _pad_visible(truncate_plain(painted, cols), cols) + RESET
+    return bg + pad_plain(truncate_plain(painted, cols), cols) + RESET
 
 
 def _black_line(text: str, cols: int) -> str:
@@ -1278,7 +1625,7 @@ def _left_rule_block(lines: list[str], cols: int, color: str, fill: str | None =
     for raw in lines or [""]:
         text = truncate_plain(raw, width)
         if fill:
-            result.append(f"{color}|{RESET}{fill} {truncate_plain(_pad_visible(text, width), width)} {RESET}")
+            result.append(f"{color}|{RESET}{fill} {truncate_plain(pad_plain(text, width), width)} {RESET}")
         else:
             result.append(f"{color}|{RESET} {text}")
     return result
@@ -1457,12 +1804,58 @@ def _render_composer_block(
     return lines
 
 
+def _screen_trace_view(state: ScreenState) -> dict | None:
+    session = state.session
+    state.trace_refresh_deferred = False
+    if session is None:
+        state.trace_cache_summary = None
+        return None
+    traces = session.agent_traces
+    if not session._tree_lock.acquire(blocking=False):
+        # Session writes hold this lock through disk I/O. Keep painting the
+        # last consistent trace until the writer has released it.
+        state.trace_refresh_deferred = True
+        cached = state.trace_cache_view
+        if state.trace_cache_key and state.trace_cache_key[0] == session.session_id and cached:
+            return cached if cached["records"] or cached["persistence_error"] else None
+        state.trace_cache_summary = None
+        return None
+    try:
+        control = session.task_control
+        if not (traces.has_records() or traces.persistence_error or control.get("orchestration")):
+            state.trace_cache_key = None
+            state.trace_cache_view = None
+            state.trace_cache_summary = None
+            return None
+        key = (
+            session.session_id,
+            id(traces),
+            traces.sequence,
+            traces.persistence_error,
+            (session.tree or {}).get("leaf_id"),
+            control.get("task"),
+            control.get("questions"),
+            (control.get("orchestration") or {}).get("work"),
+            (session.execution_state or {}).get("unknown_trace_ids"),
+        )
+        if state.trace_cache_key != key:
+            view = session_trace_view(session, limit=128, live_first=True)
+            state.trace_cache_view = view
+            state.trace_cache_key = deepcopy(key)
+            # The status line uses recent activity order while the sidebar
+            # keeps executing workers visible ahead of completed ones.
+            recent = sorted(view["records"], key=lambda row: (not row["historical"], row["started_at"]), reverse=True)
+            agent = next((row for row in recent[:4] if not row["historical"] and row["activities"]), None)
+            state.trace_cache_summary = f"{agent['name']} ? {agent['activities'][-1]['summary']}" if agent else None
+    finally:
+        session._tree_lock.release()
+    view = state.trace_cache_view
+    return view if view and (view["records"] or view["persistence_error"]) else None
+
+
 def _active_subagent_summary(state: ScreenState) -> str | None:
     if state.is_busy and state.session and state.session.agent_traces.has_records():
-        rows = session_trace_view(state.session, limit=4)["records"]
-        agent = next((row for row in rows if not row["historical"] and row["activities"]), None)
-        if agent:
-            return f"{agent['name']} · {agent['activities'][-1]['summary']}"
+        return state.trace_cache_summary
     return None
 
 
@@ -1489,37 +1882,37 @@ def _composer_status_lines(
         if state.selection_notice:
             right = f"{ACCENT}{truncate_plain(state.selection_notice, width)}{RESET}"
         else:
-            usage_budget = max(18, width - _visible_width(mode) - 2)
+            usage_budget = max(18, width - string_display_width(mode) - 2)
             right = _render_usage_status(args, state, usage_budget)
             if not right and not state.is_busy and not state.transcript:
                 multiline_hint = "Shift+Enter / Alt+Enter 换行"
-                if _visible_width(left_with_hint) + 2 + _visible_width(multiline_hint) <= width:
+                if string_display_width(left_with_hint) + 2 + string_display_width(multiline_hint) <= width:
                     right = f"{TEXT_FAINT}{multiline_hint}{RESET}"
 
         for candidate_left in (left_with_hint, left_base):
-            right_w = _visible_width(right) if right else 0
-            need = _visible_width(candidate_left) + (2 + right_w if right else 0)
+            right_w = string_display_width(right) if right else 0
+            need = string_display_width(candidate_left) + (2 + right_w if right else 0)
             if need <= width:
                 if not right:
                     return ["  " + truncate_plain(candidate_left, width)]
-                gap = width - _visible_width(candidate_left) - right_w
+                gap = width - string_display_width(candidate_left) - right_w
                 return ["  " + truncate_plain(f"{candidate_left}{' ' * gap}{right}", width)]
 
         if right:
-            fallback_left = left_with_hint if _visible_width(left_with_hint) <= width else left_base
+            fallback_left = left_with_hint if string_display_width(left_with_hint) <= width else left_base
             return [
                 "  " + truncate_plain(fallback_left, width),
                 "  " + truncate_plain(right, width),
             ]
         return ["  " + truncate_plain(left_base, width)]
 
-    remaining = width - _visible_width(mode) - 3
+    remaining = width - string_display_width(mode) - 3
     first = mode
     if remaining > 0:
         first += f" {SUBTLE}· {truncate_plain(model, remaining)}{RESET}"
     if subagent:
         first += f" {SUBTLE}· {subagent}{RESET}"
-    if not state.is_busy and _visible_width(first) + _visible_width(hint) + 3 <= width:
+    if not state.is_busy and string_display_width(first) + string_display_width(hint) + 3 <= width:
         first += f" {SUBTLE}· {hint}{RESET}"
 
     if state.exit_requested_at is not None:
@@ -1528,16 +1921,16 @@ def _composer_status_lines(
         second = f"{ACCENT}{truncate_plain(state.selection_notice, width)}{RESET}"
     else:
         raw_path = str(args.cwd)
-        if _visible_width(raw_path) > width // 2:
+        if string_display_width(raw_path) > width // 2:
             raw_path = Path(args.cwd).name or raw_path
         path_styled = _style_path(raw_path, width, leaf_color=TEXT)
-        path_w = _visible_width(path_styled)
+        path_w = string_display_width(path_styled)
         free = width - path_w - 2
         second = path_styled
         if free >= 18:
             usage = _render_usage_status(args, state, free)
             if usage:
-                second += " " * max(2, width - path_w - _visible_width(usage)) + usage
+                second += " " * max(2, width - path_w - string_display_width(usage)) + usage
     return ["  " + truncate_plain(first, width), "  " + truncate_plain(second, width)]
 
 
@@ -1557,14 +1950,17 @@ def _home_sharks_enabled(args: TtyAppArgs, state: ScreenState) -> bool:
     )
 
 
-def _home_sharks_tick_due(args: TtyAppArgs, state: ScreenState, now: float) -> bool:
+def _home_sharks_animating(args: TtyAppArgs, state: ScreenState) -> bool:
     return (
         state.home_sharks_visible
         and _home_sharks_enabled(args, state)
         and not state.selection_dragging
         and getattr(state.frame_renderer, "selection", None) is None
-        and state.home_sharks.due(now)
     )
+
+
+def _home_sharks_tick_due(args: TtyAppArgs, state: ScreenState, now: float) -> bool:
+    return _home_sharks_animating(args, state) and state.home_sharks.due(now)
 
 
 def _render_home_screen(args: TtyAppArgs, state: ScreenState, cols: int, rows: int) -> None:
@@ -1610,15 +2006,21 @@ def _render_home_screen(args: TtyAppArgs, state: ScreenState, cols: int, rows: i
     state.transcript_selection = None
     state.frame_renderer.row_highlights = None
     state.home_sharks_visible = False
+    protected = set(range(welcome_height, rows))
+    state.home_foreground = (frame, cols, rows, protected)
+    _draw_home_foreground(state, animate=_home_sharks_enabled(args, state))
+
+
+def _draw_home_foreground(state: ScreenState, *, animate: bool = True) -> None:
+    if state.home_foreground is None:
+        return
+    frame, cols, rows, protected = state.home_foreground
     # FrameRenderer reserves the final column to prevent terminal autowrap.
     ocean_width = max(1, cols - 1)
-    if _home_sharks_enabled(args, state) and can_render(ocean_width, rows):
-        now = time.monotonic()
+    if animate and can_render(ocean_width, rows):
+        now = _ui_clock()
         if state.selection_dragging or getattr(state.frame_renderer, "selection", None) is not None:
             now = state.home_sharks.last_frame_at if state.home_sharks.last_frame_at is not None else now
-        # The whole viewport is the ocean. Input and status retain opaque rows
-        # above it; every other foreground text span masks the layer below.
-        protected = set(range(welcome_height, rows))
         frame = state.home_sharks.compose(frame, ocean_width, rows, now, protected)
         state.home_sharks_visible = True
     state.frame_renderer.draw(frame, cols, rows)
@@ -1635,12 +2037,11 @@ def _render_usage_status(args: TtyAppArgs, state: ScreenState, width: int) -> st
     )
     if state.latest_usage is None and not state.is_busy and not has_user_turn and not has_actual_tokens:
         return ""
-    if manager is not None and not state.is_busy:
-        manager.messages = list(messages)
     key = (id(state.latest_usage),)
     if manager is not None:
         key += (
-            len(manager.messages),
+            len(manager.messages if state.is_busy else messages),
+            id(manager.messages if state.is_busy else messages),
             manager.actual_input_tokens,
             manager.actual_output_tokens,
             manager.context_window,
@@ -1649,6 +2050,8 @@ def _render_usage_status(args: TtyAppArgs, state: ScreenState, width: int) -> st
     # Streaming text repaints at 30fps; only rescan the context when its
     # messages, provider counts, or model capacity actually change.
     if state.usage_stats is None or state.usage_stats_key != key:
+        if manager is not None and not state.is_busy:
+            manager.messages = list(messages)
         state.usage_stats = usage_snapshot(manager, state.latest_usage)
         state.usage_stats_key = key
     snapshot = state.usage_stats
@@ -1668,7 +2071,7 @@ def _render_usage_status(args: TtyAppArgs, state: ScreenState, width: int) -> st
         return ""
 
     label = " · ".join(parts)
-    if _visible_width(label) > width:
+    if string_display_width(label) > width:
         compact_parts: list[str] = []
         if rate is not None:
             compact_parts.append(f"Cache {rate:.0f}%")
@@ -1677,7 +2080,7 @@ def _render_usage_status(args: TtyAppArgs, state: ScreenState, width: int) -> st
             compact_parts.append(f"Ctx {estimated}{context['usage_percentage']:.0f}%")
         return f"{SUBTLE}{truncate_plain(' · '.join(compact_parts), width)}{RESET}"
     styled = f"{SUBTLE}{label}{RESET}"
-    if context and context.get("max_tokens") and _visible_width(label) + 8 <= width:
+    if context and context.get("max_tokens") and string_display_width(label) + 8 <= width:
         bar = render_progress_bar(context["usage_percentage"], width=6)
         styled = f"{styled}  {bar}"
     return truncate_plain(styled, width)
@@ -1833,65 +2236,181 @@ def _build_stream_transcript_lines(
     header_lines: dict[int, int] | None = None,
 ) -> list[str]:
     """Render the stream transcript; ``header_lines`` collects line index -> group id."""
-    groups = _finished_activity_groups(entries, streaming_entry_id)
-    hidden: set[int] = set()
     rendered: list[str] = []
-    for entry in entries:
-        group = groups.get(entry.id)
-        if group is not None:
-            expanded = entry.id in expanded_groups
-            if header_lines is not None:
-                header_lines[len(rendered)] = entry.id
-            rendered.append(_render_activity_header(group, expanded, cols))
-            rendered.append("")
-            if not expanded:
-                hidden.update(item.id for item in group)
-        if entry.id in hidden:
-            continue
-
-        body_lines = (entry.body or "").splitlines() or [""]
-        if entry.kind == "user":
-            rendered.extend(_render_user_turn(entry, cols))
-            rendered.append("")
-            continue
-
-        if entry.kind == "assistant":
-            if entry.status == "error":
-                rendered.append(f"  {BRIGHT_RED}✖{RESET} {BRIGHT_RED}{BOLD}Error{RESET}")
-            else:
-                rendered.append(f"  {BRAND_LIME}◆{RESET} {BRIGHT_WHITE}{BOLD}pepsi{BRAND_LIME}code{RESET}")
-            content, _ = parse_assistant_text(entry.body)
-            for line in render_markdownish(content, width=max(2, cols - 4)).splitlines() or [""]:
-                rendered.extend(f"  {part}" for part in wrap_text(line, max(2, cols - 4)).split("\n"))
-            rendered.append("")
-            continue
-
-        if entry.kind == "progress":
-            content, _ = parse_assistant_text(entry.body)
-            body_lines = content.splitlines() or [""]
-            for index, line in enumerate(body_lines):
-                prefix = f"{ACCENT}{ICON_DOT}{RESET} " if index == 0 else "  "
-                for part_index, part in enumerate(wrap_text(line, max(2, cols - 5)).split("\n")):
-                    marker = prefix if part_index == 0 else "  "
-                    rendered.append(f"  {marker}{SUBTLE}{part}{RESET}")
-            rendered.append("")
-            continue
-
-        if entry.kind == "thinking":
-            running = entry.status == "running"
-            label = "Thinking…" if running else "Thought"
-            rendered.append(f"  {ACCENT}✻{RESET} {SUBTLE}{ITALIC}{label}{RESET}")
-            for line in body_lines:
-                rendered.extend(
-                    f"    {SUBTLE}{ITALIC}{part}{RESET}" for part in wrap_text(line, max(2, cols - 6)).split("\n")
-                )
-            rendered.append("")
-            continue
-
-        if entry.kind == "tool":
-            rendered.extend(render_tool_activity(entry, cols))
-            rendered.append("")
+    for group_id, block in _stream_transcript_blocks(entries, cols, expanded_groups, streaming_entry_id):
+        if group_id is not None and header_lines is not None:
+            header_lines[len(rendered)] = group_id
+        rendered.extend(block)
     return rendered
+
+
+@dataclass
+class _StreamLayout:
+    """Index cached blocks without copying all of their lines into each frame."""
+
+    blocks: list[list[str]] = field(default_factory=list)
+    ends: list[int] = field(default_factory=list)
+    headers: dict[int, int] = field(default_factory=dict)
+
+    def __len__(self) -> int:
+        return self.ends[-1] if self.ends else 0
+
+    def __getitem__(self, index: int) -> str:
+        if index < 0:
+            index += len(self)
+        if index < 0:
+            raise IndexError(index)
+        block_index = bisect_right(self.ends, index)
+        start = self.ends[block_index - 1] if block_index else 0
+        return self.blocks[block_index][index - start]
+
+
+def _layout_stream_transcript(state: ScreenState, cols: int, *, row_limit: int | None = None) -> _StreamLayout | None:
+    layout = _StreamLayout()
+    total = 0
+    for group_id, block in _stream_transcript_blocks(
+        state.transcript, cols, state.expanded_activity_groups, state.streaming_entry_id
+    ):
+        if group_id is not None:
+            layout.headers[total] = group_id
+        if block:
+            total += len(block)
+            if row_limit is not None and total > row_limit:
+                return None
+            layout.blocks.append(block)
+            layout.ends.append(total)
+    return layout
+
+
+def _streaming_fence_overflows(state: ScreenState, height: int) -> bool:
+    """A leading code fence occupies at least one row per source line at any width."""
+    if state.streaming_entry_id is None:
+        return False
+    entry = _stream_entry(state, state.streaming_entry_id)
+    if entry is None or entry.kind != "assistant":
+        return False
+    content, _ = parse_assistant_text(entry.body)
+    if not content.startswith("```"):
+        return False
+    close = content.find("\n```")
+    code_rows = content.count("\n", 0, close if close >= 0 else len(content)) + 1
+    return code_rows > height
+
+
+def _stream_transcript_blocks(
+    entries: list[TranscriptEntry],
+    cols: int,
+    expanded_groups: set[int] | frozenset[int],
+    streaming_entry_id: int | None,
+) -> Iterator[tuple[int | None, list[str]]]:
+    def is_activity(entry: TranscriptEntry) -> bool:
+        return entry.kind in ("progress", "thinking", "tool")
+
+    # Fold runs with one entry of lookahead. The full-width overflow probe can
+    # then stop at one screen without walking all the later activity groups.
+    run: list[TranscriptEntry] = []
+    for activity, items in groupby(entries, key=is_activity):
+        if activity:
+            run = list(items)
+            continue
+        for entry in items:
+            if run:
+                answered = entry.kind == "assistant" and entry.id != streaming_entry_id
+                if answered and all(item.status != "running" for item in run):
+                    group_id = run[0].id
+                    expanded = group_id in expanded_groups
+                    yield group_id, [_render_activity_header(run, expanded, cols), ""]
+                    if expanded:
+                        yield from ((None, _stream_entry_lines(item, cols, streaming_entry_id)) for item in run)
+                else:
+                    yield from ((None, _stream_entry_lines(item, cols, streaming_entry_id)) for item in run)
+                run = []
+            yield None, _stream_entry_lines(entry, cols, streaming_entry_id)
+    yield from ((None, _stream_entry_lines(item, cols, streaming_entry_id)) for item in run)
+
+
+def _stream_entry_lines(entry: TranscriptEntry, cols: int, streaming_entry_id: int | None) -> list[str]:
+    active = entry.id == streaming_entry_id or (entry.kind == "thinking" and entry.status == "running")
+    render = _render_active_stream_entry if active else _render_cached_stream_entry
+    return render(
+        cols,
+        entry.kind,
+        entry.body,
+        entry.toolName,
+        entry.status,
+        entry.collapsed,
+        entry.collapsedSummary,
+        entry.collapsePhase,
+        entry.toolSummary,
+    )
+
+
+def _render_stream_entry(
+    cols: int,
+    kind: str,
+    body: str,
+    tool_name: str | None,
+    status: str | None,
+    collapsed: bool,
+    summary: str | None,
+    phase: int | None,
+    tool_summary: str | None,
+) -> list[str]:
+    # Snapshot the render inputs so a cache key and its result describe the
+    # same entry even when the background agent updates the live object.
+    entry = TranscriptEntry(0, kind, body, tool_name, status, collapsed, summary, phase, tool_summary)
+    rendered: list[str] = []
+    if entry.kind == "user":
+        rendered.extend(_render_user_turn(entry, cols))
+        rendered.append("")
+        return rendered
+
+    if entry.kind == "assistant":
+        if entry.status == "error":
+            rendered.append(f"  {BRIGHT_RED}✖{RESET} {BRIGHT_RED}{BOLD}Error{RESET}")
+        else:
+            rendered.append(f"  {BRAND_LIME}◆{RESET} {BRIGHT_WHITE}{BOLD}pepsi{BRAND_LIME}code{RESET}")
+        content, _ = parse_assistant_text(entry.body)
+        width = max(2, cols - 4)
+        for line in render_markdownish(content, width=width).splitlines() or [""]:
+            if "\t" not in line and string_display_width(line) <= width:
+                rendered.append(f"  {line}")
+            else:
+                rendered.extend(f"  {part}" for part in wrap_text(line, width).split("\n"))
+        rendered.append("")
+        return rendered
+
+    if entry.kind == "progress":
+        content, _ = parse_assistant_text(entry.body)
+        body_lines = content.splitlines() or [""]
+        for index, line in enumerate(body_lines):
+            prefix = f"{ACCENT}{ICON_DOT}{RESET} " if index == 0 else "  "
+            for part_index, part in enumerate(wrap_text(line, max(2, cols - 5)).split("\n")):
+                marker = prefix if part_index == 0 else "  "
+                rendered.append(f"  {marker}{SUBTLE}{part}{RESET}")
+        rendered.append("")
+        return rendered
+
+    if entry.kind == "thinking":
+        running = entry.status == "running"
+        label = "Thinking…" if running else "Thought"
+        rendered.append(f"  {ACCENT}✻{RESET} {SUBTLE}{ITALIC}{label}{RESET}")
+        for line in (entry.body or "").splitlines() or [""]:
+            rendered.extend(
+                f"    {SUBTLE}{ITALIC}{part}{RESET}" for part in wrap_text(line, max(2, cols - 6)).split("\n")
+            )
+        rendered.append("")
+        return rendered
+
+    if entry.kind == "tool":
+        rendered.extend(render_tool_activity(entry, cols))
+        rendered.append("")
+
+    return rendered
+
+
+_render_cached_stream_entry = lru_cache(maxsize=4096)(_render_stream_entry)
+_render_active_stream_entry = lru_cache(maxsize=4)(_render_stream_entry)
 
 
 def _stream_window_rows(total: int, scroll_offset: int, height: int) -> list[int | None]:
@@ -1906,7 +2425,7 @@ def _stream_window_rows(total: int, scroll_offset: int, height: int) -> list[int
     return rows[: max(0, height)]
 
 
-def _window_stream_transcript(rendered: list[str], scroll_offset: int, height: int) -> list[str]:
+def _window_stream_transcript(rendered: list[str] | _StreamLayout, scroll_offset: int, height: int) -> list[str]:
     """The ``height`` rows ending ``scroll_offset`` rows above the bottom."""
     total = len(rendered)
     max_offset = max(0, total - height)
@@ -1932,7 +2451,8 @@ def _toggle_activity_group(state: ScreenState, group_id: int, row: int | None = 
 
 
 def _toggle_latest_activity_group(state: ScreenState) -> bool:
-    groups = _finished_activity_groups(list(state.transcript), state.streaming_entry_id)
+    with state.stream_lock:
+        groups = _finished_activity_groups(state.transcript, state.streaming_entry_id)
     if not groups:
         return False
     group_id = list(groups)[-1]
@@ -1950,10 +2470,10 @@ def _render_stream_header(args: TtyAppArgs, state: ScreenState, cols: int) -> st
     effort = runtime.get("reasoningEffort", "default")
     left = f"  {BRIGHT_WHITE}{BOLD}pepsi{BRAND_LIME}code{RESET} {TEXT_FAINT}·{RESET} {CYAN}{folder}{RESET}"
     right = f"{SUBTLE}{model} · {effort}{RESET} "
-    right_budget = max(0, width - _visible_width(left) - 2)
-    if _visible_width(right) > right_budget:
+    right_budget = max(0, width - string_display_width(left) - 2)
+    if string_display_width(right) > right_budget:
         right = truncate_plain(right, right_budget) if right_budget >= 8 else ""
-    gap = max(1, width - _visible_width(left) - _visible_width(right))
+    gap = max(1, width - string_display_width(left) - string_display_width(right))
     row = f"{left}{' ' * gap}{right}"
     return paint_row(truncate_plain(row, width), width, SURFACE_BG)
 
@@ -2018,9 +2538,11 @@ def _project_transcript_highlights(
 
 def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
     """Render the active conversation stream with rounded composer and optional sidebar."""
+    state.trace_refresh_deferred = False
     cols, rows = _get_terminal_size()
     cols = max(8, cols)
     rows = max(8, rows)
+    state.home_foreground = None
     # Repopulated below only when the transcript is actually on screen.
     state.activity_header_rows = {}
     state.agent_panel_start_col = None
@@ -2087,6 +2609,7 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
             menu_lines = [margin + line for line in menu.splitlines()]
         input_lines = menu_lines + [margin + line for line in composer]
 
+    agent_view = _screen_trace_view(state)
     has_top_header = rows >= 14
     status_lines = _composer_status_lines(args, state, model_name, cols, show_context_meta=not has_top_header)
 
@@ -2099,15 +2622,6 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         state.frame_renderer.draw(_truncate_frame_lines((input_lines + status_lines)[-rows:], cols, rows), cols, rows)
         return
 
-    agent_view = None
-    if state.session and (
-        state.session.agent_traces.has_records()
-        or state.session.agent_traces.persistence_error
-        or state.session.task_control.get("orchestration")
-    ):
-        agent_view = session_trace_view(state.session, limit=128, live_first=True)
-        if not agent_view["records"] and not agent_view["persistence_error"]:
-            agent_view = None
     if state.agent_panel_session != (state.session.session_id if state.session else None):
         state.agent_panel_session = state.session.session_id if state.session else None
         state.agent_panel_offset = 0
@@ -2126,28 +2640,20 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         transcript_height -= len(strip)
     base_content_cols = cols - sidebar_width - 4 if sidebar_width else cols
 
-    header_lines: dict[int, int] = {}
-    rendered = _build_stream_transcript_lines(
-        list(state.transcript),
-        base_content_cols,
-        expanded_groups=state.expanded_activity_groups,
-        streaming_entry_id=state.streaming_entry_id,
-        header_lines=header_lines,
-    )
-    scrollbar_col: int | None = None
-    text_cols = base_content_cols
-    if len(rendered) > transcript_height and base_content_cols >= 12 and transcript_height >= 2:
-        scrollbar_col = (base_content_cols - 1) if sidebar_width else (cols - 2)
-        text_cols = scrollbar_col
-        if text_cols != base_content_cols:
-            header_lines = {}
-            rendered = _build_stream_transcript_lines(
-                list(state.transcript),
-                text_cols,
-                expanded_groups=state.expanded_activity_groups,
-                streaming_entry_id=state.streaming_entry_id,
-                header_lines=header_lines,
-            )
+    scrollbar_width = (base_content_cols - 1) if sidebar_width else (cols - 2)
+    can_scroll = base_content_cols >= 12 and transcript_height >= 2
+    with state.stream_lock:
+        _flush_stream_fragments(state)
+        text_cols = base_content_cols
+        rendered = None
+        if not can_scroll or not _streaming_fence_overflows(state, transcript_height):
+            rendered = _layout_stream_transcript(state, text_cols, row_limit=transcript_height if can_scroll else None)
+        if rendered is None:
+            text_cols = scrollbar_width
+            rendered = _layout_stream_transcript(state, text_cols)
+            assert rendered is not None
+    header_lines = rendered.headers
+    scrollbar_col = scrollbar_width if text_cols == scrollbar_width else None
     total = len(rendered)
     if state.transcript_layout_cols and text_cols != state.transcript_layout_cols:
         if state.transcript_selection is not None:
@@ -2188,11 +2694,17 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         thumb_top, thumb_height = _compute_scrollbar(total, transcript_height, state.transcript_scroll_offset)
         state.scrollbar_rect = (scrollbar_col, header_height, transcript_height, thumb_top, thumb_height)
         transcript_lines = [
-            _pad_visible(line, scrollbar_col)
+            pad_plain(line, scrollbar_col)
             + (f"{SUBTLE}┃{RESET}" if thumb_top <= row_idx < thumb_top + thumb_height else f"{TEXT_FAINT}│{RESET}")
             for row_idx, line in enumerate(transcript_lines)
         ]
     if sidebar_width:
+        if agent_view:
+            # Time advances even while the trace revision stays unchanged.
+            now = time.time()
+            for row in agent_view["records"]:
+                if row["ended_at"] is None and row["started_at"]:
+                    row["elapsed_seconds"] = max(0.0, now - row["started_at"])
         sidebar, raw_actions = render_agent_panel(
             agent_view,
             sidebar_width,
@@ -2203,13 +2715,12 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         state.agent_panel_start_col = base_content_cols + 3
         state.agent_panel_actions = {row + header_height: action for row, action in raw_actions.items()}
         transcript_lines = [
-            _pad_visible(left, base_content_cols) + f" {BORDER}│{RESET} " + right
+            pad_plain(left, base_content_cols) + f" {BORDER}│{RESET} " + right
             for left, right in zip(transcript_lines, sidebar, strict=True)
         ]
     _project_transcript_highlights(state, window_rows, total, header_height)
-    frame = top_header + transcript_lines + strip + input_lines + status_lines
-    frame = _truncate_frame_lines(frame, cols, rows)
-
+    chrome = [truncate_plain(line, cols) for line in top_header + strip + input_lines + status_lines]
+    frame = chrome[:header_height] + transcript_lines + chrome[header_height:]
     state.frame_renderer.draw(frame, cols, rows)
 
 
@@ -2223,6 +2734,7 @@ def _render_screen(args: TtyAppArgs, state: ScreenState) -> None:
         _render_stream_screen(args, state)
         return
 
+    _flush_stream_fragments(state)
     background_tasks = list_background_tasks()
 
     # Get contextual help text
@@ -2271,20 +2783,19 @@ def _render_screen(args: TtyAppArgs, state: ScreenState) -> None:
         state.frame_renderer.draw("".join(buf).splitlines(), cols, rows)
         return
 
-    # Transcript -- snapshot the list to avoid IndexError from concurrent
-    # agent-thread appends (CPython GIL makes list.append atomic but
-    # iteration + append can still race on length vs slot access).
-    transcript_snapshot = list(state.transcript)
     body_lines = _get_transcript_body_lines(args, state)
-    if transcript_snapshot:
-        transcript_body = render_transcript(transcript_snapshot, state.transcript_scroll_offset, body_lines)
-    else:
-        transcript_body = f"{render_status_line(None)}\n\nType /help for commands."
+    with state.stream_lock:
+        transcript_count = len(state.transcript)
+        transcript_body = (
+            render_transcript(state.transcript, state.transcript_scroll_offset, body_lines)
+            if transcript_count
+            else f"{render_status_line(None)}\n\nType /help for commands."
+        )
     buf.append(
         render_panel(
             "session feed",
             transcript_body,
-            right_title=f"{len(transcript_snapshot)} events",
+            right_title=f"{transcript_count} events",
             min_body_lines=body_lines,
         )
     )
@@ -2463,7 +2974,8 @@ class _RawModeContext:
                     self._old_input_mode = mode.value
                     # Receive Ctrl+C as input, so selection handling runs before
                     # exit handling. QuickEdit must not intercept mouse drags.
-                    raw_mode = (mode.value & ~(0x0001 | 0x0002 | 0x0004 | 0x0040)) | 0x0080
+                    # Enable window-size records and virtual terminal input.
+                    raw_mode = (mode.value & ~(0x0001 | 0x0002 | 0x0004 | 0x0040)) | 0x0008 | 0x0080
                     kernel32.SetConsoleMode(self._input_handle, raw_mode)
                 self._old_cp = kernel32.GetConsoleOutputCP()
                 kernel32.SetConsoleOutputCP(65001)  # UTF-8
@@ -2594,42 +3106,71 @@ def _enqueue_tty_input(args: TtyAppArgs, state: ScreenState, input_text: str, in
         return
     if input_text.startswith("/queue "):
         input_text, input_mode = input_text[len("/queue ") :].strip(), "follow_up"
-    try:
-        if input_text.partition(" ")[0] == "/agent-stop":
-            trace_id = input_text.partition(" ")[2].strip()
-            if not trace_id:
-                raise ValueError("用法：/agent-stop Worker追踪编号")
+    command, _, value = input_text.partition(" ")
+    remember = False
+    if command == "/agent-stop":
+        trace_id = value.strip()
+        if not trace_id:
+            state.status = "用法：/agent-stop Worker追踪编号"
+            return
+
+        def write() -> str:
             stopped = state.input_queue.stop_worker(trace_id)
-            state.input, state.cursor_offset = "", 0
-            state.status = "已取消排队任务" if stopped == "cancelled" else "已请求停止 Worker"
+            return "已取消排队任务" if stopped == "cancelled" else "已请求停止 Worker"
+
+    elif command == "/answer":
+        trace_question, _, reply = value.strip().partition(" ")
+        if not trace_question or not reply.strip():
+            state.status = "用法：/answer 问题编号 回复内容"
             return
-        if input_text.partition(" ")[0] == "/answer":
-            trace_question, _, reply = input_text.partition(" ")[2].strip().partition(" ")
-            if not trace_question or not reply.strip():
-                raise ValueError("用法：/answer 问题编号 回复内容")
+
+        def write() -> str:
             state.input_queue.enqueue(reply, "steer", answer_to=(trace_question,))
-            state.input, state.cursor_offset = "", 0
-            state.status = "已提交 Worker 回复"
-            return
-        if state.cancellation_event.is_set():
-            raise ValueError("The task is stopping; draft kept for the next task")
-        expanded = expand_prompt_command(input_text, args.cwd)
-        state.input_queue.enqueue(
-            expanded["content"] if expanded else input_text,
-            input_mode,
-            display_content=input_text if expanded else None,
-            command_path=expanded["commandPath"] if expanded else None,
-        )
-    except ValueError as error:
-        state.status = str(error)
-        return
+            return "已提交 Worker 回复"
+
+    else:
+        remember = True
+
+        def write() -> str:
+            if state.cancellation_event.is_set():
+                raise ValueError("The task is stopping; draft kept for the next task")
+            expanded = expand_prompt_command(input_text, args.cwd)
+            state.input_queue.enqueue(
+                expanded["content"] if expanded else input_text,
+                input_mode,
+                display_content=input_text if expanded else None,
+                command_path=expanded["commandPath"] if expanded else None,
+            )
+            return "Follow-up queued" if input_mode == "follow_up" else "Instruction queued for the next response"
+
+    draft, cursor = state.input, state.cursor_offset
     state.input, state.cursor_offset = "", 0
+
+    def complete(result: Future) -> None:
+        try:
+            state.status = result.result()
+        except (ValueError, OSError) as error:
+            state.status = str(error)
+            if not state.input:
+                state.input, state.cursor_offset = draft, cursor
+            elif draft:
+                prefix = draft + "\n\n"
+                state.input = prefix + state.input
+                state.cursor_offset += len(prefix)
+            return
+        if remember:
+            _remember_history(state, input_text)
+
+    _complete_input_write(state, write, complete)
+
+
+def _remember_history(state: ScreenState, input_text: str) -> None:
     if not state.history or state.history[-1] != input_text:
         state.history.append(input_text)
-        save_history_entries(state.history)
+        state.session_changed.set()
+        _queue_ui_write(state, save_history_entries, list(state.history))
     state.history_index = len(state.history)
     state.history_draft = ""
-    state.status = "Follow-up queued" if input_mode == "follow_up" else "Instruction queued for the next response"
 
 
 def _open_command_picker(args: TtyAppArgs, state: ScreenState, command: str) -> bool:
@@ -2853,7 +3394,7 @@ def _handle_input(
         if state.session is None:
             state.session = create_new_session(args.cwd)
         _snapshot_session(args, state)
-        save_session(state.session)
+        _queue_ui_write(state, save_session, state.session)
         parts = input_text.split()
         try:
             if len(parts) > (1 if parts[0] in {"/clone", "/retry"} else 2):
@@ -2881,7 +3422,8 @@ def _handle_input(
                     args.context_manager.select_branch(args.messages, args.cwd, args.permissions)
                 rebuild_transcript(state.session)
                 state.transcript = [_restore_transcript_entry(entry) for entry in state.session.transcript_entries]
-                state.next_entry_id = len(state.transcript) + 1
+                _sync_transcript_index(state)
+                state.next_entry_id = max(state.entry_by_id, default=0) + 1
                 input_text = regenerated_prompt.get("displayContent", regenerated_prompt["content"])
                 if args.runtime is not None:
                     args.runtime.pop("_lastVerification", None)
@@ -2893,7 +3435,7 @@ def _handle_input(
                     selected, draft = copy_session(
                         state.session, entry_id=parts[1] if len(parts) > 1 else None, clone=parts[0] == "/clone"
                     )
-                save_session(selected)
+                _queue_ui_write(state, save_session, selected)
                 _restore_session_into_state(args, state, selected)
                 state.input, state.cursor_offset = draft, len(draft)
                 state.status = "Conversation branch selected; working-directory files are unchanged."
@@ -2906,12 +3448,7 @@ def _handle_input(
     _emit_tty_hook(args, HookEvent.USER_INPUT, data={"user_input": answer_text if answer_to else input_text})
     _drain_tty_hook_notifications(args, state)
 
-    # History
-    if not state.history or state.history[-1] != input_text:
-        state.history.append(input_text)
-        save_history_entries(state.history)
-    state.history_index = len(state.history)
-    state.history_draft = ""
+    _remember_history(state, input_text)
 
     # Autosave trigger
     if state.autosave:
@@ -3141,60 +3678,47 @@ def _handle_input(
     state.pending_images.clear()
     if state.session is None:
         state.session = create_new_session(args.cwd)
-    record_messages(state.session, args.messages)
     state.latest_usage = None
 
     def finish_thinking() -> None:
         """Mark the reasoning entry being streamed as complete."""
-        if state.thinking_entry_id is None:
-            return
-        for entry in state.transcript:
-            if entry.id == state.thinking_entry_id:
+        with state.stream_lock:
+            if state.thinking_entry_id is None:
+                return
+            entry = _merge_stream_fragments(state, state.thinking_entry_id)
+            if entry is not None:
                 entry.status = None
-                break
-        state.thinking_entry_id = None
+            state.thinking_entry_id = None
+        state.session_changed.set()
         rerender()
 
     def on_token(token: StreamToken) -> None:
-        """Handle a single streaming token from the model.
-
-        Creates or updates a transcript entry in real-time so the user sees
-        the response being generated character-by-character.
-        """
+        """Buffer text and reasoning until the UI takes its next snapshot."""
         if token.type == "usage":
             state.latest_usage = token.usage
             rerender()
         elif token.type == "thinking":
             if token.content:
-                if state.thinking_entry_id is None:
-                    state.thinking_entry_id = _push_transcript_entry(
-                        state, kind="thinking", body=token.content, status="running"
-                    )
-                else:
-                    for entry in state.transcript:
-                        if entry.id == state.thinking_entry_id:
-                            entry.body += token.content
-                            break
+                with state.stream_lock:
+                    if state.thinking_entry_id is None:
+                        state.thinking_entry_id = _push_transcript_entry(
+                            state, kind="thinking", body=token.content, status="running"
+                        )
+                    else:
+                        state.stream_fragments.setdefault(state.thinking_entry_id, []).append(token.content)
+                state.session_changed.set()
                 _reset_scroll_if_needed(state)
                 rerender()
             if token.thinking_block is not None:
                 finish_thinking()
         elif token.type == "text":
             finish_thinking()
-            state.streaming_text += token.content
-            if state.streaming_entry_id is None:
-                # Create a new transcript entry for the streaming output.
-                state.streaming_entry_id = _push_transcript_entry(
-                    state,
-                    kind="assistant",
-                    body=state.streaming_text,
-                )
-            else:
-                # Update the existing entry in-place.
-                for entry in state.transcript:
-                    if entry.id == state.streaming_entry_id:
-                        entry.body = state.streaming_text
-                        break
+            with state.stream_lock:
+                if state.streaming_entry_id is None:
+                    state.streaming_entry_id = _push_transcript_entry(state, kind="assistant", body=token.content)
+                elif token.content:
+                    state.stream_fragments.setdefault(state.streaming_entry_id, []).append(token.content)
+            state.session_changed.set()
             _reset_scroll_if_needed(state)
             rerender()
 
@@ -3210,35 +3734,33 @@ def _handle_input(
         finish_assistant_message(content, is_error=True)
 
     def finish_assistant_message(content: str, *, is_error: bool) -> None:
-        if state.streaming_entry_id is not None:
-            # Streaming already displayed this content in a transcript entry.
-            # Update the entry body (idempotent for normal flow, overwrites
-            # partial content on error paths) and finalize streaming state.
-            for entry in state.transcript:
-                if entry.id == state.streaming_entry_id:
+        status = "error" if is_error else None
+        with state.stream_lock:
+            if state.streaming_entry_id is not None:
+                # The final response replaces any partially streamed text.
+                state.stream_fragments.pop(state.streaming_entry_id, None)
+                entry = _stream_entry(state, state.streaming_entry_id)
+                if entry is not None:
                     entry.body = content
-                    entry.status = "error" if is_error else None
-                    break
-            state.streaming_entry_id = None
-            state.streaming_text = ""
-        else:
-            # No streaming happened (error path, etc.) -- push a new entry.
-            _push_transcript_entry(state, kind="assistant", body=content, status="error" if is_error else None)
+                    entry.status = status
+                state.streaming_entry_id = None
+            else:
+                _push_transcript_entry(state, kind="assistant", body=content, status=status)
+        state.session_changed.set()
         _reset_scroll_if_needed(state)
         rerender()
 
     def on_progress_message(content: str) -> None:
-        if state.streaming_entry_id is not None:
-            # Streaming created an "assistant" entry for text before tool calls.
-            # Convert it to "progress" kind so the display is consistent.
-            for entry in state.transcript:
-                if entry.id == state.streaming_entry_id:
+        with state.stream_lock:
+            if state.streaming_entry_id is not None:
+                # Text emitted before tool calls becomes a progress entry.
+                entry = _merge_stream_fragments(state, state.streaming_entry_id)
+                if entry is not None:
                     entry.kind = "progress"
-                    break
-            state.streaming_entry_id = None
-            state.streaming_text = ""
-        else:
-            _push_transcript_entry(state, kind="progress", body=content)
+                state.streaming_entry_id = None
+            else:
+                _push_transcript_entry(state, kind="progress", body=content)
+        state.session_changed.set()
         _reset_scroll_if_needed(state)
         rerender()
 
@@ -3373,15 +3895,22 @@ def _handle_input(
     args.permissions.begin_turn()
 
     def on_input_queue(update: dict) -> None:
+        state.session_changed.set()
         state.pending_inputs = update["pending"]
         for item in update["delivered"]:
             _push_transcript_entry(state, kind="user", body=item.get("display_content") or item["content"])
-        state.returned_inputs.extend(item.get("display_content") or item["content"] for item in update["returned"])
+        with state.stream_lock:
+            state.returned_inputs.extend(item.get("display_content") or item["content"] for item in update["returned"])
         rerender()
 
-    if state.session is not None:
-        state.input_queue.bind_session(state.session)
-    state.input_queue.start(on_input_queue)
+    session = state.session
+
+    def start_input_queue() -> None:
+        record_messages(session, args.messages)
+        state.input_queue.bind_session(session)
+        state.input_queue.start(on_input_queue)
+
+    input_queue_started = _queue_ui_write(state, start_input_queue)
 
     def on_usage(usage: dict) -> None:
         state.latest_usage = usage
@@ -3398,6 +3927,8 @@ def _handle_input(
     def _run_agent_background():
         nonlocal agent_result
         try:
+            if input_queue_started is not None:
+                input_queue_started.result()
             # Use streaming agent turn for real-time token output
             with recording_session(state.session):
                 next_messages = run_verified_turn(
@@ -3442,18 +3973,18 @@ def _handle_input(
                     save_context_state(args.context_manager)
                 except Exception:
                     pass
-            with agent_thread_lock:
-                agent_result["done"] = True
-            state.is_busy = False
+            _flush_stream_fragments(state)
             state.active_tool = None
             state.active_tool_count = 0
             state._spinner_last_tick_at = 0.0
             state.status = None
-            # Clear streaming state
-            state.streaming_entry_id = None
+            with state.stream_lock:
+                state.streaming_entry_id = None
             finish_thinking()
             _drain_tty_hook_notifications(args, state)
-            state.streaming_text = ""
+            with agent_thread_lock:
+                state.is_busy = False
+                agent_result["done"] = True
             rerender()
 
     agent_thread = threading.Thread(target=_run_agent_background, daemon=True)
@@ -3608,6 +4139,7 @@ def run_tty_app(
         for entry_data in session.transcript_entries:
             entry = _restore_transcript_entry(entry_data)
             state.transcript.append(entry)
+        _sync_transcript_index(state)
 
         print(f"Restored {len(session.messages)} messages, {len(state.transcript)} transcript entries.")
         _emit_tty_hook(
@@ -3657,17 +4189,15 @@ def run_tty_app(
     original_permission_prompt = permissions.prompt
     permissions.prompt = _permission_prompt_handler
 
-    # Coalesce streaming updates to at most 30 fps.
-    throttled = _ThrottledRenderer(lambda: _render_screen(args, state))
+    wakeup = _TerminalWakeup()
+    throttled = _ThrottledRenderer(lambda: _render_screen(args, state), wake=wakeup.notify)
 
     def rerender() -> None:
         throttled.request()
 
     input_decoder = TerminalInputDecoder()
     should_exit = False
-    # Autosave throttle: check at most every ~2 seconds, not every 20ms
-    _autosave_counter = 0
-    _AUTOSAVE_CHECK_INTERVAL = 100  # iterations (~2s at 20ms polling)
+    last_session_revision = None
 
     # Set console to UTF-8 on Windows before any render -- avoids garbled
     # CJK on Chinese/Japanese systems where the default code page may be
@@ -3685,17 +4215,17 @@ def run_tty_app(
     hide_cursor()
 
     # On Unix, listen for SIGWINCH so terminal resizes are picked up
-    # immediately rather than waiting for the 0.5s cache TTL.
+    # immediately.
     # signal.signal() can only be called from the main thread.
+    resized = False
     _prev_sigwinch = None
     if sys.platform != "win32" and threading.current_thread() is threading.main_thread():
         import signal as _signal
 
-        from pepsicode.tui.chrome import invalidate_terminal_size_cache
-
         def _on_sigwinch(_signum: int, _frame: Any) -> None:
-            invalidate_terminal_size_cache()
-            throttled.request()
+            nonlocal resized
+            resized = True
+            wakeup.notify()
 
         try:
             _prev_sigwinch = _signal.signal(_signal.SIGWINCH, _on_sigwinch)
@@ -3703,36 +4233,44 @@ def run_tty_app(
             # Couldn't set signal handler (e.g. not main thread despite check)
             _prev_sigwinch = None
 
+    state.io_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tui-io")
+    state.io_wake = wakeup.notify
     try:
-        _render_screen(args, state)
+        throttled.force()
         last_terminal_size = _get_terminal_size()
+        resize_poll = sys.platform == "win32" or _prev_sigwinch is None
+        next_size_check = _ui_clock() + 0.1
         last_agent_state = None
 
         with _RawModeContext():
             while not should_exit:
+                now = _ui_clock()
                 if state.session:
                     todos = state.session.task_control.get("todos", [])
                     todo_sig = tuple((item.get("id"), item.get("status"), item.get("content")) for item in todos)
+                    revision = (state.session.session_id, state.session.agent_traces.sequence, todo_sig)
+                    if revision != last_session_revision:
+                        if last_session_revision is not None and revision[0] == last_session_revision[0]:
+                            state.session_changed.set()
+                        last_session_revision = revision
                     agent_state = (
-                        state.session.session_id,
-                        state.session.agent_traces.sequence,
-                        todo_sig,
-                        int(time.monotonic()) if state.is_busy and state.session.agent_traces.has_records() else 0,
+                        revision,
+                        int(now) if state.is_busy and state.session.agent_traces.has_records() else 0,
                     )
                     if agent_state != last_agent_state:
                         last_agent_state = agent_state
                         rerender()
-                terminal_size = _get_terminal_size()
-                if terminal_size != last_terminal_size:
-                    last_terminal_size = terminal_size
+                if resized or wakeup.resized or (resize_poll and now >= next_size_check):
+                    resized = False
+                    wakeup.resized = False
+                    invalidate_terminal_size_cache()
+                    terminal_size = _get_terminal_size()
+                    next_size_check = now + 0.1
+                    if terminal_size != last_terminal_size:
+                        last_terminal_size = terminal_size
+                        throttled.force()
+                if _drain_input_writes(state):
                     rerender()
-                # Autosave check (throttled)
-                _autosave_counter += 1
-                if state.autosave and _autosave_counter >= _AUTOSAVE_CHECK_INTERVAL:
-                    _autosave_counter = 0
-                    _snapshot_session(args, state)
-                    state.autosave.save_if_needed()
-
                 # Check if background agent thread completed
                 if _collect_agent_result(args, state):
                     plan_followup = args.permissions.consume_plan_followup()
@@ -3745,55 +4283,68 @@ def run_tty_app(
                     if plan_followup and not state.is_busy:
                         _handle_input(args, state, rerender, submitted_raw_input=plan_followup)
 
-                if _tick_busy_spinner(state, time.monotonic()):
-                    rerender()
-                if _home_sharks_tick_due(args, state, time.monotonic()):
-                    rerender()
-                if _tick_selection_autoscroll(args, state, time.monotonic()):
-                    rerender()
+                previous_save = state.autosave_pending
+                autosave_wait = _autosave_if_due(args, state)
+                if state.autosave_pending is not None and state.autosave_pending is not previous_save:
+                    state.autosave_pending.add_done_callback(lambda _: wakeup.notify())
 
-                # Read raw input
+                busy_tick = _tick_busy_spinner(state, now)
+                selection_tick = _tick_selection_autoscroll(args, state, now)
+                if busy_tick or selection_tick or state.trace_refresh_deferred:
+                    throttled.request()
+                sharks_due = _home_sharks_tick_due(args, state, now)
+                throttled.flush((lambda: _draw_home_foreground(state)) if sharks_due else None)
+
+                render_deadline = throttled.deadline()
+                selection_deadline = _selection_scroll_deadline(state)
+                deadlines = [
+                    value
+                    for value in (
+                        render_deadline,
+                        next_size_check if resize_poll else None,
+                        now + autosave_wait if autosave_wait is not None else None,
+                        selection_deadline,
+                    )
+                    if value is not None
+                ]
+                if state.is_busy and state.pending_approval is None:
+                    deadlines.append(state._spinner_last_tick_at + _BUSY_SPINNER_INTERVAL)
+                if state.is_busy and state.session and state.session.agent_traces.has_records():
+                    deadlines.append(math.floor(now) + 1)
+                sharks_animating = _home_sharks_animating(args, state)
+                if sharks_animating:
+                    last = state.home_sharks.last_frame_at
+                    shark_deadline = now if last is None else last + FRAME_INTERVAL
+                    render_slot = throttled.deadline(include_idle=True)
+                    if render_slot is not None:
+                        deadlines.append(max(shark_deadline, render_slot))
+                timeout = max(0.0, min(deadlines) - _ui_clock()) if deadlines else None
+                active = (
+                    state.is_busy or sharks_animating or render_deadline is not None or selection_deadline is not None
+                )
+                if not wakeup.wait(timeout, active=active):
+                    continue
+
                 if sys.platform == "win32":
-                    import msvcrt
-
-                    if not msvcrt.kbhit():
-                        # Flush any deferred renders during idle
-                        throttled.flush()
-                        time.sleep(0.05)  # raised from 0.02 to 0.05 to lower CPU usage
-                        continue
-                    # Use _win_read_one_key to translate special keys
-                    chunk = ""
-                    while True:
-                        ch = _win_read_one_key()
-                        if not ch:
-                            break
-                        chunk += ch
+                    keys = []
+                    while ch := _win_read_one_key():
+                        keys.append(ch)
+                    chunk = "".join(keys)
                 else:
                     import select
 
-                    _fd = sys.stdin.fileno()
-                    ready, _, _ = select.select([_fd], [], [], 0.05)
-                    if not ready:
-                        # Flush any deferred renders during idle
-                        throttled.flush()
-                        continue
-                    # Use os.read() to bypass Python's TextIOWrapper/
-                    # BufferedReader which can block on partial UTF-8
-                    # sequences in raw mode.
-                    _raw = os.read(_fd, 4096)
-                    if not _raw:
+                    fd = sys.stdin.fileno()
+                    raw = os.read(fd, 4096)
+                    if not raw:
                         should_exit = True
                         continue
-                    # Drain any remaining bytes without blocking
-                    while True:
-                        ready2, _, _ = select.select([_fd], [], [], 0)
-                        if not ready2:
+                    chunks = [raw]
+                    while select.select([fd], [], [], 0)[0]:
+                        more = os.read(fd, 4096)
+                        if not more:
                             break
-                        _more = os.read(_fd, 4096)
-                        if not _more:
-                            break
-                        _raw += _more
-                    chunk = _raw
+                        chunks.append(more)
+                    chunk = b"".join(chunks)
 
                 if not chunk:
                     continue
@@ -3808,8 +4359,9 @@ def run_tty_app(
                         # Log the event-handling error but keep the main loop running
                         logging.debug("Event handling error: %s", e, exc_info=True)
 
-                # Ensure the final state after processing all events is visible
-                throttled.flush()
+                # Keep input feedback independent of the streaming throttle.
+                if not should_exit and throttled.deadline() is not None:
+                    throttled.force()
 
     finally:
         if state.is_busy:
@@ -3828,16 +4380,27 @@ def run_tty_app(
         exit_alternate_screen()
         permissions.prompt = original_permission_prompt
 
-        # Final session save
+        wakeup.close()
+        try:
+            # Settle any admission/removal and its history update before saving the final session.
+            state.io_worker.submit(lambda: None).result()
+            _drain_input_writes(state)
+            if state.session:
+
+                def save_final_session() -> None:
+                    _snapshot_session(args, state)
+                    if state.autosave:
+                        state.autosave.force_save()
+                    else:
+                        save_session(state.session)
+
+                state.io_worker.submit(save_final_session).result()
+        finally:
+            state.io_worker.shutdown()
+            state.io_worker = None
+            state.io_wake = None
+
         if state.session:
-            _snapshot_session(args, state)
-
-            # Force save
-            if state.autosave:
-                state.autosave.force_save()
-            else:
-                save_session(state.session)
-
             _emit_tty_hook(
                 args,
                 HookEvent.SESSION_SAVE,
@@ -4047,8 +4610,6 @@ def _handle_pending_approval_key(
     approval_result: dict[str, Any],
 ) -> bool:
     """Handle key events during pending approval. Returns True if handled."""
-    pending = state.pending_approval
-
     if event.name == "escape":
         approval_result.clear()
         approval_result["decision"] = "deny_once"
@@ -4080,13 +4641,7 @@ def _handle_pending_approval_key(
         rerender()
         return True
 
-    # Digit keys for choices
-    choices = pending.request.get("choices", [])
-    for choice in choices:
-        if event.text == choice.get("key"):
-            _select_pending_choice(state, choice, rerender, approval_event, approval_result)
-            return True
-
+    # Printable choice keys are handled by the TextEvent handler.
     return False
 
 
@@ -4247,11 +4802,16 @@ def _handle_normal_mode_key(
         return True
 
     if event.name == "up" and event.meta and state.pending_inputs:
-        state.input_queue.remove(state.pending_inputs[-1]["id"])
-        if state.returned_inputs:
-            state.input = "\n\n".join([*state.returned_inputs, *([state.input] if state.input else [])])
-            state.returned_inputs = []
-            state.cursor_offset = len(state.input)
+        item_id = state.pending_inputs[-1]["id"]
+
+        def complete(result: Future) -> None:
+            try:
+                result.result()
+            except (ValueError, OSError) as error:
+                state.status = str(error)
+            _restore_returned_inputs(state)
+
+        _complete_input_write(state, partial(state.input_queue.remove, item_id), complete)
         rerender()
         return True
 
@@ -4736,6 +5296,16 @@ def _tick_selection_autoscroll(args: TtyAppArgs, state: ScreenState, now: float)
     return False
 
 
+def _selection_scroll_deadline(state: ScreenState) -> float | None:
+    if not state.selection_dragging or state.transcript_selection is None or state.selection_drag_pos is None:
+        return None
+    delta = _selection_autoscroll_delta(state, state.selection_drag_pos[0])
+    maximum = state.transcript_total_lines - state.transcript_view_height
+    if (delta > 0 and state.transcript_scroll_offset < maximum) or (delta < 0 and state.transcript_scroll_offset > 0):
+        return state.selection_autoscroll_at + 0.06
+    return None
+
+
 def _clear_selection_state(state: ScreenState) -> None:
     state.frame_renderer.selection = None
     state.frame_renderer.row_highlights = None
@@ -4824,7 +5394,7 @@ def _handle_selection_event(
                 state.selection_drag_pos = cell
                 delta = _selection_autoscroll_delta(state, event.y)
                 if delta and _scroll_transcript_state(args, state, delta):
-                    state.selection_autoscroll_at = time.monotonic()
+                    state.selection_autoscroll_at = _ui_clock()
                     _sync_transcript_selection_after_scroll(state, event.y, event.x)
                 else:
                     t_cell = _screen_to_transcript_cell(state, event.y, event.x)
