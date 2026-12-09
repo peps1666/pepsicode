@@ -1,4 +1,3 @@
-import asyncio
 from pathlib import Path
 
 import pytest
@@ -6,7 +5,6 @@ import pytest
 from pepsicode.context.instructions import load_agent_instructions
 from pepsicode.context.prompt import PROMPT_FORMAT_VERSION, build_session_prompt
 from pepsicode.core.agent_loop import _messages_for_model, run_agent_turn, run_agent_turn_stream
-from pepsicode.core.async_context import AsyncContextCollector
 from pepsicode.tooling import ToolRegistry
 from pepsicode.types import AgentStep, StreamToken
 
@@ -177,19 +175,6 @@ def test_actual_model_request_receives_project_rules(tmp_path, streaming):
     )
     assert requests
     assert any("project acceptance rule" in message.get("content", "") for message in requests[0])
-
-
-def test_async_context_uses_same_loader_and_refreshes_without_cache_delay(tmp_path):
-    file = tmp_path / "AGENTS.md"
-    file.write_text("first rule", encoding="utf-8")
-    collector = AsyncContextCollector(str(tmp_path))
-    context = asyncio.run(collector.get_user_context())
-    assert "first rule" in collector.format_context_for_prompt(context)
-    assert "claude_md" not in context
-    file.write_text("second rule", encoding="utf-8")
-    assert "second rule" in asyncio.run(collector.get_user_context())["agents_md"]
-    file.unlink()
-    assert "agents_md" not in asyncio.run(collector.get_user_context())
 
 
 def test_desktop_rebuilds_legacy_system_prompt_on_resume(tmp_path):

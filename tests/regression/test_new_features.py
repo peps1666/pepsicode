@@ -1,4 +1,4 @@
-"""Tests for new core features: context management, API retry, task tracking, memory."""
+"""Tests for new core features: context management, API retry, and memory."""
 
 from unittest.mock import patch
 
@@ -18,14 +18,6 @@ from pepsicode.context.memory import (
     MemoryManager,
     MemoryScope,
     inject_memory_into_prompt,
-)
-from pepsicode.core.task_tracker import (
-    Task,
-    TaskList,
-    TaskManager,
-    TaskStatus,
-    format_task_progress_bar,
-    format_task_update,
 )
 from pepsicode.llm.api_retry import (
     APIRetryExhaustedError,
@@ -243,100 +235,6 @@ def test_format_retry_state():
     state = RetryState(attempts=3, succeeded=True)
     formatted = format_retry_state(state)
     assert "Succeeded" in formatted
-
-
-# ---------------------------------------------------------------------------
-# Task Tracker Tests
-# ---------------------------------------------------------------------------
-
-
-def test_task_list_creation():
-    """Test creating task list."""
-    tl = TaskList(title="Test tasks")
-    assert tl.title == "Test tasks"
-    assert tl.total == 0
-
-
-def test_add_tasks():
-    """Test adding tasks."""
-    tl = TaskList(title="Test")
-    t1 = tl.add_task("Task 1")
-    t2 = tl.add_task("Task 2")
-
-    assert tl.total == 2
-    assert t1.id == "1"
-    assert t2.id == "2"
-
-
-def test_complete_task():
-    """Test completing tasks."""
-    tl = TaskList()
-    tl.add_task("Task 1")
-    tl.add_task("Task 2")
-
-    tl.mark_completed("1")
-    assert tl.completed_count == 1
-    assert tl.progress_percentage == 50.0
-
-
-def test_task_list_completion():
-    """Test full completion detection."""
-    tl = TaskList()
-    tl.add_task("Task 1")
-    tl.add_task("Task 2")
-
-    assert not tl.is_complete
-
-    tl.mark_completed("1")
-    tl.mark_completed("2")
-
-    assert tl.is_complete
-
-
-def test_task_manager():
-    """Test task manager."""
-    tm = TaskManager()
-    tm.create_list("Test")
-    tm.add_task("Task 1")
-    tm.add_task("Task 2")
-
-    assert tm.active_list is not None
-    assert tm.active_list.total == 2
-
-
-def test_auto_detect_tasks_numbered():
-    """Test auto-detecting numbered tasks."""
-    tm = TaskManager()
-    tasks = tm.auto_detect_tasks("1. First task\n2. Second task\n3. Third task")
-    assert tasks is not None
-    assert len(tasks) == 3
-
-
-def test_auto_detect_tasks_bullets():
-    """Test auto-detecting bullet tasks."""
-    tm = TaskManager()
-    tasks = tm.auto_detect_tasks("- First\n- Second\n- Third")
-    assert tasks is not None
-    assert len(tasks) == 3
-
-
-def test_format_task_progress_bar():
-    """Test progress bar formatting."""
-    tl = TaskList()
-    tl.add_task("Task 1")
-    tl.add_task("Task 2")
-    tl.mark_completed("1")
-
-    bar = format_task_progress_bar(tl, width=10)
-    assert ">" in bar
-    assert "50%" in bar
-
-
-def test_task_update_format():
-    """Test task update formatting."""
-    task = Task(id="1", description="Test")
-    formatted = format_task_update(task, TaskStatus.COMPLETED)
-    assert "[OK]" in formatted or "Task 1" in formatted
 
 
 # ---------------------------------------------------------------------------

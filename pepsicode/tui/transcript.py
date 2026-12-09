@@ -21,6 +21,7 @@ from .chrome import (
     USER_BG,
     YELLOW,
     _cached_terminal_size,
+    char_display_width,
     paint_row,
     string_display_width,
     strip_ansi,
@@ -127,12 +128,14 @@ def _truncate_target(name: str, target: str, width: int) -> str:
     if suffix_width > width - 2:
         return truncate_plain(filename, width)
     prefix_budget = width - suffix_width - 2  # ellipsis and path separator
-    prefix = ""
+    used = 0
+    prefix_end = 0
     for char in path[:separator]:
-        if string_display_width(prefix + char) > prefix_budget:
+        used += char_display_width(char)
+        if used > prefix_budget:
             break
-        prefix += char
-    return f"{prefix}…{path[separator]}{suffix}"
+        prefix_end += 1
+    return f"{path[:prefix_end]}…{path[separator]}{suffix}"
 
 
 def _render_tool_header(
@@ -300,20 +303,23 @@ def render_tool_activity(entry: TranscriptEntry, cols: int) -> list[str]:
     return lines
 
 
+def _render_user_card(body: str, width: int, body_width: int, *, indent: str = "") -> list[str]:
+    """Render the accent stripe and background shared by both transcript views."""
+    stripe = f"{indent}{BRAND_LIME}▎{RESET}"
+    edge = paint_row(stripe, width, USER_BG)
+    rows = [edge]
+    for raw in (body or "").splitlines() or [""]:
+        for part in wrap_text(raw, body_width).split("\n"):
+            rows.append(paint_row(f"{stripe}  {part}", width, USER_BG) if part else edge)
+    rows.append(edge)
+    return rows
+
+
 def _render_user_entry(entry: TranscriptEntry) -> str:
-    """A user turn reads as a raised card with a lime accent stripe."""
     cols, _ = _cached_terminal_size()
-    # The panel indents two more columns and pads to its inner width, so stop
-    # the card short of the edge.
+    # The panel indents two more columns and pads to its inner width.
     width = max(8, cols - 6)
-    body_width = max(2, width - 6)
-    rows = [paint_row(f"  {BRAND_LIME}▎{RESET}", width, USER_BG)]
-    for raw in (entry.body or "").splitlines() or [""]:
-        for part in wrap_text(raw, body_width).split("\n") or [""]:
-            line = f"  {BRAND_LIME}▎{RESET}  {part}" if part else f"  {BRAND_LIME}▎{RESET}"
-            rows.append(paint_row(line, width, USER_BG))
-    rows.append(paint_row(f"  {BRAND_LIME}▎{RESET}", width, USER_BG))
-    return "\n".join(rows)
+    return "\n".join(_render_user_card(entry.body, width, max(2, width - 6), indent="  "))
 
 
 def _render_transcript_entry(entry: TranscriptEntry) -> str:
@@ -358,6 +364,14 @@ _entry_cache: dict[int, tuple[tuple, list[str]]] = {}
 _CACHE_MAX_SIZE = 500
 
 
+def _remember_entry(cache: dict, entry_id: int, value: tuple, limit: int) -> None:
+    if entry_id not in cache and len(cache) >= limit:
+        # Evict in batches to keep long sequential traversals inexpensive.
+        for key in list(cache)[: limit // 2]:
+            del cache[key]
+    cache[entry_id] = value
+
+
 def _get_entry_lines(entry: TranscriptEntry) -> list[str]:
     state = (
         entry.kind,
@@ -378,12 +392,7 @@ def _get_entry_lines(entry: TranscriptEntry) -> list[str]:
 
     lines = _render_transcript_entry(entry).split("\n")
 
-    if len(_entry_cache) > _CACHE_MAX_SIZE:
-        keys = list(_entry_cache.keys())
-        for k in keys[: len(keys) // 2]:
-            del _entry_cache[k]
-
-    _entry_cache[entry_id] = (state, lines)
+    _remember_entry(_entry_cache, entry_id, (state, lines), _CACHE_MAX_SIZE)
     return lines
 
 
@@ -392,6 +401,9 @@ def _get_entry_lines(entry: TranscriptEntry) -> list[str]:
 # ---------------------------------------------------------------------------
 
 _line_count_cache: dict[int, tuple[tuple, int]] = {}
+# Counts are cheap compared with full rendered rows. Keep enough to measure
+# long sessions without evicting every count during a sequential traversal.
+_LINE_COUNT_CACHE_MAX_SIZE = 8192
 
 
 def _get_entry_line_count(entry: TranscriptEntry) -> int:
@@ -413,15 +425,8 @@ def _get_entry_line_count(entry: TranscriptEntry) -> int:
     if cached_lc is not None and cached_lc[0] == state:
         return cached_lc[1]
 
-    cached_full = _entry_cache.get(entry_id)
-    if cached_full is not None and cached_full[0] == state:
-        count = len(cached_full[1])
-        _line_count_cache[entry_id] = (state, count)
-        return count
-
-    lines = _get_entry_lines(entry)
-    count = len(lines)
-    _line_count_cache[entry_id] = (state, count)
+    count = len(_get_entry_lines(entry))
+    _remember_entry(_line_count_cache, entry_id, (state, count), _LINE_COUNT_CACHE_MAX_SIZE)
     return count
 
 

@@ -6,7 +6,7 @@ import re
 import sys
 from dataclasses import dataclass
 
-from .chrome import char_display_width, strip_ansi, truncate_plain
+from .chrome import _ansi_spans, char_display_width, strip_ansi, truncate_plain
 
 # DEC mode 2026: the terminal buffers everything between begin/end and shows
 # it in one paint, so multi-row updates never appear half-drawn. Terminals
@@ -47,26 +47,23 @@ def highlight_columns(line: str, start: int, end: int) -> str:
     out: list[str] = []
     col = 0
     inside = False
-    i = 0
-    while i < len(line):
-        match = _CSI_RE.match(line, i)
+    for match, offset, stop in _ansi_spans(line, _CSI_RE):
         if match:
             out.append(match.group())
             # Style resets inside the range would cancel the highlight.
             if inside:
                 out.append(REVERSE_ON)
-            i = match.end()
             continue
-        width = char_display_width(line[i])
-        if not inside and start <= col < end and width:
-            out.append(REVERSE_ON)
-            inside = True
-        elif inside and col >= end:
-            out.append(REVERSE_OFF)
-            inside = False
-        out.append(line[i])
-        col += width
-        i += 1
+        for char in line[offset:stop]:
+            width = char_display_width(char)
+            if not inside and start <= col < end and width:
+                out.append(REVERSE_ON)
+                inside = True
+            elif inside and col >= end:
+                out.append(REVERSE_OFF)
+                inside = False
+            out.append(char)
+            col += width
     if inside:
         out.append(REVERSE_OFF)
     return "".join(out)
@@ -90,6 +87,7 @@ class FrameRenderer:
 
     def __init__(self) -> None:
         self._lines: list[str] = []
+        self._source: list[str] = []
         self._content: list[str] = []
         self._size: tuple[int, int] | None = None
         self.selection: Selection | None = None
@@ -98,7 +96,14 @@ class FrameRenderer:
     def draw(self, lines: list[str], cols: int, rows: int) -> None:
         cols, rows = max(2, cols), max(1, rows)
         # Leave the final column unused to avoid autowrap on the bottom row.
-        content = [truncate_plain(line, cols - 1) for line in lines[:rows]]
+        source = lines[:rows]
+        same_size = self._size == (cols, rows)
+        content = [
+            self._content[index]
+            if same_size and index < len(self._source) and line == self._source[index]
+            else truncate_plain(line, cols - 1)
+            for index, line in enumerate(source)
+        ]
         content += [""] * (rows - len(content))
         frame = list(content)
         if self.row_highlights is not None:
@@ -123,6 +128,7 @@ class FrameRenderer:
             sys.stdout.flush()
         self._lines = frame
         self._content = content
+        self._source = source
         self._size = (cols, rows)
 
     def selected_text(self) -> str:

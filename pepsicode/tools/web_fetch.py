@@ -6,6 +6,7 @@ import urllib.request
 from pepsicode.cancellation import cancellable_response
 from pepsicode.execution.external import urlopen
 from pepsicode.tooling import ToolDefinition, ToolResult
+from pepsicode.tools._output import truncate_output
 from pepsicode.version import VERSION
 
 MAX_CONTENT_LENGTH = 50000
@@ -82,8 +83,7 @@ def _run(input_data: dict, context) -> ToolResult:
 
             # Truncate
             truncated = len(text) > max_chars
-            if truncated:
-                text = text[:max_chars] + f"\n\n... [Content truncated at {max_chars} chars]"
+            text = truncate_output(text, max_chars, f"\n\n... [Content truncated at {max_chars} chars]")
 
             header = "\n".join(
                 [

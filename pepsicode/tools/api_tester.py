@@ -9,6 +9,7 @@ from typing import Any
 from pepsicode.cancellation import cancellable_response
 from pepsicode.execution.external import urlopen
 from pepsicode.tooling import ToolDefinition, ToolResult
+from pepsicode.tools._output import truncate_output
 
 # ---------------------------------------------------------------------------
 # API Tester Helpers
@@ -251,9 +252,7 @@ def _run(input_data: dict, context) -> ToolResult:
         else:
             lines.append("")
             lines.append("  Response Body:")
-            lines.append(response_body[:2000])
-            if len(response_body) > 2000:
-                lines.append("\n  ... (truncated)")
+            lines.append(truncate_output(response_body, 2000, "\n\n  ... (truncated)"))
 
     # Final verdict
     lines.append("")

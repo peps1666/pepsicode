@@ -140,3 +140,93 @@ def test_worker_cancellation_withdraws_only_its_approval(tmp_path, monkeypatch):
     assert events[0][1]["prompt_id"] == events[1][1]["prompt_id"]
     assert not root_stop.is_set()
     assert not bridge.resolve(events[0][1]["prompt_id"], {"decision": "allow_once"})
+
+
+def test_plan_exit_clears_plan_state_and_task_grants(tmp_path) -> None:
+    import asyncio
+
+    from pepsicode.permissions import PermissionManager
+    from pepsicode.server.app import ClientSession, PepsiCodeServer
+
+    async def scenario():
+        session = ClientSession(str(tmp_path))
+        permissions = PermissionManager(str(tmp_path), mode="full_access")
+        session.permissions = permissions
+        server = PepsiCodeServer()
+        loop = asyncio.get_running_loop()
+
+        entered = await server._dispatch("plan/enter", {}, session, None, None, loop)
+        assert permissions.plan_file_path == entered["plan_file"]
+        assert permissions.is_plan_mode
+        permissions._plan_followup = "Continue the approved plan"
+        permissions._task_command_grants.add("pending-task-grant")
+
+        result = await server._dispatch("plan/exit", {}, session, None, None, loop)
+        assert result == {"mode": "full_access"}
+        assert not permissions.is_plan_mode
+        assert permissions.plan_file_path is None
+        assert permissions.consume_plan_followup() is None
+        assert not permissions._task_command_grants
+
+    asyncio.run(scenario())
+
+
+def test_provider_save_upgrades_mock_and_keeps_verification_and_history(tmp_path, monkeypatch) -> None:
+    import asyncio
+    from unittest.mock import Mock
+
+    from pepsicode.core.session import create_new_session
+    from pepsicode.llm.mock_model import MockModelAdapter
+    from pepsicode.server import app
+    from pepsicode.tooling import ToolRegistry
+
+    session = app.ClientSession(str(tmp_path))
+    session.session_data = create_new_session(str(tmp_path))
+    session.runtime = {"model": "mock", "_lastVerification": {"status": "blocked"}}
+    session.model = MockModelAdapter()
+    original_tools = ToolRegistry([])
+    original_tools.mutation_count = 1
+    dispose = Mock()
+    monkeypatch.setattr(original_tools, "dispose", dispose)
+    session.tools = original_tools
+    session.messages = [{"role": "user", "content": "Keep this"}, {"role": "assistant_thinking", "content": "..."}]
+    session._provider_setup = {"token": "confirmed", "draft": {}, "candidate": {}}
+    new_tools = ToolRegistry([])
+    new_model = Mock()
+    monkeypatch.setattr(app, "create_default_tool_registry", Mock(return_value=new_tools))
+    monkeypatch.setattr(app, "AnthropicModelAdapter", Mock(return_value=new_model))
+    monkeypatch.setattr(
+        app, "save_provider_setup", lambda runtime, draft, candidate: runtime.update(model=draft["model"])
+    )
+
+    async def scenario():
+        return await app.PepsiCodeServer()._dispatch(
+            "provider/save",
+            {"token": "confirmed", "model": "configured"},
+            session,
+            None,
+            None,
+            asyncio.get_running_loop(),
+        )
+
+    result = asyncio.run(scenario())
+
+    assert result["model"] == "configured"
+    assert result["isMock"] is False
+    assert session.model is new_model
+    assert session.context_manager.summarizer is new_model.summarize
+    assert session.tools is new_tools and new_tools.mutation_count == 1
+    assert session.runtime["_lastVerification"] == {"status": "blocked"}
+    assert session.session_data.model_settings == {"model": "configured", "reasoningEffort": "default"}
+    assert session.messages == [{"role": "user", "content": "Keep this"}]
+    assert session._provider_setup is None
+    dispose.assert_called_once_with()
+
+
+def test_request_method_literal_matches_rpc_dispatch_table() -> None:
+    from typing import get_args
+
+    from pepsicode.server.protocol import RequestMethod
+    from pepsicode.server.rpc_handlers import HANDLERS
+
+    assert set(get_args(RequestMethod)) == HANDLERS.keys() | {"connection/auth", "turn/regenerate"}

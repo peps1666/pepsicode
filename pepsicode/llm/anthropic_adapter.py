@@ -1,29 +1,46 @@
 from __future__ import annotations
 
-import html
 import json
-import logging
 import math
 import random
-import re
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Generator
-from threading import local
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from pepsicode.cancellation import cancellable_response, cancellation_event, raise_if_cancelled
+from pepsicode.context.tokens import estimate_tokens
 from pepsicode.execution.model_requests import model_timeout, recorded_request, recorded_stream
+from pepsicode.llm.anthropic_sse import (  # noqa: F401 - compatibility exports
+    _consume_pending_usage,
+    _parse_sse_event,
+    _process_sse_event,
+)
+from pepsicode.llm.anthropic_wire import (  # noqa: F401 - compatibility exports
+    _extract_error_message,
+    _is_context_overflow,
+    _normalize_usage,
+    _push_anthropic_message,
+    _read_json_body,
+    _to_anthropic_messages,
+    _to_assistant_text,
+    _to_text_block,
+    build_request,
+    messages_request,
+)
+from pepsicode.llm.api_retry import exponential_delay
+from pepsicode.llm.api_retry import parse_retry_after_ms as _parse_retry_after_ms
 from pepsicode.llm.assistant_text import parse_assistant_text
-from pepsicode.llm.model_settings import (
+from pepsicode.llm.model_settings import (  # noqa: F401 - compatibility exports
     image_input_error,
     model_capabilities,
     model_selection_error,
     reasoning_request_fields,
     request_output_tokens,
 )
-from pepsicode.llm.providers import auth_headers, messages_url
+from pepsicode.llm.providers import auth_headers as auth_headers
+from pepsicode.llm.providers import messages_url as messages_url
 from pepsicode.types import AgentStep, ChatMessage, ProviderThinkingBlock, StepDiagnostics, StreamToken, ToolCall
 
 DEFAULT_MAX_RETRIES = 4
@@ -76,28 +93,6 @@ def _should_retry_status(status: int) -> bool:
     return status == 429 or 500 <= status < 600
 
 
-def _parse_retry_after_ms(retry_after: str | None) -> int | None:
-    if not retry_after:
-        return None
-    # Try numeric seconds first
-    try:
-        seconds = float(retry_after)
-        if seconds >= 0:
-            return int(seconds * 1000)
-    except ValueError:
-        pass
-    # Try HTTP-date format: "Thu, 01 Dec 2025 16:00:00 GMT"
-    try:
-        from email.utils import parsedate_to_datetime
-
-        target = parsedate_to_datetime(retry_after)
-        delta_ms = int((target.timestamp() - time.time()) * 1000)
-        return max(0, delta_ms)
-    except (ValueError, TypeError):
-        pass
-    return None
-
-
 def _is_thinking_block(block: dict) -> bool:
     return block.get("type") in ("thinking", "redacted_thinking")
 
@@ -105,302 +100,13 @@ def _is_thinking_block(block: dict) -> bool:
 def _get_retry_delay_ms(attempt: int, retry_after_ms: int | None) -> int:
     if retry_after_ms is not None:
         return retry_after_ms
-    base = min(BASE_RETRY_DELAY_MS * (2 ** max(0, attempt - 1)), MAX_RETRY_DELAY_MS)
+    base = min(exponential_delay(BASE_RETRY_DELAY_MS, max(0, attempt - 1)), MAX_RETRY_DELAY_MS)
     jitter = random.random() * 0.25 * base
     return int(base + jitter)
 
 
-def _read_json_body(response) -> Any:
-    text = response.read().decode("utf-8")
-    if not text.strip():
-        return {}
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return {"error": {"message": text.strip()}}
-
-
-def _extract_error_message(data: Any, status: int) -> str:
-    if isinstance(data, dict):
-        error = data.get("error")
-        if isinstance(error, dict) and isinstance(error.get("message"), str):
-            message = error["message"].strip()
-            if re.search(r"<!doctype\s+html|<html\b", message, flags=re.IGNORECASE):
-                title_match = re.search(r"<title[^>]*>(.*?)</title>", message, flags=re.IGNORECASE | re.DOTALL)
-                title = ""
-                if title_match:
-                    title = html.unescape(re.sub(r"<[^>]+>", "", title_match.group(1)))
-                    title = " ".join(title.split())
-                detail = title or "The provider returned an HTML error page"
-                return f"Model provider request failed (HTTP {status}): {detail}"
-            if len(message) > 1000:
-                message = message[:997].rstrip() + "..."
-            return str(message)
-    return f"Model request failed: {status}"
-
-
-def _is_context_overflow(data: Any, status: int) -> bool:
-    """A 400 can also mean an invalid model, credentials, or request parameters."""
-    if status == 413:
-        return True
-    if status != 400 or not isinstance(data, dict):
-        return False
-    error = data.get("error", {})
-    if isinstance(error, dict):
-        codes = (error.get("type"), error.get("code"))
-        if any(
-            code in {"context_length_exceeded", "prompt_too_long", "request_too_large"}
-            for code in codes
-            if isinstance(code, str)
-        ):
-            return True
-    message = _extract_error_message(data, status).lower()
-    return bool(
-        re.search(
-            r"prompt (?:is )?too long|request (?:is )?too large|maximum context length|"
-            r"context (?:length|window|limit).{0,80}(?:exceed|too (?:long|large))|"
-            r"exceed.{0,80}(?:context (?:length|window|limit)|input token limit)|"
-            r"input.{0,40}tokens?.{0,40}exceed|too many input tokens",
-            message,
-        )
-    )
-
-
-# ---------------------------------------------------------------------------
-# SSE (Server-Sent Events) parsing for streaming responses
-# ---------------------------------------------------------------------------
-
-
-def _parse_sse_event(event_str: str) -> dict[str, Any] | None:
-    """Parse a single SSE event block.
-
-    Each event is separated by a blank line (``\\n\\n``).  Inside a block the
-    relevant lines are::
-
-        event: <type>
-        data: <json>
-
-    Returns ``{"event": <type>, "data": <dict>}`` or ``None`` when the block
-    contains nothing useful.
-    """
-    event_type: str | None = None
-    data: Any = None
-
-    for line in event_str.splitlines():
-        if not line or line.startswith(":"):
-            # Heartbeat / comment lines - ignore.
-            continue
-        if line.startswith("event:"):
-            event_type = line[len("event:") :].strip()
-        elif line.startswith("data:"):
-            data_str = line[len("data:") :].strip()
-            if not data_str:
-                continue
-            try:
-                data = json.loads(data_str)
-            except json.JSONDecodeError:
-                # Non-JSON payloads (e.g. literal "[DONE]") are not actionable
-                # here - the upstream caller can yield a "done" token from
-                # the message_stop event instead.
-                data = data_str
-
-    if event_type and data is not None:
-        return {"event": event_type, "data": data}
-    return None
-
-
-def _normalize_usage(usage: dict[str, Any]) -> dict[str, int]:
-    normalized = {}
-    for source, target in (
-        ("input_tokens", "input_tokens"),
-        ("output_tokens", "output_tokens"),
-        ("cache_read_input_tokens", "cache_read_tokens"),
-        ("cache_creation_input_tokens", "cache_write_tokens"),
-        ("cache_read_tokens", "cache_read_tokens"),
-        ("cache_write_tokens", "cache_write_tokens"),
-    ):
-        if source in usage:
-            normalized[target] = max(0, int(usage[source] or 0))
-    if "prompt_cache_hit_tokens" in usage:
-        hit = max(0, int(usage["prompt_cache_hit_tokens"] or 0))
-        total = int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
-        normalized["cache_read_tokens"] = hit
-        normalized["input_tokens"] = max(0, int(usage.get("prompt_cache_miss_tokens", total - hit) or 0))
-    return normalized
-
-
-_legacy_usage = local()
-
-
-def _process_sse_event(
-    event: dict[str, Any],
-    *,
-    usage_state: dict[str, int] | None = None,
-    thinking_state: dict[int, dict[str, Any]] | None = None,
-) -> Generator[StreamToken, None, None]:
-    """Translate a parsed SSE event into one or more ``StreamToken`` objects.
-
-    Only the events we care about produce tokens; the rest are ignored so
-    callers can safely iterate the whole stream without bookkeeping.
-    ``thinking_state`` (keyed by content-block index) reassembles thinking
-    blocks so the signed block can be replayed with the following tool calls.
-    """
-    event_type = event.get("event")
-    data = event.get("data")
-    if not isinstance(data, dict):
-        return
-
-    if event_type in {"message_start", "message_delta"}:
-        source = data.get("message", {}) if event_type == "message_start" else data
-        usage = source.get("usage") if isinstance(source, dict) else None
-        if isinstance(usage, dict):
-            state = usage_state if usage_state is not None else getattr(_legacy_usage, "pending", {})
-            if event_type == "message_start":
-                state.clear()
-            state.update(_normalize_usage(usage))
-            if usage_state is None:
-                _legacy_usage.pending = state
-            else:
-                yield StreamToken(type="usage", usage=dict(state))
-
-    if event_type == "content_block_start":
-        block = data.get("content_block")
-        if not isinstance(block, dict):
-            return
-        block_kind = block.get("type")
-        if block_kind == "tool_use":
-            yield StreamToken(
-                type="tool_use",
-                tool_name=block.get("name") if isinstance(block.get("name"), str) else None,
-                tool_id=block.get("id") if isinstance(block.get("id"), str) else None,
-            )
-        elif block_kind == "thinking":
-            if thinking_state is not None:
-                thinking_state[data.get("index", 0)] = {
-                    "type": "thinking",
-                    "thinking": block.get("thinking") or "",
-                    "signature": block.get("signature") or "",
-                }
-            yield StreamToken(type="thinking", content=block.get("thinking") or "")
-        elif block_kind == "redacted_thinking" and thinking_state is not None:
-            thinking_state[data.get("index", 0)] = dict(block)
-
-    elif event_type == "content_block_delta":
-        delta = data.get("delta")
-        if not isinstance(delta, dict):
-            return
-        delta_type = delta.get("type")
-        if delta_type == "text_delta" and isinstance(delta.get("text"), str):
-            yield StreamToken(type="text", content=delta["text"])
-        elif delta_type == "input_json_delta" and isinstance(delta.get("partial_json"), str):
-            yield StreamToken(
-                type="tool_use",
-                tool_input_partial=delta["partial_json"],
-            )
-        elif delta_type == "thinking_delta" and isinstance(delta.get("thinking"), str):
-            pending = (thinking_state or {}).get(data.get("index", 0))
-            if pending is not None:
-                pending["thinking"] += delta["thinking"]
-            yield StreamToken(type="thinking", content=delta["thinking"])
-        elif delta_type == "signature_delta" and isinstance(delta.get("signature"), str):
-            pending = (thinking_state or {}).get(data.get("index", 0))
-            if pending is not None:
-                pending["signature"] += delta["signature"]
-
-    elif event_type == "content_block_stop" and thinking_state is not None:
-        finished = thinking_state.pop(data.get("index", 0), None)
-        if finished is not None:
-            yield StreamToken(type="thinking", thinking_block=finished)
-
-    elif event_type == "message_stop":
-        yield StreamToken(type="done")
-
-
-def _consume_pending_usage() -> dict[str, int] | None:
-    """Read and clear the pending usage stashed by ``_process_sse_event``."""
-    usage = getattr(_legacy_usage, "pending", None)
-    if usage is not None:
-        del _legacy_usage.pending
-    return cast(dict[str, int] | None, usage)
-
-
 def _parse_assistant_text(content: str) -> tuple[str, Literal["final", "progress"] | None]:
     return parse_assistant_text(content)
-
-
-def _to_text_block(text: str) -> dict[str, str]:
-    return {"type": "text", "text": text}
-
-
-def _to_assistant_text(message: dict[str, Any]) -> str:
-    if message["role"] == "assistant_progress":
-        return f"<progress>\n{message['content']}\n</progress>"
-    return str(message["content"])
-
-
-def _push_anthropic_message(messages: list[dict[str, Any]], role: str, block: dict[str, Any]) -> None:
-    if messages and messages[-1]["role"] == role:
-        messages[-1]["content"].append(block)
-    else:
-        messages.append({"role": role, "content": [block]})
-
-
-def _to_anthropic_messages(messages: list[ChatMessage]) -> tuple[str, list[dict[str, Any]]]:
-    # ChatMessage is a total=False TypedDict, so every key is optional to the
-    # type checker. The role branching below guarantees the relevant keys exist,
-    # so cast to dict[str, Any] for keyed access (same shape _to_assistant_text
-    # already expects).
-    raw_messages = cast(list[dict[str, Any]], messages)
-    if sum(message.get("role") == "system" for message in raw_messages) > 1:
-        logging.getLogger(__name__).warning("Multiple system messages will be merged, changing the provider prefix")
-    system = "\n\n".join(message["content"] for message in raw_messages if message["role"] == "system")
-    converted: list[dict[str, Any]] = []
-    for message in raw_messages:
-        role = message["role"]
-        if role == "system":
-            continue
-        if role == "user":
-            _push_anthropic_message(converted, "user", _to_text_block(message["content"]))
-            for image in message.get("images", []):
-                _push_anthropic_message(
-                    converted,
-                    "user",
-                    {
-                        "type": "image",
-                        "source": {"type": "base64", "media_type": image["media_type"], "data": image["data"]},
-                    },
-                )
-            continue
-        if role in {"assistant", "assistant_progress"}:
-            _push_anthropic_message(converted, "assistant", _to_text_block(_to_assistant_text(message)))
-            continue
-        if role == "assistant_thinking":
-            for block in message.get("blocks", []):
-                _push_anthropic_message(converted, "assistant", block)
-            continue
-        if role == "assistant_tool_call":
-            _push_anthropic_message(
-                converted,
-                "assistant",
-                {
-                    "type": "tool_use",
-                    "id": message["toolUseId"],
-                    "name": message["toolName"],
-                    "input": message["input"],
-                },
-            )
-            continue
-        _push_anthropic_message(
-            converted,
-            "user",
-            {
-                "type": "tool_result",
-                "tool_use_id": message["toolUseId"],
-                "content": message["content"],
-                "is_error": message["isError"],
-            },
-        )
-    return system, converted
 
 
 class AnthropicModelAdapter:
@@ -411,8 +117,6 @@ class AnthropicModelAdapter:
         self.last_usage: dict[str, int] | None = None
 
     def _fit_output_to_context(self, body: dict, model: str) -> None:
-        from pepsicode.context.context_manager import estimate_tokens
-
         window = model_capabilities(self.runtime, model).get("contextWindow")
         if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
             return
@@ -453,93 +157,21 @@ class AnthropicModelAdapter:
     def _build_request(
         self, model: str, system_message: str, converted_messages: list[dict[str, Any]]
     ) -> urllib.request.Request:
-        if any(
-            block.get("type") == "image"
-            for message in converted_messages
-            if isinstance(message["content"], list)
-            for block in message["content"]
-        ):
-            problem = image_input_error(self.runtime, model)
-            if problem:
-                raise ValueError(problem)
-        request_body: dict[str, Any] = {
-            "model": model,
-            "system": system_message,
-            "messages": converted_messages,
-            "tools": [
-                {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.input_schema,
-                }
-                for tool in self.tools.model_tools(converted_messages)
-            ],
-        }
-        request_body["max_tokens"] = request_output_tokens(self.runtime, model)
-        request_body.update(reasoning_request_fields(self.runtime, model))
-        self._fit_output_to_context(request_body, model)
-        if self.runtime.get("promptCaching") is True:
-            request_body["cache_control"] = {"type": "ephemeral"}
-
-        return urllib.request.Request(
-            url=messages_url(self.runtime),
-            data=json.dumps(request_body).encode("utf-8"),
-            headers={
-                "content-type": "application/json",
-                "anthropic-version": "2023-06-01",
-                **auth_headers(self.runtime),
-            },
-            method="POST",
+        return build_request(
+            self.runtime, self.tools, model, system_message, converted_messages, self._fit_output_to_context
         )
 
     def _build_stream_request(
         self, model: str, system_message: str, converted_messages: list[dict[str, Any]]
     ) -> urllib.request.Request:
-        """Build the streaming variant of the messages request.
-
-        The only difference from ``_build_request`` is the ``"stream": True``
-        flag in the body - everything else (auth, tools, max_tokens) is
-        identical so a stream and a non-stream request remain comparable.
-        """
-        if any(
-            block.get("type") == "image"
-            for message in converted_messages
-            if isinstance(message["content"], list)
-            for block in message["content"]
-        ):
-            problem = image_input_error(self.runtime, model)
-            if problem:
-                raise ValueError(problem)
-        request_body: dict[str, Any] = {
-            "model": model,
-            "system": system_message,
-            "messages": converted_messages,
-            "stream": True,
-            "tools": [
-                {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.input_schema,
-                }
-                for tool in self.tools.model_tools(converted_messages)
-            ],
-        }
-        request_body["max_tokens"] = request_output_tokens(self.runtime, model)
-        request_body.update(reasoning_request_fields(self.runtime, model))
-        self._fit_output_to_context(request_body, model)
-        if self.runtime.get("promptCaching") is True:
-            request_body["cache_control"] = {"type": "ephemeral"}
-
-        return urllib.request.Request(
-            url=messages_url(self.runtime),
-            data=json.dumps(request_body).encode("utf-8"),
-            headers={
-                "content-type": "application/json",
-                "anthropic-version": "2023-06-01",
-                "accept": "text/event-stream",
-                **auth_headers(self.runtime),
-            },
-            method="POST",
+        return build_request(
+            self.runtime,
+            self.tools,
+            model,
+            system_message,
+            converted_messages,
+            self._fit_output_to_context,
+            stream=True,
         )
 
     def _send(self, request: urllib.request.Request) -> tuple[Any, int]:
@@ -598,16 +230,7 @@ class AnthropicModelAdapter:
                 ),
             ),
         }
-        request = urllib.request.Request(
-            url=messages_url(self.runtime),
-            data=json.dumps(body).encode("utf-8"),
-            headers={
-                "content-type": "application/json",
-                "anthropic-version": "2023-06-01",
-                **auth_headers(self.runtime),
-            },
-            method="POST",
-        )
+        request = messages_request(self.runtime, body)
         data, status = self._send(request)
         if status >= 400 or not isinstance(data, dict):
             raise RuntimeError("Checkpoint request failed")

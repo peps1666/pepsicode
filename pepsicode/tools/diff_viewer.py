@@ -4,6 +4,7 @@ import difflib
 from pathlib import Path
 from typing import Any
 
+from pepsicode.core.file_review import build_unified_diff
 from pepsicode.execution.filesystem import FILES
 from pepsicode.tooling import ToolDefinition, ToolResult
 
@@ -26,20 +27,18 @@ def _colorize_line(line: str) -> str:
         return line
 
 
-def _generate_diff(old_content: str, new_content: str, old_name: str, new_name: str, context_lines: int = 3) -> str:
-    """Generate unified diff between two content strings."""
-    old_lines = old_content.splitlines(keepends=True)
-    new_lines = new_content.splitlines(keepends=True)
-
-    diff = difflib.unified_diff(
-        old_lines,
-        new_lines,
-        fromfile=old_name,
-        tofile=new_name,
-        n=context_lines,
+def _unified_diff(path: str, before: str, after: str, context_lines: int) -> str:
+    old_lines = before.splitlines(keepends=True)
+    new_lines = after.splitlines(keepends=True)
+    # The shared review format uses three context lines and normalizes line endings.
+    # Preserve the viewer's custom context and exact line endings when they differ.
+    if context_lines == 3 and all(
+        line.endswith("\n") and not line.endswith("\r\n") for lines in (old_lines, new_lines) for line in lines
+    ):
+        return build_unified_diff(path, before, after) + "\n"
+    return "".join(
+        difflib.unified_diff(old_lines, new_lines, fromfile=f"a/{path}", tofile=f"b/{path}", n=context_lines)
     )
-
-    return "".join(diff)
 
 
 def _generate_inline_diff(old_content: str, new_content: str, context_lines: int = 3) -> list[dict[str, Any]]:
@@ -209,9 +208,7 @@ def _run(input_data: dict, context) -> ToolResult:
             )
         else:
             # Unified diff (default)
-            old_name = f"a/{file_entry['path']}"
-            new_name = f"b/{file_entry['path']}"
-            diff_text = _generate_diff(old_content, new_content, old_name, new_name, context_lines)
+            diff_text = _unified_diff(file_entry["path"], old_content, new_content, context_lines)
 
             # Count additions and deletions
             for line in diff_text.split("\n"):

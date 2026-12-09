@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from pepsicode.context.context_manager import estimate_tokens
+from pepsicode.context.tokens import estimate_tokens
 from pepsicode.tui.chrome import (
     _cached_terminal_size,
     render_banner,
@@ -20,15 +20,15 @@ def test_token_estimation():
     """Test token estimation performance across multiple rounds."""
     test_cases = [
         ("ASCII", "Hello World " * 100),
-        ("Chinese", "浣犲ソ涓栫晫" * 100),
-        ("Mixed", "Hello 浣犲ソ World 涓栫晫 " * 50),
+        ("Chinese", "你好世界" * 100),
+        ("Mixed", "Hello 你好 World 世界 " * 50),
     ]
 
     results = []
     for round_num in range(1, 6):
         round_results = []
         for name, text in test_cases:
-            t = timeit.timeit(lambda: estimate_tokens(text), number=10000)
+            t = timeit.timeit(lambda text=text: estimate_tokens(text), number=10000)
             ops = 10000 / t
             tokens = estimate_tokens(text)
             round_results.append((name, ops, tokens))
@@ -77,15 +77,15 @@ def test_string_width():
     """Test string display width performance."""
     test_strings = [
         "Hello World",
-        "浣犲ソ涓栫晫",
-        "娣峰悎 mixed 鏂囨湰 text 馃殌",
+        "你好世界",
+        "混合 mixed 文本 text 🚀",
     ]
 
     results = []
     for round_num in range(1, 6):
         round_results = []
         for s in test_strings:
-            t = timeit.timeit(lambda: string_display_width(s), number=100000)
+            t = timeit.timeit(lambda s=s: string_display_width(s), number=100000)
             ops = 100000 / t
             round_results.append((s[:20], ops))
         results.append((round_num, round_results))
@@ -99,7 +99,7 @@ def main():
     print("=" * 80)
 
     # Token estimation test
-    print("\n馃搳 Token Estimation Performance (ops/sec)")
+    print("\nToken Estimation Performance (ops/sec)")
     print("-" * 60)
     token_results = test_token_estimation()
     for round_num, round_results in token_results:
@@ -108,7 +108,7 @@ def main():
             print(f"  {name:12} {ops:12.0f} ops/sec  -> {tokens} tokens")
 
     # Rendering test
-    print("\n\n馃搳 Rendering Performance (ops/sec)")
+    print("\n\nRendering Performance (ops/sec)")
     print("-" * 60)
     render_results = test_rendering()
     for round_num, round_results in render_results:
@@ -117,7 +117,7 @@ def main():
             print(f"  {name:20} {ops:12.0f} ops/sec")
 
     # String width test
-    print("\n\n馃搳 String Display Width Performance (ops/sec)")
+    print("\n\nString Display Width Performance (ops/sec)")
     print("-" * 60)
     width_results = test_string_width()
     for round_num, round_results in width_results:
@@ -139,10 +139,10 @@ def main():
     print(f"Banner Rendering (avg):        {avg_banner_ops:,.0f} ops/sec")
     print(f"Footer Rendering (avg):        {avg_footer_ops:,.0f} ops/sec")
 
-    print("\n鉁?All tests passed!")
-    print(f"鉁?Completed {len(token_results)} rounds of token estimation")
-    print(f"鉁?Completed {len(render_results)} rounds of rendering")
-    print(f"鉁?Completed {len(width_results)} rounds of string width")
+    print("\nAll tests passed!")
+    print(f"Completed {len(token_results)} rounds of token estimation")
+    print(f"Completed {len(render_results)} rounds of rendering")
+    print(f"Completed {len(width_results)} rounds of string width")
 
     # Save results
     output_file = Path(__file__).parent / "stress_test_results.txt"
@@ -162,8 +162,9 @@ def main():
             for name, ops in round_results:
                 f.write(f"    {name}: {ops:,.0f} ops/sec\n")
 
-    print(f"\n馃搫 Results saved to: {output_file}")
+    print(f"\nResults saved to: {output_file}")
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     main()

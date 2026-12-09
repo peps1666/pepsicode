@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from pepsicode.context.tokens import DEFAULT_CONTEXT_WINDOWS
 from pepsicode.llm.providers import commit_provider, provider_runtime
 
 BUDGETS = {"low": 1024, "medium": 4096, "high": 16384}
@@ -42,8 +43,6 @@ def update_context_window(runtime: dict[str, Any], manager: Any) -> None:
         manager.context_window = window
         manager.context_window_is_estimate = capabilities["limitSources"].get("contextWindow") in {"cache", "last-api"}
     else:
-        from pepsicode.context.context_manager import DEFAULT_CONTEXT_WINDOWS
-
         model = runtime["model"]
         manager.context_window = DEFAULT_CONTEXT_WINDOWS.get(model, DEFAULT_CONTEXT_WINDOWS["default"])
         manager.context_window_is_estimate = model not in DEFAULT_CONTEXT_WINDOWS

@@ -46,12 +46,22 @@ def _dib_to_png(data: bytes) -> bytes:
         return ((pixel & mask) >> shift) * 255 // maximum
 
     rows = bytearray()
+    stride = depth // 8
+    standard_masks = masks == (0x00FF0000, 0x0000FF00, 0x000000FF)
     for y in range(abs(height)):
         source_y = y if height < 0 else abs(height) - 1 - y
-        row = memoryview(data)[pixel_offset + source_y * row_size : pixel_offset + (source_y + 1) * row_size]
+        start = pixel_offset + source_y * row_size
+        row = data[start : start + width * stride]
         rows.append(0)
+        if standard_masks:
+            rgb = bytearray(width * 3)
+            rgb[0::3] = row[2::stride]
+            rgb[1::3] = row[1::stride]
+            rgb[2::3] = row[0::stride]
+            rows.extend(rgb)
+            continue
         for x in range(width):
-            pixel = int.from_bytes(row[x * (depth // 8) : (x + 1) * (depth // 8)], "little")
+            pixel = int.from_bytes(row[x * stride : (x + 1) * stride], "little")
             rows.extend(channel(pixel, mask) for mask in masks)
     return (
         b"\x89PNG\r\n\x1a\n"

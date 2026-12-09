@@ -7,63 +7,33 @@ from typing import Any
 
 from pepsicode.execution import process as process_service
 from pepsicode.tooling import ToolDefinition, ToolResult
+from pepsicode.tools._output import truncate_output
 
 # ---------------------------------------------------------------------------
 # Docker Helpers
 # ---------------------------------------------------------------------------
 
 
-def _run_docker_command(args: list[str], timeout: int = 30) -> tuple[bool, str, str]:
-    """Run a docker command and return result."""
-    cmd = ["docker"] + args
-
+def _run_docker(argv: list[str], *, timeout: int, missing: str, cwd: str | None = None) -> tuple[bool, str, str]:
     try:
-        from pepsicode.subprocess_utils import hide_window_kwargs
-
-        result = process_service.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            **hide_window_kwargs(),
-        )
-
-        success = result.returncode == 0
-        return success, result.stdout.strip(), result.stderr.strip()
-
+        result = process_service.run(argv, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+        return result.returncode == 0, result.stdout.strip(), result.stderr.strip()
     except subprocess.TimeoutExpired:
         return False, "", f"Command timed out after {timeout} seconds"
     except FileNotFoundError:
-        return False, "", "Docker is not installed or not in PATH"
-    except Exception as e:
-        return False, "", str(e)
+        return False, "", missing
+    except Exception as error:
+        return False, "", str(error)
+
+
+def _run_docker_command(args: list[str], timeout: int = 30) -> tuple[bool, str, str]:
+    return _run_docker(["docker", *args], timeout=timeout, missing="Docker is not installed or not in PATH")
 
 
 def _run_compose_command(args: list[str], timeout: int = 30, project_dir: str = ".") -> tuple[bool, str, str]:
-    """Run a docker compose command."""
-    cmd = ["docker", "compose"] + args
-
-    try:
-        from pepsicode.subprocess_utils import hide_window_kwargs
-
-        result = process_service.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=project_dir,
-            **hide_window_kwargs(),
-        )
-
-        success = result.returncode == 0
-        return success, result.stdout.strip(), result.stderr.strip()
-
-    except subprocess.TimeoutExpired:
-        return False, "", f"Command timed out after {timeout} seconds"
-    except FileNotFoundError:
-        return False, "", "Docker Compose is not available"
-    except Exception as e:
-        return False, "", str(e)
+    return _run_docker(
+        ["docker", "compose", *args], timeout=timeout, cwd=project_dir, missing="Docker Compose is not available"
+    )
 
 
 def _format_container_list(containers: list[dict[str, Any]]) -> str:
@@ -245,7 +215,7 @@ def _run(input_data: dict, context) -> ToolResult:
             lines.append("")
             if stdout:
                 lines.append("Output:")
-                lines.append(stdout[:3000])
+                lines.append(truncate_output(stdout, 3000))
 
         elif action == "compose_ps":
             # List compose services
@@ -260,7 +230,7 @@ def _run(input_data: dict, context) -> ToolResult:
 
             lines.append(f"📦 Compose Services in {project_dir}")
             lines.append("")
-            lines.append(stdout[:3000])
+            lines.append(truncate_output(stdout, 3000))
 
         elif action == "compose_logs":
             # View compose service logs

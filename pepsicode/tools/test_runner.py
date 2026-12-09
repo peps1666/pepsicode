@@ -10,6 +10,7 @@ from pepsicode.execution import process as process_service
 from pepsicode.execution.filesystem import FILES
 from pepsicode.python_runtime import project_python
 from pepsicode.tooling import ToolDefinition, ToolResult
+from pepsicode.tools._output import truncate_output
 
 # ---------------------------------------------------------------------------
 # Test Discovery
@@ -200,13 +201,10 @@ def _run(input_data: dict, context) -> ToolResult:
     if framework == "auto":
         # Check if pytest is available
         try:
-            from pepsicode.subprocess_utils import hide_window_kwargs
-
             process_service.run(
                 [project_python(context.cwd), "-m", "pytest", "--version"],
                 capture_output=True,
                 timeout=5,
-                **hide_window_kwargs(),
             )
             framework = "pytest"
         except Exception:
@@ -256,15 +254,12 @@ def _run(input_data: dict, context) -> ToolResult:
     ]
 
     try:
-        from pepsicode.subprocess_utils import hide_window_kwargs
-
         result = process_service.run(
             cmd,
             cwd=str(context.cwd),
             capture_output=True,
             text=True,
             timeout=timeout,
-            **hide_window_kwargs(),
         )
 
         output = result.stdout + "\n" + result.stderr
@@ -290,7 +285,7 @@ def _run(input_data: dict, context) -> ToolResult:
 
         # Show failures
         if parsed.get("failed", 0) > 0 or parsed.get("errors", 0) > 0:
-            lines.append("鉂?Failures:")
+            lines.append("❌ Failures:")
 
             if parsed.get("failure_details"):
                 lines.append(parsed["failure_details"][:2000])
@@ -325,15 +320,13 @@ def _run(input_data: dict, context) -> ToolResult:
             lines.append("-" * 60)
             lines.append("")
             lines.append("Full Output:")
-            lines.append(output[:5000])
-            if len(output) > 5000:
-                lines.append("\n... (output truncated)")
+            lines.append(truncate_output(output, 5000, "\n\n... (output truncated)"))
 
     except subprocess.TimeoutExpired:
-        lines.append(f"鉂?Tests timed out after {timeout} seconds")
+        lines.append(f"❌ Tests timed out after {timeout} seconds")
         success = False
     except Exception as e:
-        lines.append(f"鉂?Test execution error: {e}")
+        lines.append(f"❌ Test execution error: {e}")
         success = False
 
     return ToolResult(

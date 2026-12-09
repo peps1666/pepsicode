@@ -201,6 +201,31 @@ def test_startup_resume_rejects_foreign_session_before_entering_raw_mode(termina
     raw.assert_not_called()
 
 
+@pytest.mark.parametrize("provided_context", [False, True])
+def test_tty_startup_reuses_supplied_context_manager(terminal, monkeypatch, provided_context):
+    args, _ = terminal
+    context = object() if provided_context else None
+    initialize = Mock(return_value=None)
+    monkeypatch.setattr(app, "_initialize_screen_state", initialize)
+    runtime = {"model": "test-model"}
+    app.run_tty_app(
+        runtime=runtime,
+        tools=args.tools,
+        model=args.model,
+        messages=args.messages,
+        cwd=args.cwd,
+        permissions=args.permissions,
+        memory=Mock(),
+        context_manager=context,
+    )
+
+    received = initialize.call_args.args[0].context_manager
+    if provided_context:
+        assert received is context
+    else:
+        assert received.model == runtime["model"]
+
+
 def test_finished_turn_autosaves_messages_and_transcript_before_exit(terminal):
     args, state = terminal
     messages = [*args.messages, {"role": "user", "content": "hello"}, {"role": "assistant", "content": "answer"}]
@@ -231,6 +256,39 @@ def test_snapshot_preserves_in_progress_transcript(terminal):
     app._snapshot_session(args, state)
     assert state.autosave.save_if_needed()
     assert load_session(state.session.session_id).transcript_entries[0]["body"] == "partial answer, continued"
+    state.stream_fragments[1] = [" again"]
+    app._snapshot_session(args, state)
+    assert not state.stream_fragments
+    assert state.autosave.save_if_needed()
+    assert load_session(state.session.session_id).transcript_entries[0]["body"] == "partial answer, continued again"
+
+
+def test_stream_fragments_are_flushed_for_progress_and_final_answer(terminal, monkeypatch):
+    args, state = terminal
+
+    def turn(*, on_token, on_progress_message, on_assistant_message, messages, **_):
+        on_token(StreamToken(type="thinking", content="First"))
+        on_token(StreamToken(type="thinking", content=" thought"))
+        on_token(StreamToken(type="text", content="Before"))
+        on_token(StreamToken(type="text", content=" the tool"))
+        on_progress_message("Before the tool")
+        on_token(StreamToken(type="text", content="Partial"))
+        on_token(StreamToken(type="text", content=" answer"))
+        on_assistant_message("Final answer")
+        return [*messages, {"role": "assistant", "content": "Final answer"}]
+
+    monkeypatch.setattr(app, "run_verified_turn", turn)
+    app._handle_input(args, state, lambda: None, "start")
+    state.agent_thread.join(3)
+
+    assert not state.agent_thread.is_alive()
+    assert not state.stream_fragments
+    assert [(entry.kind, entry.body) for entry in state.transcript[-3:]] == [
+        ("thinking", "First thought"),
+        ("progress", "Before the tool"),
+        ("assistant", "Final answer"),
+    ]
+    assert state.transcript[-3].status is None
 
 
 def test_ctrl_c_stops_stream_without_exiting_and_allows_next_turn(terminal):

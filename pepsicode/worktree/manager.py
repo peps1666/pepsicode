@@ -6,6 +6,7 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
+from pepsicode.core.git_meta import read_git_head
 from pepsicode.execution import process as process_service
 from pepsicode.execution.filesystem import FILES
 from pepsicode.worktree.changes import count_worktree_changes
@@ -79,51 +80,7 @@ class WorktreeManager:
         checks (e.g. during stale cleanup).  Returns None if the worktree
         directory or its git metadata is missing/corrupt.
         """
-        wt = Path(wt_path)
-        git_file = wt / ".git"
-        if not git_file.exists():
-            return None
-
-        try:
-            content = git_file.read_text(encoding="utf-8").strip()
-            if not content.startswith("gitdir:"):
-                return None
-            gitdir = Path(content.split(":", 1)[1].strip())
-            if not gitdir.is_absolute():
-                gitdir = (wt / gitdir).resolve()
-
-            commondir_file = gitdir / "commondir"
-            if commondir_file.exists():
-                commondir_rel = commondir_file.read_text(encoding="utf-8").strip()
-                commondir = (gitdir / commondir_rel).resolve()
-            else:
-                commondir = gitdir
-
-            head_file = gitdir / "HEAD"
-            if not head_file.exists():
-                return None
-            head_content = head_file.read_text(encoding="utf-8").strip()
-
-            if head_content.startswith("ref:"):
-                ref_path = head_content.split(":", 1)[1].strip()
-                ref_file = gitdir / ref_path
-                if not ref_file.exists():
-                    ref_file = commondir / ref_path
-                if ref_file.exists():
-                    return ref_file.read_text(encoding="utf-8").strip()
-                # ref 不存在则可能在 packed-refs 里
-                packed_refs = commondir / "packed-refs"
-                if packed_refs.exists():
-                    for line in packed_refs.read_text(encoding="utf-8").splitlines():
-                        if line.strip() and not line.startswith("#"):
-                            parts = line.split()
-                            if len(parts) == 2 and parts[1] == ref_path:
-                                return parts[0]
-                return None
-            # detached HEAD:直接是 SHA
-            return head_content
-        except OSError:
-            return None
+        return read_git_head(wt_path, worktree_only=True)
 
     # ------------------------------------------------------------------
     # 创建 worktree

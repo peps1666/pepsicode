@@ -4,10 +4,10 @@ import json
 import logging
 import math
 import os
-import tempfile
 from pathlib import Path
 from typing import Any
 
+from pepsicode.atomic_io import atomic_write_json
 from pepsicode.llm.providers import configure_providers
 
 PEPSI_CODE_DIR = Path.home() / ".pepsi-code"
@@ -110,17 +110,7 @@ def save_mini_code_settings(updates: dict[str, Any]) -> None:
     existing = read_settings_file(PEPSI_CODE_SETTINGS_PATH)
     next_settings = merge_settings(existing, updates)
     # Setup may save credentials: a failed write must not truncate the existing configuration.
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=PEPSI_CODE_SETTINGS_PATH.parent, delete=False
-        ) as handle:
-            temporary = Path(handle.name)
-            handle.write(json.dumps(next_settings, indent=2) + "\n")
-        os.replace(temporary, PEPSI_CODE_SETTINGS_PATH)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    atomic_write_json(PEPSI_CODE_SETTINGS_PATH, next_settings, ensure_ascii=True)
 
 
 def validate_service_settings(raw: Any) -> dict[str, Any]:
@@ -169,6 +159,96 @@ def validate_service_settings(raw: Any) -> dict[str, Any]:
             entry["tokenEnv"] = token_env
         connectors[name] = entry
     return {"port": port, "connectors": connectors}
+
+
+def validate_orchestration_settings(orchestration: Any, request_limit: int) -> dict[str, Any]:
+    """Validate the orchestration settings and fill in runtime defaults."""
+    if not isinstance(orchestration, dict) or type(orchestration.get("enabled", False)) is not bool:
+        raise ValueError("orchestration.enabled must be a boolean")
+    execution_mode = orchestration.get("executionMode", "interactive")
+    if execution_mode not in {"interactive", "service"}:
+        raise ValueError("orchestration.executionMode must be interactive or service")
+    worker_isolation = orchestration.get("workerIsolation", "shared")
+    if worker_isolation not in ("shared", "workspace", "hardened"):
+        raise ValueError("orchestration.workerIsolation must be shared, workspace, or hardened")
+    max_repair_attempts = orchestration.get("maxRepairAttempts", 2)
+    if type(max_repair_attempts) is not int or not 0 <= max_repair_attempts <= 5:
+        raise ValueError("orchestration.maxRepairAttempts must be an integer between 0 and 5")
+
+    def _positive_orchestration_int(name, default):
+        value = orchestration.get(name, default)
+        if type(value) is not int or value < 1:
+            raise ValueError(f"orchestration.{name} must be a positive integer")
+        return value
+
+    def _non_negative_orchestration_int(name, default):
+        value = orchestration.get(name, default)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"orchestration.{name} must be a non-negative integer")
+        return value
+
+    def _orchestration_milliseconds(name, default):
+        value = orchestration.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"orchestration.{name} must be a non-negative finite number of milliseconds")
+        return value
+
+    max_concurrent_workers = _positive_orchestration_int("maxConcurrentWorkers", 3)
+    max_total_active_workers = (
+        _positive_orchestration_int("maxTotalActiveWorkers", max_concurrent_workers)
+        if "maxTotalActiveWorkers" in orchestration and orchestration.get("maxTotalActiveWorkers") is not None
+        else None
+    )
+    max_queued_work_items = _positive_orchestration_int("maxQueuedWorkItems", 32)
+    max_active_work_items = _positive_orchestration_int("maxActiveWorkItemsPerRun", 32)
+    max_auto_retries = _non_negative_orchestration_int("maxAutoRetries", 1)
+    max_coordinator_activations = _positive_orchestration_int("maxCoordinatorActivations", 20)
+    event_batch_limit = _positive_orchestration_int("eventBatchLimit", 8)
+    event_context_chars = _positive_orchestration_int("eventContextChars", 12_000)
+    event_debounce_ms = _orchestration_milliseconds("eventDebounceMs", 250)
+    event_max_delay_ms = _orchestration_milliseconds("eventMaxDelayMs", 1000)
+    if event_max_delay_ms < event_debounce_ms:
+        raise ValueError("orchestration.eventMaxDelayMs must be >= orchestration.eventDebounceMs")
+    coordinator_reserve_requests = _non_negative_orchestration_int("coordinatorReserveRequests", 2)
+    environment_retention_seconds = (
+        _non_negative_orchestration_int("environmentRetentionSeconds", 3600)
+        if "environmentRetentionSeconds" in orchestration
+        and orchestration.get("environmentRetentionSeconds") is not None
+        else None
+    )
+    worker_timeout_seconds = orchestration.get("workerTimeoutSeconds", 300)
+    if (
+        isinstance(worker_timeout_seconds, bool)
+        or not isinstance(worker_timeout_seconds, (int, float))
+        or not math.isfinite(worker_timeout_seconds)
+        or worker_timeout_seconds <= 0
+    ):
+        raise ValueError("orchestration.workerTimeoutSeconds must be a positive finite duration in seconds")
+    if orchestration.get("enabled", False) and coordinator_reserve_requests >= request_limit:
+        raise ValueError("orchestration.coordinatorReserveRequests must be less than modelRequestLimit")
+    return {
+        "enabled": orchestration.get("enabled", False),
+        "executionMode": execution_mode,
+        "workerIsolation": worker_isolation,
+        "maxRepairAttempts": max_repair_attempts,
+        "maxConcurrentWorkers": max_concurrent_workers,
+        "maxQueuedWorkItems": max_queued_work_items,
+        "maxActiveWorkItemsPerRun": max_active_work_items,
+        "maxAutoRetries": max_auto_retries,
+        "maxCoordinatorActivations": max_coordinator_activations,
+        "eventBatchLimit": event_batch_limit,
+        "eventContextChars": event_context_chars,
+        "eventDebounceMs": event_debounce_ms,
+        "eventMaxDelayMs": event_max_delay_ms,
+        "coordinatorReserveRequests": coordinator_reserve_requests,
+        "workerTimeoutSeconds": worker_timeout_seconds,
+        **({"maxTotalActiveWorkers": max_total_active_workers} if max_total_active_workers is not None else {}),
+        **(
+            {"environmentRetentionSeconds": environment_retention_seconds}
+            if environment_retention_seconds is not None
+            else {}
+        ),
+    }
 
 
 def load_runtime_config(cwd: str | Path | None = None) -> dict[str, Any]:
@@ -252,70 +332,7 @@ def load_runtime_config(cwd: str | Path | None = None) -> dict[str, Any]:
     sandbox_mode = effective.get("processSandboxMode", "danger-full-access")
     if sandbox_mode not in {"danger-full-access", "workspace-write", "read-only"}:
         raise ValueError("processSandboxMode must be danger-full-access, workspace-write, or read-only")
-    orchestration = effective.get("orchestration", {})
-    if not isinstance(orchestration, dict) or type(orchestration.get("enabled", False)) is not bool:
-        raise ValueError("orchestration.enabled must be a boolean")
-    execution_mode = orchestration.get("executionMode", "interactive")
-    if execution_mode not in {"interactive", "service"}:
-        raise ValueError("orchestration.executionMode must be interactive or service")
-    worker_isolation = orchestration.get("workerIsolation", "shared")
-    if worker_isolation not in ("shared", "workspace", "hardened"):
-        raise ValueError("orchestration.workerIsolation must be shared, workspace, or hardened")
-    max_repair_attempts = orchestration.get("maxRepairAttempts", 2)
-    if type(max_repair_attempts) is not int or not 0 <= max_repair_attempts <= 5:
-        raise ValueError("orchestration.maxRepairAttempts must be an integer between 0 and 5")
-
-    def _positive_orchestration_int(name, default):
-        value = orchestration.get(name, default)
-        if type(value) is not int or value < 1:
-            raise ValueError(f"orchestration.{name} must be a positive integer")
-        return value
-
-    def _non_negative_orchestration_int(name, default):
-        value = orchestration.get(name, default)
-        if type(value) is not int or value < 0:
-            raise ValueError(f"orchestration.{name} must be a non-negative integer")
-        return value
-
-    def _orchestration_milliseconds(name, default):
-        value = orchestration.get(name, default)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-            raise ValueError(f"orchestration.{name} must be a non-negative finite number of milliseconds")
-        return value
-
-    max_concurrent_workers = _positive_orchestration_int("maxConcurrentWorkers", 3)
-    max_total_active_workers = (
-        _positive_orchestration_int("maxTotalActiveWorkers", max_concurrent_workers)
-        if "maxTotalActiveWorkers" in orchestration and orchestration.get("maxTotalActiveWorkers") is not None
-        else None
-    )
-    max_queued_work_items = _positive_orchestration_int("maxQueuedWorkItems", 32)
-    max_active_work_items = _positive_orchestration_int("maxActiveWorkItemsPerRun", 32)
-    max_auto_retries = _non_negative_orchestration_int("maxAutoRetries", 1)
-    max_coordinator_activations = _positive_orchestration_int("maxCoordinatorActivations", 20)
-    event_batch_limit = _positive_orchestration_int("eventBatchLimit", 8)
-    event_context_chars = _positive_orchestration_int("eventContextChars", 12_000)
-    event_debounce_ms = _orchestration_milliseconds("eventDebounceMs", 250)
-    event_max_delay_ms = _orchestration_milliseconds("eventMaxDelayMs", 1000)
-    if event_max_delay_ms < event_debounce_ms:
-        raise ValueError("orchestration.eventMaxDelayMs must be >= orchestration.eventDebounceMs")
-    coordinator_reserve_requests = _non_negative_orchestration_int("coordinatorReserveRequests", 2)
-    environment_retention_seconds = (
-        _non_negative_orchestration_int("environmentRetentionSeconds", 3600)
-        if "environmentRetentionSeconds" in orchestration
-        and orchestration.get("environmentRetentionSeconds") is not None
-        else None
-    )
-    worker_timeout_seconds = orchestration.get("workerTimeoutSeconds", 300)
-    if (
-        isinstance(worker_timeout_seconds, bool)
-        or not isinstance(worker_timeout_seconds, (int, float))
-        or not math.isfinite(worker_timeout_seconds)
-        or worker_timeout_seconds <= 0
-    ):
-        raise ValueError("orchestration.workerTimeoutSeconds must be a positive finite duration in seconds")
-    if orchestration.get("enabled", False) and coordinator_reserve_requests >= request_limit:
-        raise ValueError("orchestration.coordinatorReserveRequests must be less than modelRequestLimit")
+    orchestration = validate_orchestration_settings(effective.get("orchestration", {}), request_limit)
     service = validate_service_settings(effective.get("service", {}))
 
     runtime = {
@@ -339,29 +356,7 @@ def load_runtime_config(cwd: str | Path | None = None) -> dict[str, Any]:
         "mcpServers": effective.get("mcpServers", {}),
         "budgetLimitUsd": budget_limit_usd,
         "modelRequestLimit": request_limit,
-        "orchestration": {
-            "enabled": orchestration.get("enabled", False),
-            "executionMode": execution_mode,
-            "workerIsolation": worker_isolation,
-            "maxRepairAttempts": max_repair_attempts,
-            "maxConcurrentWorkers": max_concurrent_workers,
-            "maxQueuedWorkItems": max_queued_work_items,
-            "maxActiveWorkItemsPerRun": max_active_work_items,
-            "maxAutoRetries": max_auto_retries,
-            "maxCoordinatorActivations": max_coordinator_activations,
-            "eventBatchLimit": event_batch_limit,
-            "eventContextChars": event_context_chars,
-            "eventDebounceMs": event_debounce_ms,
-            "eventMaxDelayMs": event_max_delay_ms,
-            "coordinatorReserveRequests": coordinator_reserve_requests,
-            "workerTimeoutSeconds": worker_timeout_seconds,
-            **({"maxTotalActiveWorkers": max_total_active_workers} if max_total_active_workers is not None else {}),
-            **(
-                {"environmentRetentionSeconds": environment_retention_seconds}
-                if environment_retention_seconds is not None
-                else {}
-            ),
-        },
+        "orchestration": orchestration,
         "service": service,
         **({"subagentRequestLimit": subagent_request_limit} if subagent_request_limit is not None else {}),
         "repeatToolThresholds": effective.get("repeatToolThresholds", [3, 5, 8]),
@@ -406,7 +401,7 @@ def load_scoped_mcp_servers(scope: str, cwd: str | Path | None = None) -> dict[s
 def save_scoped_mcp_servers(scope: str, servers: dict[str, Any], cwd: str | Path | None = None) -> None:
     target = get_mcp_config_path(scope, cwd)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps({"mcpServers": servers}, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(target, {"mcpServers": servers}, ensure_ascii=True)
 
 
 # MCP Token 存储（用于 HTTP 传输的 Bearer Token 认证）
@@ -427,7 +422,7 @@ def read_mcp_tokens() -> dict[str, str]:
 def save_mcp_tokens(tokens: dict[str, str]) -> None:
     """保存 MCP 服务器的 Bearer Token 存储。"""
     PEPSI_CODE_MCP_TOKENS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    PEPSI_CODE_MCP_TOKENS_PATH.write_text(json.dumps(tokens, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(PEPSI_CODE_MCP_TOKENS_PATH, tokens, ensure_ascii=True)
 
 
 def validate_config(cwd: str | Path | None = None) -> tuple[bool, list[str]]:

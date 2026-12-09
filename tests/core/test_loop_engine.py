@@ -4,14 +4,13 @@ import pytest
 
 from pepsicode.core.loop_engine import (
     LoopResult,
-    TestRunnerVerifier,
+    Task,
+    TaskStatus,
     VerificationResult,
     run_loop,
 )
-from pepsicode.core.task_tracker import Task, TaskStatus
 from pepsicode.llm.cost_tracker import BudgetExceededError, CostTracker
 from pepsicode.tooling import ToolRegistry
-from pepsicode.tools.test_runner import test_runner_tool
 from pepsicode.types import AgentStep, ChatMessage, ModelAdapter
 
 # ---------------------------------------------------------------------------
@@ -215,51 +214,6 @@ def test_run_loop_budget_exceeded_raises() -> None:
             cost_tracker=tracker,
             cost_limit_usd=tracker.total_cost_usd / 2,  # cap below current spend
         )
-
-
-# ---------------------------------------------------------------------------
-# TestRunnerVerifier
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.slow
-def test_test_runner_verifier_no_tests_is_unverified(tmp_path) -> None:
-    registry = ToolRegistry([test_runner_tool])
-    verifier = TestRunnerVerifier(path=".")
-
-    result = verifier.verify(
-        messages=[],
-        tools=registry,
-        cwd=str(tmp_path),
-        permissions=None,
-    )
-
-    assert result.ok is False
-    assert result.status == "not_run"
-    assert "no tests" in result.reason
-
-
-@pytest.mark.slow
-def test_test_runner_verifier_failing_tests_fails(tmp_path) -> None:
-    (tmp_path / "test_fail.py").write_text(
-        "import unittest\n"
-        "class _FailingTest(unittest.TestCase):\n"
-        "    def test_boom(self):\n"
-        "        self.fail('intentional failure')\n",
-        encoding="utf-8",
-    )
-    registry = ToolRegistry([test_runner_tool])
-    verifier = TestRunnerVerifier(path=".")
-
-    result = verifier.verify(
-        messages=[],
-        tools=registry,
-        cwd=str(tmp_path),
-        permissions=None,
-    )
-
-    assert result.ok is False
-    assert result.reason == "tests failed"
 
 
 # ---------------------------------------------------------------------------

@@ -1,51 +1,356 @@
-"""TUI input events, modal navigation and text selection."""
+"""Dispatch terminal input to the active modal or normal editor."""
 
 from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from concurrent.futures import Future
+from functools import partial
 from typing import Any
 
-from pepsicode.agents.status import format_trace_view, session_trace_view
+from pepsicode.cli.model_commands import update_session_model_settings
+from pepsicode.context.context_manager import ContextManager
 from pepsicode.core.input_queue import InputMode
-from pepsicode.core.session import delete_session
-from pepsicode.tui.chrome import strip_ansi
+from pepsicode.core.session import SessionMetadata, delete_session, list_sessions, load_session
+from pepsicode.core.verification import restore_verification_state, snapshot_verification_state
+from pepsicode.hooks import HookEvent
+from pepsicode.llm.anthropic_adapter import AnthropicModelAdapter
+from pepsicode.llm.mock_model import MockModelAdapter
+from pepsicode.llm.model_discovery import refresh_model_catalog
+from pepsicode.llm.model_settings import apply_model_settings, update_context_window
+from pepsicode.llm.provider_setup import probe_provider_setup, save_provider_setup
+from pepsicode.llm.providers import provider_runtime
+from pepsicode.runtime_bootstrap import RuntimeFactories, swap_provider_runtime
+from pepsicode.tui.chrome import get_permission_prompt_max_scroll_offset
 from pepsicode.tui.image_input import pasted_image_path
 from pepsicode.tui.input import line_edge_offset, move_cursor_vertical
-from pepsicode.tui.input_dispatch import _enqueue_tty_input, _paste_clipboard_image
-from pepsicode.tui.input_parser import KeyEvent, MouseEvent, ParsedInputEvent, PasteEvent, TextEvent, WheelEvent
-from pepsicode.tui.rendering import (
-    _scrollbar_offset_from_y,
-    _stream_window_rows,
-    _toggle_activity_group,
-    _toggle_latest_activity_group,
+from pepsicode.tui.input_parser import KeyEvent, ParsedInputEvent, PasteEvent, TextEvent, WheelEvent
+from pepsicode.tui.provider_wizard import create_provider_wizard, wizard_event
+from pepsicode.tui.settings_picker import create_permissions_picker, create_settings_picker
+
+from .commands import _enqueue_tty_input, _get_visible_commands, _paste_clipboard_image, _toggle_sidebar
+from .selection import (
+    _handle_selection_event,
+    _jump_transcript_to_edge,
+    _scroll_transcript_by,
+    _sync_transcript_selection_after_scroll,
 )
-from pepsicode.tui.screen import Selection, slice_columns
-from pepsicode.tui.settings_events import _handle_provider_wizard_event, _handle_settings_picker_event
-from pepsicode.tui.state_helpers import (
+from .state import (
     ScreenState,
     TtyAppArgs,
-    _get_visible_commands,
-    _history_down,
-    _history_up,
-    _push_transcript_entry,
-    _resume_session_by_id,
-    _session_rows_for_picker,
-    _toggle_sidebar,
+    _complete_input_write,
+    _drain_tty_hook_notifications,
+    _emit_tty_hook,
+    _queue_ui_write,
+    _sync_model_settings_state,
 )
-from pepsicode.tui.transcript_state import (
-    _jump_transcript_to_edge,
-    _move_pending_approval_selection,
-    _scroll_pending_approval_by,
-    _scroll_transcript_by,
-    _toggle_pending_approval_expand,
-)
+from .stream_renderer import _toggle_latest_activity_group
+from .turn_runner import _restore_returned_inputs
+
+
+def _open_settings_picker(
+    args: TtyAppArgs,
+    state: ScreenState,
+    kind: str,
+    *,
+    notice: str = "",
+    return_input: str = "",
+    provider: str | None = None,
+) -> None:
+    from . import app
+
+    if kind == "permissions":
+        state.settings_picker = create_permissions_picker(args.permissions.access_mode.value)
+        state.input = ""
+        state.cursor_offset = 0
+        return
+    if kind != "provider" and (not args.runtime or isinstance(args.model, MockModelAdapter)):
+        app._push_transcript_entry(
+            state, kind="assistant", status="error", body="Mock 模式下无法选择模型或思考强度，请先配置 API。"
+        )
+        return
+    try:
+        candidate = provider_runtime(args.runtime or {"model": "mock"}, provider)
+        if kind != "provider":
+            refresh_model_catalog(candidate)
+            if candidate is args.runtime:
+                update_context_window(candidate, args.context_manager)
+        state.settings_picker = create_settings_picker(candidate, kind, notice=notice, return_input=return_input)
+    except ValueError as error:
+        app._push_transcript_entry(state, kind="assistant", status="error", body=str(error))
+        return
+    state.input = ""
+    state.cursor_offset = 0
+
+
+def _handle_settings_picker_event(
+    args: TtyAppArgs, state: ScreenState, event: ParsedInputEvent, rerender: Callable[[], None]
+) -> None:
+    from . import app
+
+    picker = state.settings_picker
+    if picker is None:
+        return
+    if picker.kind == "permissions":
+        if isinstance(event, KeyEvent):
+            if event.name == "escape":
+                state.settings_picker = None
+            elif event.name in {"up", "down"}:
+                picker.selected = (picker.selected + (-1 if event.name == "up" else 1)) % len(picker.options)
+            elif event.name == "return":
+                option = picker.options[picker.selected]
+                if option.value == "__workspace_default__":
+                    state.settings_picker = None
+                    app._handle_input(args, state, rerender, "/permissions default")
+                    rerender()
+                    return
+                try:
+                    args.permissions.set_access_mode(option.value)
+                    if state.session:
+                        state.session.access_mode = option.value
+                        state.session.permission_mode = args.permissions.mode.value
+                        state.session.plan_file_path = args.permissions.plan_file_path
+                        if state.autosave:
+                            state.autosave.mark_dirty()
+                            _queue_ui_write(state, app.save_session, state.session)
+                except (ValueError, OSError) as error:
+                    picker.error = str(error)
+                else:
+                    app._push_transcript_entry(state, kind="assistant", body=f"权限模式：{option.label} √")
+                    state.settings_picker = None
+        rerender()
+        return
+    if isinstance(event, TextEvent) and not event.ctrl and event.text.lower() == "r":
+        candidate = provider_runtime(args.runtime or {"model": "mock"}, picker.provider)
+        if picker.kind != "provider":
+            refresh_model_catalog(candidate, force=True)
+            if candidate is args.runtime:
+                update_context_window(candidate, args.context_manager)
+        updated = create_settings_picker(candidate, picker.kind, return_input=picker.return_input)
+        updated.persist = picker.persist
+        state.settings_picker = updated
+        rerender()
+        return
+    if isinstance(event, TextEvent) and not event.ctrl and event.text.lower() == "s":
+        picker.persist = not picker.persist
+    elif isinstance(event, KeyEvent):
+        if event.name == "escape":
+            state.input = picker.return_input
+            state.cursor_offset = len(state.input)
+            state.settings_picker = None
+        elif event.name in {"up", "down"} and picker.options:
+            picker.selected = (picker.selected + (-1 if event.name == "up" else 1)) % len(picker.options)
+        elif event.name == "return" and picker.options:
+            option = picker.options[picker.selected]
+            if picker.kind == "provider":
+                if option.value == "__add__":
+                    state.settings_picker = None
+                    state.provider_wizard = create_provider_wizard("custom")
+                    rerender()
+                    return
+                try:
+                    candidate = provider_runtime(args.runtime or {"model": "mock"}, option.value)
+                    refresh_model_catalog(candidate)
+                    updated = create_settings_picker(candidate, "model", return_input=picker.return_input)
+                    updated.persist = picker.persist
+                    state.settings_picker = updated
+                except ValueError:
+                    state.settings_picker = None
+                    state.provider_wizard = create_provider_wizard(option.value)
+                rerender()
+                return
+            model = option.value if picker.kind == "model" else args.runtime["model"]
+            effort = (
+                option.value
+                if picker.kind == "effort"
+                else (
+                    args.runtime.get("reasoningEffort", "default")
+                    if model == args.runtime["model"] and picker.provider == args.runtime.get("provider")
+                    else "default"
+                )
+            )
+            try:
+                args.permissions.ensure_local_command_allowed(f"/{picker.kind} {option.value}")
+                update_session_model_settings(
+                    runtime=args.runtime,
+                    model_adapter=args.model,
+                    model=model,
+                    effort=effort,
+                    persist=picker.persist,
+                    messages=args.messages,
+                    context_manager=args.context_manager,
+                    provider=picker.provider,
+                )
+            except (ValueError, OSError, RuntimeError) as error:
+                picker.error = str(error)
+            else:
+                state.latest_usage = None
+                _sync_model_settings_state(args, state)
+                label = f"模型：{model}" if picker.kind == "model" else f"思考强度：{option.label}（{option.value}）"
+                scope = "已保存为新会话默认设置。" if picker.persist else "仅用于当前会话。"
+                app._push_transcript_entry(state, kind="assistant", body=f"{label}。下一轮生效，{scope}")
+                state.input = picker.return_input
+                state.cursor_offset = len(state.input)
+                state.settings_picker = None
+    rerender()
+
+
+def _handle_provider_wizard_event(
+    args: TtyAppArgs, state: ScreenState, event: ParsedInputEvent, rerender: Callable[[], None]
+) -> None:
+    from . import app
+
+    wizard = state.provider_wizard
+    action = wizard_event(wizard, event)
+    if action == "cancel":
+        state.provider_wizard = None
+    elif action in {"probe", "save"}:
+        try:
+            args.permissions.ensure_local_command_allowed("/provider add")
+            if action == "probe":
+                wizard.candidate = probe_provider_setup(wizard.draft)
+                wizard.move(5)
+            else:
+                if state.is_busy:
+                    raise ValueError("请等待当前对话结束后再保存")
+                swap_provider_runtime(
+                    args,
+                    wizard.draft,
+                    wizard.candidate,
+                    factories=RuntimeFactories(
+                        make_tools=app.create_default_tool_registry,
+                        make_model=AnthropicModelAdapter,
+                        make_context=ContextManager,
+                    ),
+                    mock_model_type=MockModelAdapter,
+                    save_setup=save_provider_setup,
+                    snapshot_verification=snapshot_verification_state,
+                    restore_verification=restore_verification_state,
+                    apply_settings=apply_model_settings,
+                )
+                runtime = args.runtime
+                _sync_model_settings_state(args, state)
+                app._push_transcript_entry(
+                    state, kind="assistant", body=f"已保存并启用 {runtime['providerName']}，模型：{runtime['model']}。"
+                )
+                wizard.draft.clear()
+                wizard.candidate = None
+                wizard.text, wizard.cursor = "", 0
+                state.provider_wizard = None
+        except (ValueError, OSError, RuntimeError) as error:
+            wizard.error = str(error)
+    rerender()
+
+
+def _session_rows_for_picker(cwd: str) -> list[SessionMetadata]:
+    return list_sessions(workspace=cwd)
+
+
+def _open_resume_picker(args: TtyAppArgs, state: ScreenState) -> None:
+    from . import app
+
+    sessions = _session_rows_for_picker(args.cwd)
+    if not sessions:
+        state.status = "No saved sessions found."
+        app._push_transcript_entry(state, kind="assistant", body="No saved sessions found.")
+        return
+    state.resume_picker_sessions = sessions
+    state.resume_picker_index = 0
+    state.input = ""
+    state.cursor_offset = 0
+    state.status = "Select a session to resume"
+
+
+def _resume_session_by_id(args: TtyAppArgs, state: ScreenState, session_id: str) -> bool:
+    from . import app
+
+    session = load_session(session_id)
+    if not session:
+        state.status = f"Session '{session_id}' not found."
+        app._push_transcript_entry(state, kind="assistant", body=f"Session '{session_id}' not found.")
+        return False
+    try:
+        app._restore_session_into_state(args, state, session)
+    except ValueError as error:
+        state.status = str(error)
+        app._push_transcript_entry(state, kind="assistant", body=str(error))
+        return False
+    app._push_transcript_entry(
+        state,
+        kind="assistant",
+        body=f"Session {session.session_id[:8]} resumed ({len(session.messages)} messages loaded).",
+    )
+    _emit_tty_hook(
+        args,
+        HookEvent.SESSION_RESUME,
+        data={"session_id": session.session_id, "message_count": len(session.messages)},
+    )
+    _drain_tty_hook_notifications(args, state)
+    return True
+
+
+def _scroll_pending_approval_by(state: ScreenState, delta: int) -> bool:
+    pending = state.pending_approval
+    if not pending or (not pending.details_expanded and pending.request.get("kind") not in {"command", "plan"}):
+        return False
+    max_offset = get_permission_prompt_max_scroll_offset(pending.request, expanded=True)
+    next_offset = max(0, min(max_offset, pending.details_scroll_offset + delta))
+    if next_offset == pending.details_scroll_offset:
+        return False
+    pending.details_scroll_offset = next_offset
+    return True
+
+
+def _toggle_pending_approval_expand(state: ScreenState) -> bool:
+    pending = state.pending_approval
+    if not pending or not pending.request.get("details") or pending.request.get("kind") in {"command", "plan"}:
+        return False
+    pending.details_expanded = not pending.details_expanded
+    pending.details_scroll_offset = 0
+    return True
+
+
+def _move_pending_approval_selection(state: ScreenState, delta: int) -> bool:
+    pending = state.pending_approval
+    if not pending or pending.feedback_mode:
+        return False
+    total = len(pending.request.get("choices", []))
+    if total <= 0:
+        return False
+    pending.selected_choice_index = (pending.selected_choice_index + delta + total) % total
+    return True
+
+
+def _history_up(state: ScreenState) -> bool:
+    if not state.history or state.history_index <= 0:
+        return False
+    if state.history_index == len(state.history):
+        state.history_draft = state.input
+    state.history_index -= 1
+    state.input = state.history[state.history_index] if state.history_index < len(state.history) else ""
+    state.cursor_offset = len(state.input)
+    state.composer_scroll_row = 0
+    return True
+
+
+def _history_down(state: ScreenState) -> bool:
+    if state.history_index >= len(state.history):
+        return False
+    state.history_index += 1
+    state.input = (
+        state.history_draft
+        if state.history_index == len(state.history)
+        else (state.history[state.history_index] if state.history_index < len(state.history) else "")
+    )
+    state.cursor_offset = len(state.input)
+    state.composer_scroll_row = 0
+    return True
 
 
 def _handle_command_picker_event(
     args: TtyAppArgs, state: ScreenState, event: ParsedInputEvent, rerender: Callable[[], None]
 ) -> None:
-    from pepsicode.tui import app
+    from . import app
 
     picker = state.command_picker
     if picker is None:
@@ -97,7 +402,7 @@ def _handle_event(
         approval_event: Threading event for approval synchronization
         approval_result: Dict to store approval decision
     """
-    from pepsicode.tui import app
+    from . import app
 
     is_interrupt = _is_ctrl_c(event)
     if not is_interrupt:
@@ -157,12 +462,7 @@ def _handle_event(
         return
 
     # ---------- Normal mode ----------
-    _handle_normal_mode_event(args, state, event, rerender)
-
-
-# ---------------------------------------------------------------------------
-# Pending approval event handlers
-# ---------------------------------------------------------------------------
+    app._handle_normal_mode_event(args, state, event, rerender)
 
 
 def _handle_resume_picker_event(
@@ -270,10 +570,6 @@ def _handle_pending_approval_key(
     approval_result: dict[str, Any],
 ) -> bool:
     """Handle key events during pending approval. Returns True if handled."""
-    pending = state.pending_approval
-    if pending is None:
-        return False
-
     if event.name == "escape":
         approval_result.clear()
         approval_result["decision"] = "deny_once"
@@ -305,13 +601,7 @@ def _handle_pending_approval_key(
         rerender()
         return True
 
-    # Digit keys for choices
-    choices = pending.request.get("choices", [])
-    for choice in choices:
-        if event.name == choice.get("key"):
-            _select_pending_choice(state, choice, rerender, approval_event, approval_result)
-            return True
-
+    # Printable choice keys are handled by the TextEvent handler.
     return False
 
 
@@ -324,8 +614,6 @@ def _handle_pending_approval_text(
 ) -> bool:
     """Handle text events during pending approval. Returns True if handled."""
     pending = state.pending_approval
-    if pending is None:
-        return False
 
     if event.text == "v" and _toggle_pending_approval_expand(state):
         rerender()
@@ -362,8 +650,6 @@ def _confirm_pending_choice(
 ) -> None:
     """Confirm the selected permission choice."""
     pending = state.pending_approval
-    if pending is None:
-        return
     choices = pending.request.get("choices", [])
 
     if choices and 0 <= pending.selected_choice_index < len(choices):
@@ -402,11 +688,6 @@ def _select_pending_choice(
     rerender()
 
 
-# ---------------------------------------------------------------------------
-# Normal mode event handlers
-# ---------------------------------------------------------------------------
-
-
 def _handle_normal_mode_event(
     args: TtyAppArgs,
     state: ScreenState,
@@ -414,6 +695,8 @@ def _handle_normal_mode_event(
     rerender: Callable[[], None],
 ) -> None:
     """Handle input events in normal mode (no pending approval)."""
+    from . import app
+
     if state.provider_wizard is not None:
         _handle_provider_wizard_event(args, state, event, rerender)
         return
@@ -421,7 +704,7 @@ def _handle_normal_mode_event(
         _handle_command_picker_event(args, state, event, rerender)
         return
     if state.settings_picker is not None:
-        _handle_settings_picker_event(args, state, event, rerender)
+        app._handle_settings_picker_event(args, state, event, rerender)
         return
     visible_commands = _get_visible_commands(state.input, getattr(args, "cwd", None))
 
@@ -444,6 +727,8 @@ def _handle_normal_mode_key(
     rerender: Callable[[], None],
 ) -> bool:
     """Handle key events in normal mode. Returns True if handled."""
+    from . import app
+
     if event.ctrl and event.name == "b":
         state.status = _toggle_sidebar(state)
         rerender()
@@ -470,17 +755,22 @@ def _handle_normal_mode_key(
         return True
     # Return -> submit input or select slash command
     if event.name == "return":
-        _handle_normal_mode_return(
+        app._handle_normal_mode_return(
             args, state, visible_commands, rerender, input_mode="follow_up" if event.meta else "steer"
         )
         return True
 
     if event.name == "up" and event.meta and state.pending_inputs:
-        state.input_queue.remove(state.pending_inputs[-1]["id"])
-        if state.returned_inputs:
-            state.input = "\n\n".join([*state.returned_inputs, *([state.input] if state.input else [])])
-            state.returned_inputs = []
-            state.cursor_offset = len(state.input)
+        item_id = state.pending_inputs[-1]["id"]
+
+        def complete(result: Future) -> None:
+            try:
+                result.result()
+            except (ValueError, OSError) as error:
+                state.status = str(error)
+            _restore_returned_inputs(state)
+
+        _complete_input_write(state, partial(state.input_queue.remove, item_id), complete)
         rerender()
         return True
 
@@ -560,7 +850,7 @@ def _handle_normal_mode_return(
     input_mode: InputMode = "steer",
 ) -> None:
     """Handle Return key in normal mode."""
-    from pepsicode.tui import app
+    from . import app
 
     if state.is_busy and state.input.strip().partition(" ")[0] not in {"/agents", "/answer", "/panel"}:
         # Admission can race with worker settlement. A closed queue keeps the
@@ -691,7 +981,7 @@ def _handle_up_arrow(
     rerender: Callable[[], None],
 ) -> None:
     """Handle Up arrow key."""
-    from pepsicode.tui import app
+    from . import app
 
     if visible_commands:
         state.selected_slash_index = (state.selected_slash_index - 1 + len(visible_commands)) % len(visible_commands)
@@ -715,7 +1005,7 @@ def _handle_down_arrow(
     rerender: Callable[[], None],
 ) -> None:
     """Handle Down arrow key."""
-    from pepsicode.tui import app
+    from . import app
 
     if visible_commands:
         state.selected_slash_index = (state.selected_slash_index + 1) % len(visible_commands)
@@ -848,271 +1138,6 @@ def _is_copy_shortcut(event: ParsedInputEvent) -> bool:
         return event.ctrl and event.name in {"c", "insert"}
     if isinstance(event, TextEvent):
         return event.meta and not event.ctrl and event.text.lower() == "c"
-    return False
-
-
-def _selected_text(state: ScreenState) -> str:
-    """Return plain text for the active transcript or screen selection."""
-    sel = state.transcript_selection
-    if sel is not None and not sel.is_empty:
-        lines = state.transcript_rendered_lines
-        if not lines:
-            return ""
-        (start_line, _), (end_line, _) = sel.ordered()
-        picked: list[str] = []
-        for line_idx in range(max(0, start_line), min(end_line, len(lines) - 1) + 1):
-            span = sel.columns_for_row(line_idx)
-            if span is not None:
-                end_col = min(span[1], state.transcript_content_cols) if state.transcript_content_cols > 0 else span[1]
-                picked.append(slice_columns(strip_ansi(lines[line_idx]), span[0], end_col).rstrip())
-        return "\n".join(picked).strip("\n")
-    return state.frame_renderer.selected_text()
-
-
-def _copy_selection(state: ScreenState) -> None:
-    from pepsicode.tui import app
-
-    text = _selected_text(state)
-    if text:
-        app.copy_to_clipboard(text)
-        state.selection_notice = f"Copied {len(text)} chars"
-
-
-def _screen_to_transcript_cell(state: ScreenState, y: int, x: int) -> tuple[int, int] | None:
-    """Map a 0-based screen cell to a ``(transcript_line, col)`` document cell."""
-    if not state.transcript_window_rows or not state.transcript_rendered_lines:
-        return None
-    valid_lines = [idx for idx in state.transcript_window_rows if idx is not None]
-    if not valid_lines:
-        return None
-    max_col = max(0, state.transcript_content_cols - 1)
-    col = max(0, min(x, max_col))
-    rel_y = y - state.transcript_top_row
-    if rel_y < 0:
-        return (valid_lines[0], 0)
-    if rel_y >= len(state.transcript_window_rows):
-        return (valid_lines[-1], max_col)
-    line_idx = state.transcript_window_rows[rel_y]
-    if line_idx is None:
-        return (valid_lines[0], col)
-    return (line_idx, col)
-
-
-def _scroll_transcript_state(args: TtyAppArgs | None, state: ScreenState, delta: int) -> bool:
-    if args is not None:
-        return _scroll_transcript_by(args, state, delta)
-    if state.transcript_view_height <= 0:
-        return False
-    max_offset = max(0, state.transcript_total_lines - state.transcript_view_height)
-    next_offset = max(0, min(max_offset, state.transcript_scroll_offset + delta))
-    if next_offset == state.transcript_scroll_offset:
-        return False
-    state.transcript_scroll_offset = next_offset
-    state.user_scrolled_away = state.transcript_scroll_offset > 0
-    return True
-
-
-def _sync_transcript_selection_after_scroll(state: ScreenState, y: int, x: int) -> None:
-    if state.transcript_selection is None or state.transcript_view_height <= 0:
-        return
-    state.transcript_window_rows = _stream_window_rows(
-        state.transcript_total_lines, state.transcript_scroll_offset, state.transcript_view_height
-    )
-    t_cell = _screen_to_transcript_cell(state, y, x)
-    if t_cell is not None:
-        state.transcript_selection.focus = t_cell
-
-
-def _selection_autoscroll_delta(state: ScreenState, y: int) -> int:
-    if state.transcript_view_height <= 0:
-        return 0
-    top = state.transcript_top_row
-    bottom = top + state.transcript_view_height - 1
-    if y <= top:
-        return 2 if y < top else 1
-    if y >= bottom:
-        return -2 if y > bottom else -1
-    return 0
-
-
-def _tick_selection_autoscroll(args: TtyAppArgs, state: ScreenState, now: float) -> bool:
-    """Continue scrolling the transcript while holding a drag on the top/bottom edge."""
-    if (
-        not state.selection_dragging
-        or state.transcript_selection is None
-        or state.selection_drag_pos is None
-        or state.transcript_view_height <= 0
-    ):
-        return False
-    if now - state.selection_autoscroll_at < 0.06:
-        return False
-    y, x = state.selection_drag_pos
-    delta = _selection_autoscroll_delta(state, y)
-    if not delta:
-        return False
-    if _scroll_transcript_state(args, state, delta):
-        state.selection_autoscroll_at = now
-        _sync_transcript_selection_after_scroll(state, y, x)
-        return True
-    return False
-
-
-def _clear_selection_state(state: ScreenState) -> None:
-    state.frame_renderer.selection = None
-    state.frame_renderer.row_highlights = None
-    state.transcript_selection = None
-    state.selection_dragging = False
-    state.selection_drag_pos = None
-    state.selection_notice = None
-
-
-def _handle_scrollbar_mouse_event(state: ScreenState, event: MouseEvent, rerender: Callable[[], None]) -> bool:
-    """Handle press/drag/release on the transcript scrollbar. Returns True if consumed."""
-    rect = state.scrollbar_rect
-    if state.scrollbar_dragging:
-        if rect is not None and event.action in ("drag", "release"):
-            _, sb_top, sb_height, _, thumb_height = rect
-            max_offset = max(0, state.transcript_total_lines - state.transcript_view_height)
-            new_offset = _scrollbar_offset_from_y(
-                sb_top, sb_height, thumb_height, state.scrollbar_drag_offset, max_offset, event.y
-            )
-            state.transcript_scroll_offset = new_offset
-            state.user_scrolled_away = new_offset > 0
-        if event.action == "release":
-            state.scrollbar_dragging = False
-        rerender()
-        return True
-
-    if event.action != "press" or rect is None:
-        return False
-    sb_col, sb_top, sb_height, thumb_top, thumb_height = rect
-    hit_col = event.x == sb_col or (state.agent_panel_start_col is None and event.x == sb_col + 1)
-    if not (sb_top <= event.y < sb_top + sb_height and hit_col):
-        return False
-    state.selection_dragging = False
-    state.selection_drag_pos = None
-    rel_y = event.y - sb_top
-    if thumb_top <= rel_y < thumb_top + thumb_height:
-        state.scrollbar_drag_offset = rel_y - thumb_top
-    else:
-        state.scrollbar_drag_offset = thumb_height // 2
-        max_offset = max(0, state.transcript_total_lines - state.transcript_view_height)
-        new_offset = _scrollbar_offset_from_y(
-            sb_top, sb_height, thumb_height, state.scrollbar_drag_offset, max_offset, event.y
-        )
-        state.transcript_scroll_offset = new_offset
-        state.user_scrolled_away = new_offset > 0
-    state.scrollbar_dragging = True
-    rerender()
-    return True
-
-
-def _handle_selection_event(
-    state: ScreenState,
-    event: ParsedInputEvent,
-    rerender: Callable[[], None],
-    args: TtyAppArgs | None = None,
-) -> bool:
-    """Drag to select text (across transcript scroll) and copy via shortcut. Returns True if consumed.
-
-    Mouse capture (needed for wheel scrolling) stops the terminal from
-    selecting text itself, so the app draws the selection and copies it on shortcut.
-    """
-    from pepsicode.tui import app
-
-    renderer = state.frame_renderer
-    if isinstance(event, MouseEvent):
-        if _handle_scrollbar_mouse_event(state, event, rerender):
-            return True
-        cell = (event.y, event.x)
-        if event.action == "press":
-            in_transcript = (
-                bool(state.transcript_window_rows)
-                and state.transcript_top_row <= event.y < state.transcript_top_row + len(state.transcript_window_rows)
-                and 0 <= event.x < state.transcript_content_cols
-            )
-            t_cell = _screen_to_transcript_cell(state, event.y, event.x) if in_transcript else None
-            if t_cell is not None:
-                state.transcript_selection = Selection(anchor=t_cell, focus=t_cell)
-                renderer.selection = None
-            else:
-                state.transcript_selection = None
-                renderer.selection = Selection(anchor=cell, focus=cell)
-            renderer.row_highlights = None
-            state.selection_dragging = True
-            state.selection_drag_pos = None
-            state.selection_notice = None
-        elif state.selection_dragging and state.transcript_selection is not None:
-            if event.action == "drag":
-                state.selection_drag_pos = cell
-                delta = _selection_autoscroll_delta(state, event.y)
-                if delta and _scroll_transcript_state(args, state, delta):
-                    state.selection_autoscroll_at = app.time.monotonic()
-                    _sync_transcript_selection_after_scroll(state, event.y, event.x)
-                else:
-                    t_cell = _screen_to_transcript_cell(state, event.y, event.x)
-                    if t_cell is not None:
-                        state.transcript_selection.focus = t_cell
-            elif event.action == "release":
-                t_cell = _screen_to_transcript_cell(state, event.y, event.x)
-                if t_cell is not None:
-                    state.transcript_selection.focus = t_cell
-                state.selection_dragging = False
-                state.selection_drag_pos = None
-                if state.transcript_selection.is_empty:
-                    state.transcript_selection = None
-                    renderer.row_highlights = None
-                    group_id = state.activity_header_rows.get(event.y)
-                    if group_id is not None:
-                        _toggle_activity_group(state, group_id, event.y)
-        elif state.selection_dragging and renderer.selection is not None:
-            renderer.selection.focus = cell
-            if event.action == "drag":
-                state.selection_drag_pos = cell
-            elif event.action == "release":
-                state.selection_dragging = False
-                state.selection_drag_pos = None
-                if renderer.selection.is_empty:
-                    renderer.selection = None
-                    if state.agent_panel_start_col is not None and event.x >= state.agent_panel_start_col:
-                        action = state.agent_panel_actions.get(event.y)
-                        if action and action[0] == "page":
-                            state.agent_panel_offset = action[1]
-                        elif action and action[0] == "detail" and state.session:
-                            view = session_trace_view(state.session, trace_id=action[1])
-                            _push_transcript_entry(state, kind="assistant", body=format_trace_view(view))
-                        rerender()
-                        return True
-                    # A plain click on an activity header folds/unfolds it.
-                    group_id = state.activity_header_rows.get(event.y)
-                    if group_id is not None:
-                        _toggle_activity_group(state, group_id, event.y)
-        rerender()
-        return True
-
-    has_transcript_sel = state.transcript_selection is not None and not state.transcript_selection.is_empty
-    has_screen_sel = renderer.selection is not None and not renderer.selection.is_empty
-    has_selection = has_transcript_sel or has_screen_sel
-    if not has_selection and state.selection_notice is None:
-        return False
-    if isinstance(event, WheelEvent):
-        if state.transcript_selection is not None:
-            return False
-        _clear_selection_state(state)
-        rerender()
-        return False
-    # Copy shortcut right after selecting copies without quitting.
-    if _is_copy_shortcut(event) and has_selection:
-        _copy_selection(state)
-        state.selection_dragging = False
-        rerender()
-        return True
-    if isinstance(event, KeyEvent) and event.name == "escape" and has_selection:
-        _clear_selection_state(state)
-        rerender()
-        return True
-    _clear_selection_state(state)
-    rerender()
     return False
 
 

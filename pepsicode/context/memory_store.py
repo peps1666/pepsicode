@@ -22,7 +22,6 @@ import time
 from pathlib import Path
 from typing import Any, Protocol
 
-from pepsicode.config import PEPSI_CODE_DIR
 from pepsicode.execution.filesystem import FILES, version
 from pepsicode.execution.runtime import current_tool_context
 
@@ -86,19 +85,19 @@ class MemoryStore(Protocol):
 
 # Memory imports this protocol after defining its data types. Define the
 # protocol first so either module can also be imported independently.
-from pepsicode.context.memory import MemoryEntry, MemoryFile, MemoryScope  # noqa: E402
+from pepsicode.context.memory import MemoryEntry, MemoryFile, MemoryPaths, MemoryScope  # noqa: E402
 
 
 class FileMemoryStore:
     """On-disk store: MEMORY.md + memory.json per scope directory."""
 
-    def __init__(self, workspace: str):
+    def __init__(self, workspace: str, *, paths: MemoryPaths | None = None):
         self.workspace = workspace
-        workspace_path = Path(workspace)
+        paths = paths if paths is not None else MemoryPaths.for_workspace(workspace)
         self.paths = {
-            MemoryScope.USER: PEPSI_CODE_DIR / "memory",
-            MemoryScope.PROJECT: workspace_path / ".pepsi-code-memory",
-            MemoryScope.LOCAL: workspace_path / ".pepsi-code-memory-local",
+            MemoryScope.USER: paths.user_memory,
+            MemoryScope.PROJECT: paths.project_memory,
+            MemoryScope.LOCAL: paths.local_memory,
         }
         self._versions: dict[Path, str] = {}
 

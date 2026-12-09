@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import os
 import stat
@@ -14,7 +15,25 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from pepsicode.cancellation import TurnCancelledError, raise_if_cancelled
-from pepsicode.execution.runtime import current_scope, current_tool_context, run_policy_checkpoint
+from pepsicode.execution.paths import resolve_tool_path
+from pepsicode.execution.scope import current_scope, current_tool_context, run_policy_checkpoint
+from pepsicode.tooling_types import ToolContext
+
+
+def build_unified_diff(file_path: str, before: str, after: str) -> str:
+    if before == after:
+        return f"(no changes for {file_path})"
+    diff = difflib.unified_diff(
+        before.splitlines(),
+        after.splitlines(),
+        fromfile=f"a/{file_path}",
+        tofile=f"b/{file_path}",
+        lineterm="",
+        n=3,
+    )
+    # Strip redundant separator lines (e.g. "=" lines) for compact display
+    lines = [line for line in diff if not (line.startswith("=") and set(line.strip()) == {"="})]
+    return "\n".join(lines)
 
 
 class StaleFileError(ValueError):
@@ -54,8 +73,6 @@ class FileSystemService:
         return context.permissions or (scope if scope and (scope.budget or scope.journal) else None)
 
     def context(self, path=None):
-        from pepsicode.tooling import ToolContext
-
         context = current_tool_context()
         if context is not None:
             return context
@@ -131,8 +148,6 @@ class FileSystemService:
             scope.record("symlink/committed", source=str(source), path=str(target))
 
     def _path(self, context, path, intent):
-        from pepsicode.workspace import resolve_tool_path
-
         raise_if_cancelled()
         if context.cancellation_event is not None and context.cancellation_event.is_set():
             raise TurnCancelledError("File operation cancelled before dispatch")
@@ -243,7 +258,6 @@ class FileSystemService:
             raise StaleFileError(f"File changed since it was read: {target}; read it again before editing")
         if original == content:
             return target
-        from pepsicode.core.file_review import build_unified_diff
 
         try:
             preview = build_unified_diff(str(target), (original or b"").decode("utf-8"), content.decode("utf-8"))
@@ -305,8 +319,6 @@ class FileSystemService:
         return self.write(context, path, text.encode("utf-8"), expected=expected)
 
     def delete(self, context, path):
-        from pepsicode.core.file_review import build_unified_diff
-
         def resolve():
             target = self._path(context, path, "write")
             if not target.is_relative_to(Path(context.cwd).resolve()):

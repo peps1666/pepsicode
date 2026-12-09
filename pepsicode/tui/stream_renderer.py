@@ -1,14 +1,15 @@
-"""Home, streaming and legacy terminal frames."""
+"""Render the streaming terminal UI and its virtual transcript viewport."""
 
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from copy import deepcopy
+from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
-from typing import Any
 
-from pepsicode.agents.status import session_trace_view
 from pepsicode.branding import terminal_mark
-from pepsicode.core.background_tasks import list_background_tasks
 from pepsicode.core.session import SessionMetadata
 from pepsicode.llm.assistant_text import parse_assistant_text
 from pepsicode.llm.model_settings import model_display_name
@@ -31,22 +32,17 @@ from pepsicode.tui.chrome import (
     SURFACE_BG,
     TEXT,
     TEXT_FAINT,
-    USER_BG,
     YELLOW,
-    _cached_terminal_size,
     center_box_frame,
+    pad_plain,
     paint_row,
-    render_banner,
     render_box,
     render_divider,
-    render_footer_bar,
-    render_panel,
     render_permission_prompt,
     render_progress_bar,
     render_slash_menu,
-    render_status_line,
-    render_tool_panel,
     spinner_char,
+    string_display_width,
     truncate_path_middle,
     truncate_plain,
     wrap_text,
@@ -54,97 +50,33 @@ from pepsicode.tui.chrome import (
 from pepsicode.tui.command_picker import render_command_picker
 from pepsicode.tui.idle_sharks import can_render
 from pepsicode.tui.input import render_input_prompt, render_multiline_input
-from pepsicode.tui.markdown import render_markdownish
 from pepsicode.tui.provider_wizard import render_provider_wizard
-from pepsicode.tui.screen import Selection
 from pepsicode.tui.settings_picker import render_settings_picker
-from pepsicode.tui.state_helpers import ScreenState, TtyAppArgs, _get_session_stats, _get_visible_commands
-from pepsicode.tui.transcript import render_tool_activity, render_transcript
-from pepsicode.tui.transcript_state import _get_contextual_help, _get_transcript_body_lines
+from pepsicode.tui.transcript import _render_user_card, render_tool_activity
 from pepsicode.tui.types import TranscriptEntry
 from pepsicode.usage import usage_snapshot
 from pepsicode.version import DISPLAY_VERSION
 
-# Banner cache: the banner rarely changes (only when cwd, model, or stats change).
-_banner_cache: dict[str, tuple[tuple, str]] = {"key": ((), "")}
+from . import app
+from .commands import _get_visible_commands
+from .selection import _project_transcript_highlights, _toggle_activity_group
+from .state import ScreenState, TtyAppArgs, _flush_stream_fragments, _stream_entry, _StreamLayout
 
 
-def _render_header_panel(args: TtyAppArgs, state: ScreenState) -> str:
-    """Render the top banner panel with model info, cwd, and session stats.
-
-    The result is cached to avoid re-rendering when stats haven't changed.
-    """
-    stats = _get_session_stats(args, state)
-    cache_key = (
-        args.cwd,
-        id(args.runtime),
-        stats.get("transcriptCount"),
-        stats.get("messageCount"),
-        stats.get("skillCount"),
-        stats.get("mcpCount"),
-        _cached_terminal_size(),
-    )
-    cached = _banner_cache.get("key")
-    if cached and cached[0] == cache_key:
-        return cached[1]
-    result = render_banner(
-        args.runtime,
-        args.cwd,
-        args.permissions.get_summary(),
-        stats,
-    )
-    _banner_cache["key"] = (cache_key, result)
-    return result
-
-
-# Footer cache: only changes with status, tool/skill state, background tasks
-_footer_cache: dict[str, tuple[tuple, str]] = {"key": ((), "")}
-
-
-def _render_footer_cached(
-    status: str | None,
-    tools_enabled: bool,
-    skills_enabled: bool,
-    background_tasks: list[dict[str, Any]],
-    mode: str = "auto",
-    plan: bool = False,
-) -> str:
-    """Render the bottom status bar with caching to reduce flicker.
-
-    Shows current operation status, tool/skill availability, and background tasks.
-    """
-    cache_key = (
-        status,
-        tools_enabled,
-        skills_enabled,
-        len(background_tasks),
-        mode,
-        plan,
-        _cached_terminal_size(),
-    )
-    cached = _footer_cache.get("key")
-    if cached and cached[0] == cache_key:
-        return cached[1]
-    result = render_footer_bar(status, tools_enabled, skills_enabled, background_tasks, mode, plan)
-    _footer_cache["key"] = (cache_key, result)
-    return result
-
-
-def _render_prompt_panel(state: ScreenState, cwd: str | None = None) -> str:
-    from pepsicode.tui import app
-
-    commands = _get_visible_commands(state.input, cwd)
-    cols, _ = app._get_terminal_size()
-    prompt_body = render_input_prompt(state.input, state.cursor_offset, width=max(5, cols - 4))
-    pending_image_count = len(getattr(state, "pending_images", []))
-    if pending_image_count:
-        prompt_body += f"\n  [图片 ×{pending_image_count}] · Ctrl+G 删除最近一张"
-    if commands:
-        prompt_body += "\n" + render_slash_menu(
-            commands,
-            min(state.selected_slash_index, len(commands) - 1),
-        )
-    return render_panel("prompt", prompt_body)
+def _get_stream_max_scroll_offset(args: TtyAppArgs, state: ScreenState) -> int:
+    """Compute max scroll offset using the stream renderer's actual line counts."""
+    if state.transcript_view_height > 0:
+        return max(0, state.transcript_total_lines - state.transcript_view_height)
+    _, rows = app._get_terminal_size()
+    rows = max(10, rows)
+    # Reserve space for input (2 lines), slash menu if visible, separator, footer
+    input_height = 2
+    visible_commands = _get_visible_commands(state.input, args.cwd)
+    if visible_commands and state.input:
+        input_height += len(visible_commands) + 3
+    reserved = input_height + 3
+    transcript_height = max(1, rows - reserved)
+    return max(0, state.transcript_total_lines - transcript_height)
 
 
 def _truncate_frame_lines(lines: list[str], cols: int, rows: int) -> list[str]:
@@ -153,23 +85,21 @@ def _truncate_frame_lines(lines: list[str], cols: int, rows: int) -> list[str]:
 
 
 def _visible_width(text: str) -> int:
-    from pepsicode.tui.chrome import string_display_width, strip_ansi
-
-    return string_display_width(strip_ansi(text))
+    return string_display_width(text)
 
 
 def _pad_visible(text: str, cols: int) -> str:
-    return text + " " * max(0, cols - _visible_width(text))
+    return pad_plain(text, cols)
 
 
 def _center_line(text: str, cols: int) -> str:
-    pad = max(0, (cols - _visible_width(text)) // 2)
+    pad = max(0, (cols - string_display_width(text)) // 2)
     return " " * pad + text
 
 
 def _paint_line(text: str, cols: int, bg: str) -> str:
     painted = text.replace(RESET, RESET + bg) if RESET else text
-    return bg + _pad_visible(truncate_plain(painted, cols), cols) + RESET
+    return bg + pad_plain(truncate_plain(painted, cols), cols) + RESET
 
 
 def _black_line(text: str, cols: int) -> str:
@@ -182,7 +112,7 @@ def _left_rule_block(lines: list[str], cols: int, color: str, fill: str | None =
     for raw in lines or [""]:
         text = truncate_plain(raw, width)
         if fill:
-            result.append(f"{color}|{RESET}{fill} {truncate_plain(_pad_visible(text, width), width)} {RESET}")
+            result.append(f"{color}|{RESET}{fill} {truncate_plain(pad_plain(text, width), width)} {RESET}")
         else:
             result.append(f"{color}|{RESET} {text}")
     return result
@@ -190,8 +120,6 @@ def _left_rule_block(lines: list[str], cols: int, color: str, fill: str | None =
 
 def _render_home_input_card(state: ScreenState, model: str, provider: str, cols: int) -> list[str]:
     """Claude-style: clean input without card background."""
-    from pepsicode.tui import app
-
     offset = max(0, min(state.cursor_offset, len(state.input)))
     before = state.input[:offset]
     current = state.input[offset] if offset < len(state.input) else " "
@@ -252,8 +180,6 @@ def _render_home_brand(
 
 
 def _permission_mode_label(args: TtyAppArgs) -> str:
-    from pepsicode.tui import app
-
     permissions = getattr(args, "permissions", None)
     mode = getattr(getattr(permissions, "access_mode", None), "value", "auto")
     risk = " 高风险" if mode in {"full_access", "trust_commands"} else ""
@@ -365,12 +291,58 @@ def _render_composer_block(
     return lines
 
 
+def _screen_trace_view(state: ScreenState) -> dict | None:
+    session = state.session
+    state.trace_refresh_deferred = False
+    if session is None:
+        state.trace_cache_summary = None
+        return None
+    traces = session.agent_traces
+    if not session._tree_lock.acquire(blocking=False):
+        # Session writes hold this lock through disk I/O. Keep painting the
+        # last consistent trace until the writer has released it.
+        state.trace_refresh_deferred = True
+        cached = state.trace_cache_view
+        if state.trace_cache_key and state.trace_cache_key[0] == session.session_id and cached:
+            return cached if cached["records"] or cached["persistence_error"] else None
+        state.trace_cache_summary = None
+        return None
+    try:
+        control = session.task_control
+        if not (traces.has_records() or traces.persistence_error or control.get("orchestration")):
+            state.trace_cache_key = None
+            state.trace_cache_view = None
+            state.trace_cache_summary = None
+            return None
+        key = (
+            session.session_id,
+            id(traces),
+            traces.sequence,
+            traces.persistence_error,
+            (session.tree or {}).get("leaf_id"),
+            control.get("task"),
+            control.get("questions"),
+            (control.get("orchestration") or {}).get("work"),
+            (session.execution_state or {}).get("unknown_trace_ids"),
+        )
+        if state.trace_cache_key != key:
+            view = app.session_trace_view(session, limit=128, live_first=True)
+            state.trace_cache_view = view
+            state.trace_cache_key = deepcopy(key)
+            # The status line uses recent activity order while the sidebar
+            # keeps executing workers visible ahead of completed ones.
+            recent = sorted(view["records"], key=lambda row: (not row["historical"], row["started_at"]), reverse=True)
+            agent = next((row for row in recent[:4] if not row["historical"] and row["activities"]), None)
+            state.trace_cache_summary = f"{agent['name']} ? {agent['activities'][-1]['summary']}" if agent else None
+    finally:
+        session._tree_lock.release()
+    view = state.trace_cache_view
+    return view if view and (view["records"] or view["persistence_error"]) else None
+
+
 def _active_subagent_summary(state: ScreenState) -> str | None:
     if state.is_busy and state.session and state.session.agent_traces.has_records():
-        rows = session_trace_view(state.session, limit=4)["records"]
-        agent = next((row for row in rows if not row["historical"] and row["activities"]), None)
-        if agent:
-            return f"{agent['name']} · {agent['activities'][-1]['summary']}"
+        return state.trace_cache_summary
     return None
 
 
@@ -383,8 +355,6 @@ def _composer_status_lines(
     show_context_meta: bool = True,
 ) -> list[str]:
     """Keep the active mode prominent and avoid duplicating top-bar metadata."""
-    from pepsicode.tui import app
-
     width = max(1, cols - 4)
     mode = _permission_mode_label(args)
     subagent = _active_subagent_summary(state)
@@ -399,37 +369,37 @@ def _composer_status_lines(
         if state.selection_notice:
             right = f"{app.ACCENT}{truncate_plain(state.selection_notice, width)}{RESET}"
         else:
-            usage_budget = max(18, width - _visible_width(mode) - 2)
-            right = _render_usage_status(args, state, usage_budget)
+            usage_budget = max(18, width - string_display_width(mode) - 2)
+            right = app._render_usage_status(args, state, usage_budget)
             if not right and not state.is_busy and not state.transcript:
                 multiline_hint = "Shift+Enter / Alt+Enter 换行"
-                if _visible_width(left_with_hint) + 2 + _visible_width(multiline_hint) <= width:
+                if string_display_width(left_with_hint) + 2 + string_display_width(multiline_hint) <= width:
                     right = f"{TEXT_FAINT}{multiline_hint}{RESET}"
 
         for candidate_left in (left_with_hint, left_base):
-            right_w = _visible_width(right) if right else 0
-            need = _visible_width(candidate_left) + (2 + right_w if right else 0)
+            right_w = string_display_width(right) if right else 0
+            need = string_display_width(candidate_left) + (2 + right_w if right else 0)
             if need <= width:
                 if not right:
                     return ["  " + truncate_plain(candidate_left, width)]
-                gap = width - _visible_width(candidate_left) - right_w
+                gap = width - string_display_width(candidate_left) - right_w
                 return ["  " + truncate_plain(f"{candidate_left}{' ' * gap}{right}", width)]
 
         if right:
-            fallback_left = left_with_hint if _visible_width(left_with_hint) <= width else left_base
+            fallback_left = left_with_hint if string_display_width(left_with_hint) <= width else left_base
             return [
                 "  " + truncate_plain(fallback_left, width),
                 "  " + truncate_plain(right, width),
             ]
         return ["  " + truncate_plain(left_base, width)]
 
-    remaining = width - _visible_width(mode) - 3
+    remaining = width - string_display_width(mode) - 3
     first = mode
     if remaining > 0:
         first += f" {SUBTLE}· {truncate_plain(model, remaining)}{RESET}"
     if subagent:
         first += f" {SUBTLE}· {subagent}{RESET}"
-    if not state.is_busy and _visible_width(first) + _visible_width(hint) + 3 <= width:
+    if not state.is_busy and string_display_width(first) + string_display_width(hint) + 3 <= width:
         first += f" {SUBTLE}· {hint}{RESET}"
 
     if state.exit_requested_at is not None:
@@ -438,16 +408,16 @@ def _composer_status_lines(
         second = f"{app.ACCENT}{truncate_plain(state.selection_notice, width)}{RESET}"
     else:
         raw_path = str(args.cwd)
-        if _visible_width(raw_path) > width // 2:
+        if string_display_width(raw_path) > width // 2:
             raw_path = Path(args.cwd).name or raw_path
         path_styled = _style_path(raw_path, width, leaf_color=TEXT)
-        path_w = _visible_width(path_styled)
+        path_w = string_display_width(path_styled)
         free = width - path_w - 2
         second = path_styled
         if free >= 18:
-            usage = _render_usage_status(args, state, free)
+            usage = app._render_usage_status(args, state, free)
             if usage:
-                second += " " * max(2, width - path_w - _visible_width(usage)) + usage
+                second += " " * max(2, width - path_w - string_display_width(usage)) + usage
     return ["  " + truncate_plain(first, width), "  " + truncate_plain(second, width)]
 
 
@@ -467,20 +437,21 @@ def _home_sharks_enabled(args: TtyAppArgs, state: ScreenState) -> bool:
     )
 
 
-def _home_sharks_tick_due(args: TtyAppArgs, state: ScreenState, now: float) -> bool:
+def _home_sharks_animating(args: TtyAppArgs, state: ScreenState) -> bool:
     return (
         state.home_sharks_visible
         and _home_sharks_enabled(args, state)
         and not state.selection_dragging
         and getattr(state.frame_renderer, "selection", None) is None
-        and state.home_sharks.due(now)
     )
+
+
+def _home_sharks_tick_due(args: TtyAppArgs, state: ScreenState, now: float) -> bool:
+    return _home_sharks_animating(args, state) and state.home_sharks.due(now)
 
 
 def _render_home_screen(args: TtyAppArgs, state: ScreenState, cols: int, rows: int) -> None:
     """Fill the viewport with welcome content above a bottom-anchored composer."""
-    from pepsicode.tui import app
-
     runtime = args.runtime or {}
     model_name = model_display_name(runtime) if runtime else "unknown"
     effort = runtime.get("reasoningEffort", "default")
@@ -522,15 +493,21 @@ def _render_home_screen(args: TtyAppArgs, state: ScreenState, cols: int, rows: i
     state.transcript_selection = None
     state.frame_renderer.row_highlights = None
     state.home_sharks_visible = False
+    protected = set(range(welcome_height, rows))
+    state.home_foreground = (frame, cols, rows, protected)
+    _draw_home_foreground(state, animate=_home_sharks_enabled(args, state))
+
+
+def _draw_home_foreground(state: ScreenState, *, animate: bool = True) -> None:
+    if state.home_foreground is None:
+        return
+    frame, cols, rows, protected = state.home_foreground
     # FrameRenderer reserves the final column to prevent terminal autowrap.
     ocean_width = max(1, cols - 1)
-    if _home_sharks_enabled(args, state) and can_render(ocean_width, rows):
-        now = app.time.monotonic()
+    if animate and can_render(ocean_width, rows):
+        now = app._ui_clock()
         if state.selection_dragging or getattr(state.frame_renderer, "selection", None) is not None:
             now = state.home_sharks.last_frame_at if state.home_sharks.last_frame_at is not None else now
-        # The whole viewport is the ocean. Input and status retain opaque rows
-        # above it; every other foreground text span masks the layer below.
-        protected = set(range(welcome_height, rows))
         frame = state.home_sharks.compose(frame, ocean_width, rows, now, protected)
         state.home_sharks_visible = True
     state.frame_renderer.draw(frame, cols, rows)
@@ -547,12 +524,11 @@ def _render_usage_status(args: TtyAppArgs, state: ScreenState, width: int) -> st
     )
     if state.latest_usage is None and not state.is_busy and not has_user_turn and not has_actual_tokens:
         return ""
-    if manager is not None and not state.is_busy:
-        manager.messages = list(messages)
-    key: tuple[Any, ...] = (id(state.latest_usage),)
+    key = (id(state.latest_usage),)
     if manager is not None:
         key += (
-            len(manager.messages),
+            len(manager.messages if state.is_busy else messages),
+            id(manager.messages if state.is_busy else messages),
             manager.actual_input_tokens,
             manager.actual_output_tokens,
             manager.context_window,
@@ -561,6 +537,8 @@ def _render_usage_status(args: TtyAppArgs, state: ScreenState, width: int) -> st
     # Streaming text repaints at 30fps; only rescan the context when its
     # messages, provider counts, or model capacity actually change.
     if state.usage_stats is None or state.usage_stats_key != key:
+        if manager is not None and not state.is_busy:
+            manager.messages = list(messages)
         state.usage_stats = usage_snapshot(manager, state.latest_usage)
         state.usage_stats_key = key
     snapshot = state.usage_stats
@@ -580,7 +558,7 @@ def _render_usage_status(args: TtyAppArgs, state: ScreenState, width: int) -> st
         return ""
 
     label = " · ".join(parts)
-    if _visible_width(label) > width:
+    if string_display_width(label) > width:
         compact_parts: list[str] = []
         if rate is not None:
             compact_parts.append(f"Cache {rate:.0f}%")
@@ -589,7 +567,7 @@ def _render_usage_status(args: TtyAppArgs, state: ScreenState, width: int) -> st
             compact_parts.append(f"Ctx {estimated}{context['usage_percentage']:.0f}%")
         return f"{SUBTLE}{truncate_plain(' · '.join(compact_parts), width)}{RESET}"
     styled = f"{SUBTLE}{label}{RESET}"
-    if context and context.get("max_tokens") and _visible_width(label) + 8 <= width:
+    if context and context.get("max_tokens") and string_display_width(label) + 8 <= width:
         bar = render_progress_bar(context["usage_percentage"], width=6)
         styled = f"{styled}  {bar}"
     return truncate_plain(styled, width)
@@ -601,8 +579,6 @@ def _render_resume_picker_lines(
     cols: int,
     rows: int,
 ) -> list[str]:
-    from pepsicode.tui import app
-
     width = min(max(8, cols - 2), 84)
     compact = rows < 12 or width < 32
     content_w = max(4, width - 4) if width >= 10 else width
@@ -682,7 +658,7 @@ def _render_stream_transcript(
     """
     if not entries:
         return ([f"{SUBTLE}Type a message to get started.{RESET}"][:height], 0)
-    rendered = _build_stream_transcript_lines(entries, cols)
+    rendered = app._build_stream_transcript_lines(entries, cols)
     return (_window_stream_transcript(rendered, scroll_offset, height), len(rendered))
 
 
@@ -708,16 +684,8 @@ def _finished_activity_groups(
 
 
 def _render_user_turn(entry: TranscriptEntry, cols: int) -> list[str]:
-    """Draw a user turn as a raised card with a continuous lime left accent stripe."""
     width = max(8, cols - 1)
-    body_width = max(2, width - 5)
-    rows = [paint_row(f"{BRAND_LIME}▎{RESET}", width, USER_BG)]
-    for raw in (entry.body or "").splitlines() or [""]:
-        for part in wrap_text(raw, body_width).split("\n") or [""]:
-            line = f"{BRAND_LIME}▎{RESET}  {part}" if part else f"{BRAND_LIME}▎{RESET}"
-            rows.append(paint_row(line, width, USER_BG))
-    rows.append(paint_row(f"{BRAND_LIME}▎{RESET}", width, USER_BG))
-    return rows
+    return _render_user_card(entry.body, width, max(2, width - 5))
 
 
 def _render_activity_header(group: list[TranscriptEntry], expanded: bool, cols: int) -> str:
@@ -747,67 +715,162 @@ def _build_stream_transcript_lines(
     header_lines: dict[int, int] | None = None,
 ) -> list[str]:
     """Render the stream transcript; ``header_lines`` collects line index -> group id."""
-    from pepsicode.tui import app
-
-    groups = _finished_activity_groups(entries, streaming_entry_id)
-    hidden: set[int] = set()
     rendered: list[str] = []
-    for entry in entries:
-        group = groups.get(entry.id)
-        if group is not None:
-            expanded = entry.id in expanded_groups
-            if header_lines is not None:
-                header_lines[len(rendered)] = entry.id
-            rendered.append(_render_activity_header(group, expanded, cols))
-            rendered.append("")
-            if not expanded:
-                hidden.update(item.id for item in group)
-        if entry.id in hidden:
-            continue
-
-        body_lines = (entry.body or "").splitlines() or [""]
-        if entry.kind == "user":
-            rendered.extend(_render_user_turn(entry, cols))
-            rendered.append("")
-            continue
-
-        if entry.kind == "assistant":
-            if entry.status == "error":
-                rendered.append(f"  {BRIGHT_RED}✖{RESET} {BRIGHT_RED}{BOLD}Error{RESET}")
-            else:
-                rendered.append(f"  {BRAND_LIME}◆{RESET} {BRIGHT_WHITE}{BOLD}pepsi{BRAND_LIME}code{RESET}")
-            content, _ = parse_assistant_text(entry.body)
-            for line in render_markdownish(content, width=max(2, cols - 4)).splitlines() or [""]:
-                rendered.extend(f"  {part}" for part in wrap_text(line, max(2, cols - 4)).split("\n"))
-            rendered.append("")
-            continue
-
-        if entry.kind == "progress":
-            content, _ = parse_assistant_text(entry.body)
-            body_lines = content.splitlines() or [""]
-            for index, line in enumerate(body_lines):
-                prefix = f"{app.ACCENT}{ICON_DOT}{RESET} " if index == 0 else "  "
-                for part_index, part in enumerate(wrap_text(line, max(2, cols - 5)).split("\n")):
-                    marker = prefix if part_index == 0 else "  "
-                    rendered.append(f"  {marker}{SUBTLE}{part}{RESET}")
-            rendered.append("")
-            continue
-
-        if entry.kind == "thinking":
-            running = entry.status == "running"
-            label = "Thinking…" if running else "Thought"
-            rendered.append(f"  {app.ACCENT}✻{RESET} {SUBTLE}{ITALIC}{label}{RESET}")
-            for line in body_lines:
-                rendered.extend(
-                    f"    {SUBTLE}{ITALIC}{part}{RESET}" for part in wrap_text(line, max(2, cols - 6)).split("\n")
-                )
-            rendered.append("")
-            continue
-
-        if entry.kind == "tool":
-            rendered.extend(render_tool_activity(entry, cols))
-            rendered.append("")
+    for group_id, block in _stream_transcript_blocks(entries, cols, expanded_groups, streaming_entry_id):
+        if group_id is not None and header_lines is not None:
+            header_lines[len(rendered)] = group_id
+        rendered.extend(block)
     return rendered
+
+
+def _layout_stream_transcript(state: ScreenState, cols: int, *, row_limit: int | None = None) -> _StreamLayout | None:
+    layout = _StreamLayout()
+    total = 0
+    for group_id, block in _stream_transcript_blocks(
+        state.transcript, cols, state.expanded_activity_groups, state.streaming_entry_id
+    ):
+        if group_id is not None:
+            layout.headers[total] = group_id
+        if block:
+            total += len(block)
+            if row_limit is not None and total > row_limit:
+                return None
+            layout.blocks.append(block)
+            layout.ends.append(total)
+    return layout
+
+
+def _streaming_fence_overflows(state: ScreenState, height: int) -> bool:
+    """A leading code fence occupies at least one row per source line at any width."""
+    if state.streaming_entry_id is None:
+        return False
+    entry = _stream_entry(state, state.streaming_entry_id)
+    if entry is None or entry.kind != "assistant":
+        return False
+    content, _ = parse_assistant_text(entry.body)
+    if not content.startswith("```"):
+        return False
+    close = content.find("\n```")
+    code_rows = content.count("\n", 0, close if close >= 0 else len(content)) + 1
+    return code_rows > height
+
+
+def _stream_transcript_blocks(
+    entries: list[TranscriptEntry],
+    cols: int,
+    expanded_groups: set[int] | frozenset[int],
+    streaming_entry_id: int | None,
+) -> Iterator[tuple[int | None, list[str]]]:
+    def is_activity(entry: TranscriptEntry) -> bool:
+        return entry.kind in ("progress", "thinking", "tool")
+
+    # Fold runs with one entry of lookahead. The full-width overflow probe can
+    # then stop at one screen without walking all the later activity groups.
+    run: list[TranscriptEntry] = []
+    for activity, items in groupby(entries, key=is_activity):
+        if activity:
+            run = list(items)
+            continue
+        for entry in items:
+            if run:
+                answered = entry.kind == "assistant" and entry.id != streaming_entry_id
+                if answered and all(item.status != "running" for item in run):
+                    group_id = run[0].id
+                    expanded = group_id in expanded_groups
+                    yield group_id, [_render_activity_header(run, expanded, cols), ""]
+                    if expanded:
+                        yield from ((None, _stream_entry_lines(item, cols, streaming_entry_id)) for item in run)
+                else:
+                    yield from ((None, _stream_entry_lines(item, cols, streaming_entry_id)) for item in run)
+                run = []
+            yield None, _stream_entry_lines(entry, cols, streaming_entry_id)
+    yield from ((None, _stream_entry_lines(item, cols, streaming_entry_id)) for item in run)
+
+
+def _stream_entry_lines(entry: TranscriptEntry, cols: int, streaming_entry_id: int | None) -> list[str]:
+    active = entry.id == streaming_entry_id or (entry.kind == "thinking" and entry.status == "running")
+    render = _render_active_stream_entry if active else _render_cached_stream_entry
+    return render(
+        cols,
+        entry.kind,
+        entry.body,
+        entry.toolName,
+        entry.status,
+        entry.collapsed,
+        entry.collapsedSummary,
+        entry.collapsePhase,
+        entry.toolSummary,
+    )
+
+
+def _render_stream_entry(
+    cols: int,
+    kind: str,
+    body: str,
+    tool_name: str | None,
+    status: str | None,
+    collapsed: bool,
+    summary: str | None,
+    phase: int | None,
+    tool_summary: str | None,
+) -> list[str]:
+    # Snapshot the render inputs so a cache key and its result describe the
+    # same entry even when the background agent updates the live object.
+    entry = TranscriptEntry(0, kind, body, tool_name, status, collapsed, summary, phase, tool_summary)
+    rendered: list[str] = []
+    if entry.kind == "user":
+        rendered.extend(_render_user_turn(entry, cols))
+        rendered.append("")
+        return rendered
+
+    if entry.kind == "assistant":
+        if entry.status == "error":
+            rendered.append(f"  {BRIGHT_RED}✖{RESET} {BRIGHT_RED}{BOLD}Error{RESET}")
+        else:
+            rendered.append(f"  {BRAND_LIME}◆{RESET} {BRIGHT_WHITE}{BOLD}pepsi{BRAND_LIME}code{RESET}")
+        content, _ = parse_assistant_text(entry.body)
+        width = max(2, cols - 4)
+        for line in app.render_markdownish(content, width=width).splitlines() or [""]:
+            if "\t" not in line and string_display_width(line) <= width:
+                rendered.append(f"  {line}")
+            else:
+                rendered.extend(f"  {part}" for part in wrap_text(line, width).split("\n"))
+        rendered.append("")
+        return rendered
+
+    if entry.kind == "progress":
+        content, _ = parse_assistant_text(entry.body)
+        body_lines = content.splitlines() or [""]
+        for index, line in enumerate(body_lines):
+            prefix = f"{app.ACCENT}{ICON_DOT}{RESET} " if index == 0 else "  "
+            for part_index, part in enumerate(wrap_text(line, max(2, cols - 5)).split("\n")):
+                marker = prefix if part_index == 0 else "  "
+                rendered.append(f"  {marker}{SUBTLE}{part}{RESET}")
+        rendered.append("")
+        return rendered
+
+    if entry.kind == "thinking":
+        running = entry.status == "running"
+        label = "Thinking…" if running else "Thought"
+        rendered.append(f"  {app.ACCENT}✻{RESET} {SUBTLE}{ITALIC}{label}{RESET}")
+        for line in (entry.body or "").splitlines() or [""]:
+            rendered.extend(
+                f"    {SUBTLE}{ITALIC}{part}{RESET}" for part in wrap_text(line, max(2, cols - 6)).split("\n")
+            )
+        rendered.append("")
+        return rendered
+
+    if entry.kind == "tool":
+        rendered.extend(render_tool_activity(entry, cols))
+        rendered.append("")
+
+    return rendered
+
+
+_render_cached_stream_entry = lru_cache(maxsize=4096)(_render_stream_entry)
+
+
+_render_active_stream_entry = lru_cache(maxsize=4)(_render_stream_entry)
 
 
 def _stream_window_rows(total: int, scroll_offset: int, height: int) -> list[int | None]:
@@ -822,7 +885,7 @@ def _stream_window_rows(total: int, scroll_offset: int, height: int) -> list[int
     return rows[: max(0, height)]
 
 
-def _window_stream_transcript(rendered: list[str], scroll_offset: int, height: int) -> list[str]:
+def _window_stream_transcript(rendered: list[str] | _StreamLayout, scroll_offset: int, height: int) -> list[str]:
     """The ``height`` rows ending ``scroll_offset`` rows above the bottom."""
     total = len(rendered)
     max_offset = max(0, total - height)
@@ -839,16 +902,9 @@ def _anchored_scroll_offset(total: int, height: int, line_index: int, row: int) 
     return max(0, min(offset, max(0, total - height)))
 
 
-def _toggle_activity_group(state: ScreenState, group_id: int, row: int | None = None) -> None:
-    if group_id in state.expanded_activity_groups:
-        state.expanded_activity_groups.discard(group_id)
-    else:
-        state.expanded_activity_groups.add(group_id)
-    state.activity_anchor = (group_id, row) if row is not None else None
-
-
 def _toggle_latest_activity_group(state: ScreenState) -> bool:
-    groups = _finished_activity_groups(list(state.transcript), state.streaming_entry_id)
+    with state.stream_lock:
+        groups = _finished_activity_groups(state.transcript, state.streaming_entry_id)
     if not groups:
         return False
     group_id = list(groups)[-1]
@@ -866,10 +922,10 @@ def _render_stream_header(args: TtyAppArgs, state: ScreenState, cols: int) -> st
     effort = runtime.get("reasoningEffort", "default")
     left = f"  {BRIGHT_WHITE}{BOLD}pepsi{BRAND_LIME}code{RESET} {TEXT_FAINT}·{RESET} {CYAN}{folder}{RESET}"
     right = f"{SUBTLE}{model} · {effort}{RESET} "
-    right_budget = max(0, width - _visible_width(left) - 2)
-    if _visible_width(right) > right_budget:
+    right_budget = max(0, width - string_display_width(left) - 2)
+    if string_display_width(right) > right_budget:
         right = truncate_plain(right, right_budget) if right_budget >= 8 else ""
-    gap = max(1, width - _visible_width(left) - _visible_width(right))
+    gap = max(1, width - string_display_width(left) - string_display_width(right))
     row = f"{left}{' ' * gap}{right}"
     return paint_row(truncate_plain(row, width), width, SURFACE_BG)
 
@@ -885,60 +941,13 @@ def _compute_scrollbar(total: int, height: int, scroll_offset: int) -> tuple[int
     return thumb_top, thumb_height
 
 
-def _scrollbar_offset_from_y(
-    sb_top: int,
-    sb_height: int,
-    thumb_height: int,
-    drag_offset: int,
-    max_offset: int,
-    y: int,
-) -> int:
-    """Convert a screen Y coordinate into a transcript scroll offset."""
-    if max_offset <= 0:
-        return 0
-    track_span = max(0, sb_height - thumb_height)
-    if track_span <= 0:
-        return 0
-    new_thumb_top = max(0, min(track_span, (y - sb_top) - drag_offset))
-    return round((1.0 - new_thumb_top / track_span) * max_offset)
-
-
-def _project_transcript_highlights(
-    state: ScreenState,
-    window_rows: list[int | None],
-    total: int,
-    header_height: int,
-) -> None:
-    """Project document-space transcript selection onto visible screen row spans."""
-    sel = state.transcript_selection
-    if sel is None or sel.is_empty or total <= 0:
-        state.frame_renderer.row_highlights = None
-        return
-    max_line = total - 1
-    max_col = max(0, state.transcript_content_cols - 1)
-    anchor = (max(0, min(sel.anchor[0], max_line)), max(0, min(sel.anchor[1], max_col)))
-    focus = (max(0, min(sel.focus[0], max_line)), max(0, min(sel.focus[1], max_col)))
-    state.transcript_selection = Selection(anchor=anchor, focus=focus)
-    highlights: dict[int, tuple[int, int]] = {}
-    for row_idx, line_idx in enumerate(window_rows):
-        if line_idx is None:
-            continue
-        span = state.transcript_selection.columns_for_row(line_idx)
-        if span is not None:
-            end_col = min(span[1], state.transcript_content_cols)
-            if span[0] < end_col:
-                highlights[header_height + row_idx] = (span[0], end_col)
-    state.frame_renderer.row_highlights = highlights
-    state.frame_renderer.selection = None
-
-
 def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
     """Render the active conversation stream with rounded composer and optional sidebar."""
-    from pepsicode.tui import app
-
+    state.trace_refresh_deferred = False
     cols, rows = app._get_terminal_size()
     cols = max(8, cols)
     rows = max(8, rows)
+    state.home_foreground = None
     # Repopulated below only when the transcript is actually on screen.
     state.activity_header_rows = {}
     state.agent_panel_start_col = None
@@ -968,7 +977,7 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         return
 
     if not state.transcript:
-        _render_home_screen(args, state, cols, rows)
+        app._render_home_screen(args, state, cols, rows)
         return
 
     model_name = (
@@ -1005,6 +1014,7 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
             menu_lines = [margin + line for line in menu.splitlines()]
         input_lines = menu_lines + [margin + line for line in composer]
 
+    agent_view = _screen_trace_view(state)
     has_top_header = rows >= 14
     status_lines = _composer_status_lines(args, state, model_name, cols, show_context_meta=not has_top_header)
 
@@ -1017,15 +1027,6 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         state.frame_renderer.draw(_truncate_frame_lines((input_lines + status_lines)[-rows:], cols, rows), cols, rows)
         return
 
-    agent_view = None
-    if state.session and (
-        state.session.agent_traces.has_records()
-        or state.session.agent_traces.persistence_error
-        or state.session.task_control.get("orchestration")
-    ):
-        agent_view = session_trace_view(state.session, limit=128, live_first=True)
-        if not agent_view["records"] and not agent_view["persistence_error"]:
-            agent_view = None
     if state.agent_panel_session != (state.session.session_id if state.session else None):
         state.agent_panel_session = state.session.session_id if state.session else None
         state.agent_panel_offset = 0
@@ -1044,28 +1045,22 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         transcript_height -= len(strip)
     base_content_cols = cols - sidebar_width - 4 if sidebar_width else cols
 
-    header_lines: dict[int, int] = {}
-    rendered = _build_stream_transcript_lines(
-        list(state.transcript),
-        base_content_cols,
-        expanded_groups=state.expanded_activity_groups,
-        streaming_entry_id=state.streaming_entry_id,
-        header_lines=header_lines,
-    )
-    scrollbar_col: int | None = None
-    text_cols = base_content_cols
-    if len(rendered) > transcript_height and base_content_cols >= 12 and transcript_height >= 2:
-        scrollbar_col = (base_content_cols - 1) if sidebar_width else (cols - 2)
-        text_cols = scrollbar_col
-        if text_cols != base_content_cols:
-            header_lines = {}
-            rendered = _build_stream_transcript_lines(
-                list(state.transcript),
-                text_cols,
-                expanded_groups=state.expanded_activity_groups,
-                streaming_entry_id=state.streaming_entry_id,
-                header_lines=header_lines,
+    scrollbar_width = (base_content_cols - 1) if sidebar_width else (cols - 2)
+    can_scroll = base_content_cols >= 12 and transcript_height >= 2
+    with state.stream_lock:
+        _flush_stream_fragments(state)
+        text_cols = base_content_cols
+        rendered = None
+        if not can_scroll or not _streaming_fence_overflows(state, transcript_height):
+            rendered = app._layout_stream_transcript(
+                state, text_cols, row_limit=transcript_height if can_scroll else None
             )
+        if rendered is None:
+            text_cols = scrollbar_width
+            rendered = app._layout_stream_transcript(state, text_cols)
+            assert rendered is not None
+    header_lines = rendered.headers
+    scrollbar_col = scrollbar_width if text_cols == scrollbar_width else None
     total = len(rendered)
     if state.transcript_layout_cols and text_cols != state.transcript_layout_cols:
         if state.transcript_selection is not None:
@@ -1106,11 +1101,17 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         thumb_top, thumb_height = _compute_scrollbar(total, transcript_height, state.transcript_scroll_offset)
         state.scrollbar_rect = (scrollbar_col, header_height, transcript_height, thumb_top, thumb_height)
         transcript_lines = [
-            _pad_visible(line, scrollbar_col)
+            pad_plain(line, scrollbar_col)
             + (f"{SUBTLE}┃{RESET}" if thumb_top <= row_idx < thumb_top + thumb_height else f"{TEXT_FAINT}│{RESET}")
             for row_idx, line in enumerate(transcript_lines)
         ]
     if sidebar_width:
+        if agent_view:
+            # Time advances even while the trace revision stays unchanged.
+            now = app.time.time()
+            for row in agent_view["records"]:
+                if row["ended_at"] is None and row["started_at"]:
+                    row["elapsed_seconds"] = max(0.0, now - row["started_at"])
         sidebar, raw_actions = render_agent_panel(
             agent_view,
             sidebar_width,
@@ -1121,113 +1122,10 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         state.agent_panel_start_col = base_content_cols + 3
         state.agent_panel_actions = {row + header_height: action for row, action in raw_actions.items()}
         transcript_lines = [
-            _pad_visible(left, base_content_cols) + f" {BORDER}│{RESET} " + right
+            pad_plain(left, base_content_cols) + f" {BORDER}│{RESET} " + right
             for left, right in zip(transcript_lines, sidebar, strict=True)
         ]
     _project_transcript_highlights(state, window_rows, total, header_height)
-    frame = top_header + transcript_lines + strip + input_lines + status_lines
-    frame = _truncate_frame_lines(frame, cols, rows)
-
+    chrome = [truncate_plain(line, cols) for line in top_header + strip + input_lines + status_lines]
+    frame = chrome[:header_height] + transcript_lines + chrome[header_height:]
     state.frame_renderer.draw(frame, cols, rows)
-
-
-def _render_screen(args: TtyAppArgs, state: ScreenState) -> None:
-    from pepsicode.tui import app
-
-    if (
-        os.environ.get("pepsicode_LEGACY_TUI") != "1"
-        or state.settings_picker
-        or state.provider_wizard
-        or state.command_picker
-    ):
-        app._render_stream_screen(args, state)
-        return
-
-    background_tasks = list_background_tasks()
-
-    # Get contextual help text
-    contextual_help = _get_contextual_help(state, args)
-
-    # Build the entire frame into a buffer, then write once
-    buf: list[str] = []
-    cols, rows = app._get_terminal_size()
-
-    # Header
-    buf.append(_render_header_panel(args, state))
-    buf.append("\n\n")
-
-    has_skills = len(args.tools.get_skills()) > 0
-
-    if state.pending_approval:
-        # Permission approval overlay
-        buf.append(
-            render_permission_prompt(
-                state.pending_approval.request,
-                expanded=state.pending_approval.details_expanded,
-                scroll_offset=state.pending_approval.details_scroll_offset,
-                selected_choice_index=state.pending_approval.selected_choice_index,
-                feedback_mode=state.pending_approval.feedback_mode,
-                feedback_input=state.pending_approval.feedback_input,
-            )
-        )
-        buf.append("\n\n")
-        buf.append(
-            render_panel(
-                "activity",
-                render_tool_panel(state.active_tool, state.recent_tools, background_tasks),
-            )
-        )
-        buf.append("\n\n")
-        buf.append(
-            _render_footer_cached(
-                state.status,
-                True,
-                has_skills,
-                background_tasks,
-                args.permissions.access_mode.value,
-                args.permissions.is_plan_mode,
-            )
-        )
-        state.frame_renderer.draw("".join(buf).splitlines(), cols, rows)
-        return
-
-    # Transcript -- snapshot the list to avoid IndexError from concurrent
-    # agent-thread appends (CPython GIL makes list.append atomic but
-    # iteration + append can still race on length vs slot access).
-    transcript_snapshot = list(state.transcript)
-    body_lines = _get_transcript_body_lines(args, state)
-    if transcript_snapshot:
-        transcript_body = render_transcript(transcript_snapshot, state.transcript_scroll_offset, body_lines)
-    else:
-        transcript_body = f"{render_status_line(None)}\n\nType /help for commands."
-    buf.append(
-        render_panel(
-            "session feed",
-            transcript_body,
-            right_title=f"{len(transcript_snapshot)} events",
-            min_body_lines=body_lines,
-        )
-    )
-    buf.append("\n\n")
-
-    # Prompt
-    buf.append(_render_prompt_panel(state, args.cwd))
-    buf.append("\n\n")
-
-    # Footer (cached)
-    buf.append(
-        _render_footer_cached(
-            state.status,
-            True,
-            has_skills,
-            background_tasks,
-            args.permissions.access_mode.value,
-            args.permissions.is_plan_mode,
-        )
-    )
-
-    # Contextual help line
-    if contextual_help:
-        buf.append(f"\n{SUBTLE}{contextual_help}{RESET}")
-
-    state.frame_renderer.draw("".join(buf).splitlines(), cols, rows)

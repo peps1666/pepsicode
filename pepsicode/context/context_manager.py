@@ -6,240 +6,68 @@ auto-compaction to prevent context overflow in long conversations.
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
+import sys
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Any
 
+from pepsicode.atomic_io import atomic_write_json
 from pepsicode.config import PEPSI_CODE_DIR
+from pepsicode.context.compaction import (  # noqa: F401 - compatibility exports
+    _ERROR_PATTERN,
+    _PATH_PATTERN,
+    AUTOCOMPACT_THRESHOLD,
+    COMPACT_TARGET_RATIO,
+    MAX_COMPACTION_ATTEMPTS,
+    MAX_ROLLING_ARTIFACT_IDS,
+    MAX_ROLLING_SUMMARY_CHARS,
+    MIN_MESSAGES_TO_KEEP,
+    MINIMUM_COMPACTION_REDUCTION_RATIO,
+    PROTECTED_RECENT_GROUPS,
+    SYSTEM_PROMPT_RESERVED,
+    CompactBoundary,
+    CompactCircuitBreaker,
+    RecoveryProvider,
+    _group_atomic_messages,
+    _heuristic_summary,
+    _merge_rolling_summary,
+    _message_text,
+    _render_messages_for_summary,
+    context_fingerprint,
+    select_compaction_messages,
+    summarize_dropped,
+    validate_tool_pairs,
+)
+from pepsicode.context.compaction import (
+    _render_orchestration_recovery as _render_recovery,
+)
 from pepsicode.context.context_artifacts import ARTIFACT_REFERENCE_PATTERN
-from pepsicode.context.summarization import SummaryError, summarize_transcript
-
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-
-# Default context window sizes (tokens)
-DEFAULT_CONTEXT_WINDOWS = {
-    "claude-sonnet-4-20250514": 200_000,
-    "claude-opus-4-20250514": 200_000,
-    "claude-haiku-3-20240307": 100_000,
-    "gpt-4o": 128_000,
-    "gpt-4o-mini": 128_000,
-    "gpt-4-turbo": 128_000,
-    "mimo-v2.5": 1_000_000,
-    "default": 128_000,  # Fallback
-}
-
-# Auto-compaction threshold (95% of context window)
-AUTOCOMPACT_THRESHOLD = 0.95
-
-# Estimated tokens per character (rough average for English/Code)
-CHARS_PER_TOKEN = 4.0
-
-# Minimum messages to keep after compaction
-MIN_MESSAGES_TO_KEEP = 10
-
-# System prompt is always kept (counts as 1 message)
-SYSTEM_PROMPT_RESERVED = 1
-COMPACT_TARGET_RATIO = 0.70
-MINIMUM_COMPACTION_REDUCTION_RATIO = 0.20
-PROTECTED_RECENT_GROUPS = 3
-MAX_COMPACTION_ATTEMPTS = 3
-MAX_ROLLING_SUMMARY_CHARS = 6_000
-MAX_ROLLING_ARTIFACT_IDS = 50
+from pepsicode.context.recovery_state import RecentFile as RecentFile
+from pepsicode.context.recovery_state import RecoveryState as RecoveryState
+from pepsicode.context.summarization import SummaryError as SummaryError
+from pepsicode.context.summarization import summarize_transcript as summarize_transcript
+from pepsicode.context.tokens import (  # noqa: F401 - compatibility exports
+    _CJK_PATTERN,
+    CHARS_PER_TOKEN,
+    DEFAULT_CONTEXT_WINDOWS,
+    estimate_message_tokens,
+    estimate_messages_tokens,
+    estimate_tokens,
+)
 
 
-# ---------------------------------------------------------------------------
-# Token estimation
-# ---------------------------------------------------------------------------
-
-import re
-
-_CJK_PATTERN = re.compile(r"[\u4E00-\u9FFF\u3040-\u309F\u30A0-\u30FF\uAC00-\uD7AF]")
-
-
-def estimate_tokens(text: str) -> int:
-    """Improved token estimate with mixed Chinese/English support.
-
-    - English/code: roughly 4 chars per token
-    - Chinese/Japanese: roughly 1.5 chars per token
-    - Mixed text: estimated using a split between the two
-
-    Performance: a compiled regex counts CJK characters instead of
-    iterating with ord() per character, which is 10-50x faster.
-    """
-    if not text:
-        return 0
-
-    # CJK char width estimation
-    cjk_count = len(_CJK_PATTERN.findall(text))
-
-    # CJK chars: ~1.5 chars/token; English: ~4 chars/token
-    ascii_chars = len(text) - cjk_count
-
-    return max(1, int(cjk_count / 1.5 + ascii_chars / 4.0))
+def _current_task_control() -> dict[str, Any] | None:
+    # An active recording already has session_tree loaded. Consult it here at
+    # the compatibility boundary so compaction never imports the session layer.
+    session_tree = sys.modules.get("pepsicode.core.session_tree")
+    current_session = getattr(session_tree, "current_session", None)
+    session = current_session() if current_session is not None else None
+    return getattr(session, "task_control", None)
 
 
-def estimate_message_tokens(message: dict[str, Any]) -> int:
-    """Estimate tokens for a single message."""
-    tokens = 0
-
-    # Role overhead
-    role = message.get("role", "")
-    if role == "system":
-        tokens += 3  # System prompt overhead
-    elif role == "user":
-        tokens += 4  # User message overhead
-    elif role == "assistant":
-        tokens += 3  # Assistant overhead
-    elif role == "assistant_tool_call":
-        tokens += 7  # Tool call overhead
-    elif role == "tool_result":
-        tokens += 6  # Tool result overhead
-    elif role == "assistant_progress":
-        tokens += 3
-    elif role == "assistant_thinking":
-        tokens += 3
-        for block in message.get("blocks", []):
-            if isinstance(block, dict):
-                tokens += estimate_tokens(block.get("thinking", ""))
-
-    # Content tokens
-    content = message.get("content", "")
-    if isinstance(content, str):
-        tokens += estimate_tokens(content)
-    # Base64 is transport encoding, not text seen by the model.
-    tokens += 1600 * len(message.get("images", []))
-
-    # Tool call input/output
-    if "input" in message:
-        input_str = json.dumps(message["input"]) if isinstance(message["input"], dict) else str(message["input"])
-        tokens += estimate_tokens(input_str)
-
-    return tokens
-
-
-def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
-    """Estimate total tokens for a list of messages."""
-    return sum(estimate_message_tokens(msg) for msg in messages)
-
-
-# ---------------------------------------------------------------------------
-# Summarization helpers (context-compression layers 2/3)
-# ---------------------------------------------------------------------------
-
-# Matches file paths like src/auth.py, tests\test_x.py, package/module.ts
-_PATH_PATTERN = re.compile(r"[\w./\\-]+\.[A-Za-z0-9]{1,5}\b")
-_ERROR_PATTERN = re.compile(r"(error|exception|failed|traceback|denied)", re.IGNORECASE)
-
-
-def _message_text(message: dict[str, Any]) -> str:
-    content = message.get("content", "")
-    if isinstance(content, str) and content:
-        return content
-    if "input" in message:
-        return json.dumps(message.get("input"))
-    return content if isinstance(content, str) else ""
-
-
-def _render_messages_for_summary(messages: list[dict[str, Any]]) -> str:
-    """Render complete messages; token chunking happens after serialization."""
-    parts: list[str] = []
-    for m in messages:
-        role = m.get("role", "")
-        if role == "assistant_tool_call":
-            parts.append(f"[tool_call {m.get('toolName')}] {json.dumps(m.get('input'), ensure_ascii=False)}")
-        elif role == "tool_result":
-            parts.append(f"[tool_result {m.get('toolName')}] {str(m.get('content', ''))}")
-        else:
-            parts.append(f"[{role}] {_message_text(m)}")
-    return "\n".join(parts)
-
-
-def _heuristic_summary(messages: list[dict[str, Any]]) -> str:
-    """Regex fallback: extract file paths, tools used, and error lines."""
-    files: list[str] = []
-    tools_used: list[str] = []
-    errors: list[str] = []
-    seen_files: set[str] = set()
-    for m in messages:
-        role = m.get("role", "")
-        if role == "assistant_tool_call":
-            name = m.get("toolName")
-            if name and name not in tools_used:
-                tools_used.append(name)
-        text = _message_text(m)
-        for path in _PATH_PATTERN.findall(text):
-            if path not in seen_files:
-                seen_files.add(path)
-                files.append(path)
-        for line in text.splitlines():
-            if _ERROR_PATTERN.search(line) and len(errors) < 5:
-                errors.append(line.strip()[:160])
-    lines: list[str] = []
-    if files:
-        lines.append("- Files referenced: " + ", ".join(files[:15]))
-    if tools_used:
-        lines.append("- Tools used: " + ", ".join(tools_used[:15]))
-    if errors:
-        lines.append("- Notable errors/warnings:")
-        lines.extend(f"  - {e}" for e in errors)
-    return "\n".join(lines)
-
-
-def _merge_rolling_summary(previous: str, current: str) -> str:
-    combined = "\n\n".join(part.strip() for part in (previous, current) if part.strip())
-    if len(combined) <= MAX_ROLLING_SUMMARY_CHARS:
-        return combined
-    raise SummaryError("Extractive checkpoint exceeds its budget; original context retained")
-
-
-def _render_orchestration_recovery() -> str:
-    from pepsicode.core.session_tree import current_session
-
-    session = current_session()
-    control = getattr(session, "task_control", None) if session is not None else None
-    if not isinstance(control, dict):
-        return ""
-    orch = control.get("orchestration") or {}
-    task = control.get("task") or {}
-    work = orch.get("work") or []
-    integrations = orch.get("integrations") or {}
-    deliveries = orch.get("deliveries") or {}
-    if not (work or integrations or deliveries):
-        return ""
-    lines = ["Orchestration evidence:"]
-    if task.get("id"):
-        lines.append(f"- Task: {task['id']} (revision={task.get('revision')}, status={task.get('status')})")
-    for row in work[-8:]:
-        summary = str(row.get("summary") or "").splitlines()[0][:240] if row.get("summary") else ""
-        detail = f" — {summary}" if summary else ""
-        lines.append(
-            f"- Work {row.get('work_key')} (work_id={row.get('work_id')}, "
-            f"attempt_id={row.get('attempt_id')}, state={row.get('state')}){detail}"
-        )
-    for int_id, rec in list(integrations.items())[-4:]:
-        valid = (rec.get("acceptance") or {}).get("valid")
-        lines.append(
-            f"- Integration {int_id}: state={rec.get('state')}, "
-            f"head_sha={str(rec.get('head_sha') or '')[:12]}, acceptance_valid={valid}"
-        )
-    for del_id, rec in list(deliveries.items())[-4:]:
-        lines.append(
-            f"- Delivery {del_id}: integration_id={rec.get('integration_id')}, "
-            f"status={rec.get('status')}, head_sha={str(rec.get('head_sha') or '')[:12]}"
-        )
-    return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# Context tracking
-# ---------------------------------------------------------------------------
+def _render_orchestration_recovery(recovery_provider: RecoveryProvider | None = None) -> str:
+    return _render_recovery(_current_task_control if recovery_provider is None else recovery_provider)
 
 
 @dataclass
@@ -255,248 +83,6 @@ class ContextStats:
     tool_calls_count: int = 0
     is_near_limit: bool = False
     should_compact: bool = False
-
-
-@dataclass(slots=True)
-class RecentFile:
-    path: str
-    operation: str
-    content_hash: str | None = None
-    reason: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "path": self.path,
-            "operation": self.operation,
-            "content_hash": self.content_hash,
-            "reason": self.reason,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> RecentFile:
-        return cls(
-            path=str(data.get("path", "")),
-            operation=str(data.get("operation", "read")),
-            content_hash=data.get("content_hash"),
-            reason=str(data.get("reason", "")),
-        )
-
-
-@dataclass(slots=True)
-class RecoveryState:
-    recent_files: list[RecentFile] = field(default_factory=list)
-    active_skills: list[str] = field(default_factory=list)
-    active_plan_path: str | None = None
-    permission_mode: str = "default"
-    current_tasks: list[str] = field(default_factory=list)
-    last_verification: str | None = None
-    workspace: str = ""
-
-    def remember_file(self, path: str, operation: str, reason: str = "") -> None:
-        candidate = path.strip()[:500]
-        if not candidate:
-            return
-        self.recent_files = [item for item in self.recent_files if item.path != candidate]
-        self.recent_files.append(RecentFile(path=candidate, operation=operation, reason=reason))
-        self.recent_files = self.recent_files[-12:]
-
-    def render(self) -> str:
-        lines = ["Recovered working state:"]
-        if self.workspace:
-            lines.append(f"- Workspace: {self.workspace}")
-        lines.append(f"- Permission mode: {self.permission_mode}")
-        if self.active_plan_path:
-            lines.append(f"- Active plan: {self.active_plan_path}")
-        if self.active_skills:
-            lines.append("- Active skills: " + ", ".join(item[:100] for item in self.active_skills[-8:]))
-        if self.recent_files:
-            lines.append("- Recent files:")
-            lines.extend(f"  - {item.path[:500]} ({item.operation[:40]})" for item in self.recent_files[-8:])
-        if self.current_tasks:
-            lines.append("- Current tasks:")
-            lines.extend(f"  - {task[:500]}" for task in self.current_tasks[-8:])
-        if self.last_verification:
-            lines.append(f"- Last verification: {self.last_verification[:500]}")
-        return "\n".join(lines)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "recent_files": [item.to_dict() for item in self.recent_files],
-            "active_skills": list(self.active_skills),
-            "active_plan_path": self.active_plan_path,
-            "permission_mode": self.permission_mode,
-            "current_tasks": list(self.current_tasks),
-            "last_verification": self.last_verification,
-            "workspace": self.workspace,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> RecoveryState:
-        data = data or {}
-        return cls(
-            recent_files=[
-                RecentFile.from_dict(item) for item in data.get("recent_files", []) if isinstance(item, dict)
-            ],
-            active_skills=[str(item) for item in data.get("active_skills", [])],
-            active_plan_path=data.get("active_plan_path"),
-            permission_mode=str(data.get("permission_mode", "default")),
-            current_tasks=[str(item) for item in data.get("current_tasks", [])],
-            last_verification=data.get("last_verification"),
-            workspace=str(data.get("workspace", "")),
-        )
-
-
-@dataclass(slots=True)
-class CompactBoundary:
-    version: int
-    summary: str
-    compacted_message_count: int
-    before_tokens: int
-    after_tokens: int
-    protected_tail_count: int
-    artifact_ids: list[str]
-    created_at: float
-    summary_method: str = "legacy"
-    summary_calls: int = 0
-    summary_chunks: int = 0
-    warning: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "version": self.version,
-            "summary": self.summary,
-            "compacted_message_count": self.compacted_message_count,
-            "before_tokens": self.before_tokens,
-            "after_tokens": self.after_tokens,
-            "protected_tail_count": self.protected_tail_count,
-            "artifact_ids": list(self.artifact_ids),
-            "created_at": self.created_at,
-            "summary_method": self.summary_method,
-            "summary_calls": self.summary_calls,
-            "summary_chunks": self.summary_chunks,
-            "warning": self.warning,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> CompactBoundary:
-        return cls(
-            version=int(data.get("version", 1)),
-            summary=str(data.get("summary", "")),
-            compacted_message_count=int(data.get("compacted_message_count", 0)),
-            before_tokens=int(data.get("before_tokens", 0)),
-            after_tokens=int(data.get("after_tokens", 0)),
-            protected_tail_count=int(data.get("protected_tail_count", 0)),
-            artifact_ids=[str(item) for item in data.get("artifact_ids", [])],
-            created_at=float(data.get("created_at", 0.0)),
-            summary_method=str(data.get("summary_method", "legacy")),
-            summary_calls=int(data.get("summary_calls", 0)),
-            summary_chunks=int(data.get("summary_chunks", 0)),
-            warning=str(data.get("warning", "")),
-        )
-
-
-@dataclass(slots=True)
-class CompactCircuitBreaker:
-    attempts: int = 0
-    last_fingerprint: str = ""
-    last_before_tokens: int = 0
-    last_after_tokens: int = 0
-    max_attempts: int = MAX_COMPACTION_ATTEMPTS
-    minimum_reduction_ratio: float = MINIMUM_COMPACTION_REDUCTION_RATIO
-    blocked_reason: str = ""
-
-    def can_attempt(self, fingerprint: str) -> bool:
-        if self.attempts >= self.max_attempts:
-            self.blocked_reason = "maximum consecutive compaction attempts reached"
-            return False
-        if self.last_fingerprint == fingerprint and self.attempts > 0:
-            self.blocked_reason = "the context is unchanged since the previous compaction attempt"
-            return False
-        self.blocked_reason = ""
-        return True
-
-    def record(self, *, fingerprint: str, before_tokens: int, after_tokens: int, accepted: bool) -> None:
-        self.last_fingerprint = fingerprint
-        self.last_before_tokens = before_tokens
-        self.last_after_tokens = after_tokens
-        self.attempts = 0 if accepted else self.attempts + 1
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "attempts": self.attempts,
-            "last_fingerprint": self.last_fingerprint,
-            "last_before_tokens": self.last_before_tokens,
-            "last_after_tokens": self.last_after_tokens,
-            "max_attempts": self.max_attempts,
-            "minimum_reduction_ratio": self.minimum_reduction_ratio,
-            "blocked_reason": self.blocked_reason,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> CompactCircuitBreaker:
-        data = data or {}
-        return cls(
-            attempts=int(data.get("attempts", 0)),
-            last_fingerprint=str(data.get("last_fingerprint", "")),
-            last_before_tokens=int(data.get("last_before_tokens", 0)),
-            last_after_tokens=int(data.get("last_after_tokens", 0)),
-            max_attempts=int(data.get("max_attempts", MAX_COMPACTION_ATTEMPTS)),
-            minimum_reduction_ratio=float(data.get("minimum_reduction_ratio", MINIMUM_COMPACTION_REDUCTION_RATIO)),
-            blocked_reason=str(data.get("blocked_reason", "")),
-        )
-
-
-def context_fingerprint(messages: list[dict[str, Any]]) -> str:
-    payload = json.dumps(messages, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def _group_atomic_messages(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    """Group multi-tool batches and their thinking/progress prefix atomically."""
-    groups: list[list[dict[str, Any]]] = []
-    prefix: list[dict[str, Any]] = []
-    index = 0
-    while index < len(messages):
-        message = messages[index]
-        role = message.get("role")
-        if role in {"assistant_thinking", "assistant_progress"}:
-            prefix.append(message)
-            index += 1
-            continue
-        if role == "assistant_tool_call":
-            batch = list(prefix)
-            prefix.clear()
-            call_ids: set[str] = set()
-            while index < len(messages) and messages[index].get("role") == "assistant_tool_call":
-                call = messages[index]
-                batch.append(call)
-                if call.get("toolUseId"):
-                    call_ids.add(str(call.get("toolUseId")))
-                index += 1
-            while index < len(messages) and messages[index].get("role") == "tool_result":
-                result = messages[index]
-                if call_ids and str(result.get("toolUseId")) not in call_ids:
-                    break
-                batch.append(result)
-                index += 1
-            groups.append(batch)
-            continue
-        group = list(prefix)
-        prefix.clear()
-        group.append(message)
-        groups.append(group)
-        index += 1
-    if prefix:
-        groups.append(prefix)
-    return groups
-
-
-def validate_tool_pairs(messages: list[dict[str, Any]]) -> list[str]:
-    call_ids = {str(m.get("toolUseId")) for m in messages if m.get("role") == "assistant_tool_call"}
-    result_ids = {str(m.get("toolUseId")) for m in messages if m.get("role") == "tool_result"}
-    issues = [f"tool call without result: {item}" for item in sorted(call_ids - result_ids)]
-    issues.extend(f"tool result without call: {item}" for item in sorted(result_ids - call_ids))
-    return issues
 
 
 @dataclass
@@ -522,6 +108,8 @@ class ContextManager:
     # Optional callback used by compact_messages to LLM-summarize old turns.
     # Signature: (transcript_chunk) -> summary_text. None -> marked extractive checkpoint.
     summarizer: Any = None
+    # Supplies the current task-control snapshot for recovery evidence.
+    recovery_provider: RecoveryProvider | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if self.context_window == 0:
@@ -552,16 +140,7 @@ class ContextManager:
         self.update_runtime_state(workspace, permissions)
 
     def _summarize_dropped(self, dropped: list[dict[str, Any]], previous: str = "") -> tuple[str, int, int]:
-        if self.summarizer is None:
-            return _merge_rolling_summary(previous, _heuristic_summary(dropped)), 0, 0
-        result = summarize_transcript(
-            _render_messages_for_summary(dropped),
-            previous=previous,
-            summarize=self.summarizer,
-            estimate=estimate_tokens,
-            max_chars=MAX_ROLLING_SUMMARY_CHARS,
-        )
-        return result.text, result.calls, result.chunks
+        return summarize_dropped(dropped, previous, self.summarizer)
 
     def update_model(self, model: str) -> None:
         """Update model and adjust context window."""
@@ -594,57 +173,8 @@ class ContextManager:
         ok: bool,
     ) -> None:
         """Update durable recovery hints from a completed tool call."""
-        if tool_name in {
-            "read_file",
-            "write_file",
-            "edit_file",
-            "patch_file",
-            "modify_file",
-            "notebook_edit",
-            "code_intelligence",
-            "rename_symbol",
-            "grep_files",
-            "apply_patch",
-            "grep",
-            "glob",
-        }:
-            path = arguments.get("path") or arguments.get("file_path")
-            if isinstance(path, str):
-                operation = "error" if not ok else tool_name.removesuffix("_file")
-                self.recovery_state.remember_file(path, operation)
-        elif tool_name == "multi_edit":
-            for change in arguments.get("changes", []):
-                if isinstance(change, dict) and isinstance(change.get("file"), str):
-                    self.recovery_state.remember_file(change["file"], "multi_edit" if ok else "error")
-        elif tool_name == "load_skill" and ok:
-            name = arguments.get("name")
-            if isinstance(name, str) and name.strip():
-                skills = [item for item in self.recovery_state.active_skills if item != name.strip()]
-                skills.append(name.strip()[:100])
-                self.recovery_state.active_skills = skills[-8:]
-        elif tool_name == "todo_write" and ok:
-            todos = arguments.get("todos")
-            if isinstance(todos, list):
-                self.recovery_state.current_tasks = [
-                    str(item.get("content"))[:500]
-                    for item in todos
-                    if isinstance(item, dict) and item.get("status", "pending") != "completed" and item.get("content")
-                ][-8:]
-        elif tool_name in {"test_runner", "run_with_debug"}:
-            status = "passed" if ok else "failed"
-            first_line = next((line.strip() for line in output.splitlines() if line.strip()), "")
-            self.recovery_state.last_verification = f"{tool_name} {status}: {first_line}"[:500]
-        elif tool_name in {"task_dispatch", "task_retry"} and ok:
-            work_key = arguments.get("work_key") or arguments.get("attempt_id") or "work"
-            first_line = next((line.strip() for line in output.splitlines() if line.strip()), "")
-            entry = f"{tool_name}({work_key}): {first_line}"[:500]
-            tasks = [t for t in self.recovery_state.current_tasks if t != entry]
-            tasks.append(entry)
-            self.recovery_state.current_tasks = tasks[-8:]
-        elif tool_name in {"task_integrate", "task_deliver"}:
-            status = "passed" if ok else "failed"
-            first_line = next((line.strip() for line in output.splitlines() if line.strip()), "")
-            self.recovery_state.last_verification = f"{tool_name} {status}: {first_line}"[:500]
+
+        self.recovery_state.observe_tool_result(tool_name, arguments, output, ok)
 
     def get_stats(self) -> ContextStats:
         """Calculate current context statistics."""
@@ -718,42 +248,9 @@ class ContextManager:
             return self.messages
 
         target_tokens = min(int(self.context_window * COMPACT_TARGET_RATIO), int(self.compaction_ceiling() * 0.8))
-        system_messages = [m for m in self.messages if m.get("role") == "system" and not m.get("_compaction_marker")]
-        prior_markers = [m for m in self.messages if m.get("role") == "system" and m.get("_compaction_marker")]
-        other_messages = [m for m in self.messages if m.get("role") != "system"]
-        retained_markers: list[dict[str, Any]] = []
-        groups = _group_atomic_messages(other_messages)
-        protected_group_count = min(max(0, self.protected_recent_groups), len(groups))
-        droppable_count = len(groups) - protected_group_count
-        dropped: list[dict[str, Any]] = []
-        while droppable_count > 0:
-            retained = [message for group in groups for message in group]
-            candidate = system_messages + retained_markers + retained
-            if estimate_messages_tokens(candidate) <= target_tokens:
-                break
-            first_group = groups[0]
-            if len(retained) - len(first_group) < MIN_MESSAGES_TO_KEEP:
-                break
-            dropped.extend(groups.pop(0))
-            droppable_count -= 1
-
-        filtered = [message for group in groups for message in group]
-        call_ids = {str(m.get("toolUseId")) for m in filtered if m.get("role") == "assistant_tool_call"}
-        result_ids = {str(m.get("toolUseId")) for m in filtered if m.get("role") == "tool_result"}
-        repaired: list[dict[str, Any]] = []
-        for message in filtered:
-            role = message.get("role")
-            tool_use_id = str(message.get("toolUseId"))
-            if (
-                role == "tool_result"
-                and tool_use_id not in call_ids
-                or role == "assistant_tool_call"
-                and tool_use_id not in result_ids
-            ):
-                dropped.append(message)
-            else:
-                repaired.append(message)
-        filtered = repaired
+        system_messages, prior_markers, filtered, dropped, protected_tail_count = select_compaction_messages(
+            self.messages, target_tokens, self.protected_recent_groups
+        )
 
         if not dropped:
             self.last_compaction_error = "no eligible atomic message groups could be removed"
@@ -784,9 +281,6 @@ class ContextManager:
         }
         previous_artifact_ids = set(self.compact_boundaries[-1].artifact_ids) if self.compact_boundaries else set()
         artifact_ids = sorted(previous_artifact_ids | current_artifact_ids)[-MAX_ROLLING_ARTIFACT_IDS:]
-        protected_tail_count = (
-            sum(len(group) for group in groups[-protected_group_count:]) if protected_group_count else 0
-        )
         marker_body = (
             f"[Context compacted at {time.strftime('%H:%M:%S')}. "
             f"Previous {len(dropped)} messages summarized. "
@@ -798,13 +292,13 @@ class ContextManager:
         if warning:
             marker_body += "\n\nWARNING: " + warning
         marker_body += "\n\n" + self.recovery_state.render()
-        orch_recovery = _render_orchestration_recovery()
+        orch_recovery = _render_orchestration_recovery(self.recovery_provider)
         if orch_recovery:
             marker_body += "\n\n" + orch_recovery
         if artifact_ids:
             marker_body += "\n- Recoverable context artifacts: " + ", ".join(artifact_ids)
         compaction_marker = {"role": "system", "content": marker_body, "_compaction_marker": True}
-        compacted = system_messages + retained_markers + [compaction_marker] + filtered
+        compacted = system_messages + [compaction_marker] + filtered
         pairing_issues = validate_tool_pairs(compacted)
         after_estimated = estimate_messages_tokens(compacted)
         reduction_ratio = (before_estimated - after_estimated) / max(1, before_estimated)
@@ -963,19 +457,7 @@ def save_context_state(manager: ContextManager) -> None:
         "circuit_breaker": manager.circuit_breaker.to_dict(),
     }
 
-    temporary = None
-    try:
-        with NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=state_path.parent, suffix=".tmp", delete=False
-        ) as stream:
-            temporary = stream.name
-            stream.write(json.dumps(state, indent=2, ensure_ascii=False))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, state_path)
-    finally:
-        if temporary is not None:
-            Path(temporary).unlink(missing_ok=True)
+    atomic_write_json(state_path, state, trailing_newline=False, fsync=True)
 
 
 def load_context_state() -> ContextManager | None:
