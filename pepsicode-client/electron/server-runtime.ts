@@ -50,3 +50,13 @@ export function serverOrigins(renderer: string): string[] {
   const origin = new URL(renderer).origin;
   return origin === "null" ? ["null", "file://"] : ["null", "file://", origin];
 }
+
+// Links from model output must never replace the app window. Web and mail links
+// open in the system handler; everything else (file:, javascript:, custom
+// schemes) is dropped so model text cannot launch local programs.
+export function externalLink(candidate: string): string | null {
+  try {
+    const url = new URL(candidate);
+    return ["http:", "https:", "mailto:"].includes(url.protocol) ? url.href : null;
+  } catch { return null; }
+}

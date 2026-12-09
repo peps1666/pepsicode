@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore, type ModelCapabilities } from "../stores/session";
 import styles from "./ModelSettings.module.css";
 import ProviderSetup from "./ProviderSetup";
@@ -11,7 +12,7 @@ export const effortLabels: Record<string, string> = {
 };
 
 export default function ModelSettings({ onClose }: { onClose: () => void }) {
-  const { model, provider, providers, reasoningEffort, models, catalogError, loadProviderModels, isRunning, isMock, modelUpdating, updateModel } = useSessionStore();
+  const { model, provider, providers, reasoningEffort, models, catalogError, loadProviderModels, isRunning, isMock, modelUpdating, updateModel } = useSessionStore(useShallow((state) => ({ model: state.model, provider: state.provider, providers: state.providers, reasoningEffort: state.reasoningEffort, models: state.models, catalogError: state.catalogError, loadProviderModels: state.loadProviderModels, isRunning: state.isRunning, isMock: state.isMock, modelUpdating: state.modelUpdating, updateModel: state.updateModel })));
   const [setupProvider, setSetupProvider] = useState<string | null>(null);
   const [draftProvider, setDraftProvider] = useState(provider);
   const [choices, setChoices] = useState(models);

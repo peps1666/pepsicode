@@ -1,9 +1,10 @@
 import { useEffect } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore } from "../stores/session";
 import styles from "./SessionTree.module.css";
 
 export default function SessionTree({ onClose }: { onClose: () => void }) {
-  const { tree, refreshTree, checkoutEntry, forkSession, cloneSession, isRunning, branchUpdating, branchError } = useSessionStore();
+  const { tree, refreshTree, checkoutEntry, forkSession, cloneSession, isRunning, branchUpdating, branchError } = useSessionStore(useShallow((state) => ({ tree: state.tree, refreshTree: state.refreshTree, checkoutEntry: state.checkoutEntry, forkSession: state.forkSession, cloneSession: state.cloneSession, isRunning: state.isRunning, branchUpdating: state.branchUpdating, branchError: state.branchError })));
   const disabled = isRunning || branchUpdating;
   useEffect(() => { void refreshTree(); }, [refreshTree]);
   const run = (action: () => Promise<void>) => { void action().catch(() => {}); };

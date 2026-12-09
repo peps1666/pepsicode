@@ -5,11 +5,12 @@ import SessionList from "./sidebar/SessionList";
 import DetailsPanel from "./panels/DetailsPanel";
 import ServiceBanner from "./components/ServiceBanner";
 import { useConnectionStore } from "./stores/connection";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore, type InputMode } from "./stores/session";
 
 export default function App() {
   const { connect, status, error } = useConnectionStore();
-  const { initialize } = useSessionStore();
+  const { initialize } = useSessionStore(useShallow((state) => ({ initialize: state.initialize })));
 
   useEffect(() => {
     async function init() {

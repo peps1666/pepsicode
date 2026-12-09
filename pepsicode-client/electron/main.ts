@@ -1,11 +1,11 @@
-import { app, BrowserWindow, ipcMain, dialog } from "electron";
+import { app, BrowserWindow, ipcMain, dialog, shell } from "electron";
 import type { ChildProcess } from "node:child_process";
 import { mkdirSync, createWriteStream, readFileSync, type WriteStream } from "node:fs";
 import * as path from "node:path";
 import * as net from "node:net";
 import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { backendLaunch, serverOrigins, trustedRenderer } from "./server-runtime";
+import { backendLaunch, externalLink, serverOrigins, trustedRenderer } from "./server-runtime";
 import { launchBackend, stopBackend } from "./backend-process";
 import { buildInformation, describeBuild } from "./build-info";
 
@@ -64,6 +64,20 @@ function createWindow(): void {
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
   });
   mainWindow.setMenuBarVisibility(false);
+  const openExternally = (url: string) => {
+    const target = externalLink(url);
+    if (target) void shell.openExternal(target).catch((error) => backendLog?.write(`Open link failed: ${error.message}
+`));
+  };
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    openExternally(url);
+    return { action: "deny" };
+  });
+  mainWindow.webContents.on("will-navigate", (event, url) => {
+    if (trustedRenderer(url, rendererURL())) return;
+    event.preventDefault();
+    openExternally(url);
+  });
   void mainWindow.loadURL(rendererURL());
   if (!app.isPackaged && process.env.PEPSI_DEV_SERVER === "1") {
     mainWindow.webContents.openDevTools({ mode: "detach" });

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore, type ChatMessage, type InputMode } from "../stores/session";
 import MessageItem from "./MessageItem";
 import Composer from "./Composer";
@@ -45,7 +46,7 @@ function buildTimeline(messages: ChatMessage[]): TimelineBlock[] {
 }
 
 export default function ChatView({ onSend, frameControls }: { onSend: (input: string, mode?: InputMode) => Promise<void>; frameControls: FrameControls }) {
-  const { messages, isRunning, cwd, modelUpdating, permissionUpdating, sessionId, planMode, verification, task, branchUpdating, branchError, setDraft } = useSessionStore();
+  const { messages, isRunning, cwd, modelUpdating, permissionUpdating, sessionId, planMode, verification, task, branchUpdating, branchError, setDraft } = useSessionStore(useShallow((state) => ({ messages: state.messages, isRunning: state.isRunning, cwd: state.cwd, modelUpdating: state.modelUpdating, permissionUpdating: state.permissionUpdating, sessionId: state.sessionId, planMode: state.planMode, verification: state.verification, task: state.task, branchUpdating: state.branchUpdating, branchError: state.branchError, setDraft: state.setDraft })));
   const [treeOpen, setTreeOpen] = useState(false);
   const [view, setView] = useState<"chat" | "trace">("chat");
   const [continuationError, setContinuationError] = useState("");

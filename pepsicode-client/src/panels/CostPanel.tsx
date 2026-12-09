@@ -1,9 +1,10 @@
 import { useEffect } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore } from "../stores/session";
 import styles from "./Panels.module.css";
 
 export default function CostPanel() {
-  const { costData, contextData, cacheHitPercentage, refreshCost, refreshContext } = useSessionStore();
+  const { costData, contextData, cacheHitPercentage, refreshCost, refreshContext } = useSessionStore(useShallow((state) => ({ costData: state.costData, contextData: state.contextData, cacheHitPercentage: state.cacheHitPercentage, refreshCost: state.refreshCost, refreshContext: state.refreshContext })));
 
   useEffect(() => {
     refreshCost();

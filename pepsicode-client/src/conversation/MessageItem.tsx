@@ -1,11 +1,25 @@
-import ReactMarkdown from "react-markdown";
+import { memo } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore, type ChatMessage } from "../stores/session";
 import styles from "./MessageItem.module.css";
 import { taskOutcome } from "./taskOutcome";
 
-export default function MessageItem({ message }: { message: ChatMessage }) {
-  const { isRunning, branchUpdating, forkSession, regenerate } = useSessionStore();
+// Links leave through the Electron window-open handler, which only forwards
+// web and mail URLs to the system browser and never navigates the app window.
+const remarkPlugins = [remarkGfm];
+const markdownComponents: Components = {
+  a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+};
+
+// Memoized with per-field store selectors: a streaming delta replaces only the
+// last message object, so earlier messages skip re-parsing their Markdown.
+function MessageItem({ message }: { message: ChatMessage }) {
+  const { isRunning, branchUpdating, forkSession, regenerate } = useSessionStore(useShallow((state) => ({
+    isRunning: state.isRunning, branchUpdating: state.branchUpdating,
+    forkSession: state.forkSession, regenerate: state.regenerate,
+  })));
   if (message.isError) {
     return (
       <div className={styles.errorMessage} role="alert">
@@ -35,9 +49,11 @@ export default function MessageItem({ message }: { message: ChatMessage }) {
   return (
     <div className={styles.assistantMessage}>
       <div className={styles.markdown}>
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content || (message.isStreaming ? "▋" : "")}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={remarkPlugins} components={markdownComponents}>{message.content || (message.isStreaming ? "▋" : "")}</ReactMarkdown>
       </div>
       {message.task && message.task.status !== "answered" && <p className={styles.taskOutcome} role="status">检查记录：{taskOutcome(message.task)}</p>}
     </div>
   );
 }
+
+export default memo(MessageItem);

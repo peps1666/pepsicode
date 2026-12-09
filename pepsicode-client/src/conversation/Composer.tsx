@@ -1,5 +1,6 @@
 import { useState, useRef, useCallback, useEffect, type KeyboardEvent } from "react";
 import styles from "./Composer.module.css";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore, type InputMode } from "../stores/session";
 import { commandDraft, matchingCommands, type SlashCommandInfo } from "./commandCompletion";
 import Icon from "../components/Icon";
@@ -27,7 +28,7 @@ interface ComposerProps {
 export default function Composer({ onSend, disabled, running, onOpenSettings }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const permissionsRef = useRef<HTMLDetailsElement>(null);
-  const { accessMode, permissionUpdating, updatePermissions, setWorkspaceDefaultPermissions, cacheHitPercentage, latestUsage, contextData, pendingInputs, draft: input, setDraft: setInput, removeQueuedInput, cancelTurn, isStopping } = useSessionStore();
+  const { accessMode, permissionUpdating, updatePermissions, setWorkspaceDefaultPermissions, cacheHitPercentage, latestUsage, contextData, pendingInputs, draft: input, setDraft: setInput, removeQueuedInput, cancelTurn, isStopping } = useSessionStore(useShallow((state) => ({ accessMode: state.accessMode, permissionUpdating: state.permissionUpdating, updatePermissions: state.updatePermissions, setWorkspaceDefaultPermissions: state.setWorkspaceDefaultPermissions, cacheHitPercentage: state.cacheHitPercentage, latestUsage: state.latestUsage, contextData: state.contextData, pendingInputs: state.pendingInputs, draft: state.draft, setDraft: state.setDraft, removeQueuedInput: state.removeQueuedInput, cancelTurn: state.cancelTurn, isStopping: state.isStopping })));
   const [inputMode, setInputMode] = useState<InputMode>("steer");
   const [submitting, setSubmitting] = useState(false);
   const [sendError, setSendError] = useState("");
@@ -36,8 +37,8 @@ export default function Composer({ onSend, disabled, running, onOpenSettings }: 
   const [permissionError, setPermissionError] = useState("");
   const [permissionNotice, setPermissionNotice] = useState("");
   const [permissionsOpen, setPermissionsOpen] = useState(false);
-  const { commands, refreshCommands, commandDiagnostics, commandError, cwd } = useSessionStore();
-  const { model, models, reasoningEffort, isMock } = useSessionStore();
+  const { commands, refreshCommands, commandDiagnostics, commandError, cwd } = useSessionStore(useShallow((state) => ({ commands: state.commands, refreshCommands: state.refreshCommands, commandDiagnostics: state.commandDiagnostics, commandError: state.commandError, cwd: state.cwd })));
+  const { model, models, reasoningEffort, isMock } = useSessionStore(useShallow((state) => ({ model: state.model, models: state.models, reasoningEffort: state.reasoningEffort, isMock: state.isMock })));
   const modelName = models.find((item) => item.id === model)?.name || model;
   const [selectedCommand, setSelectedCommand] = useState(0);
   const [commandMenuOpen, setCommandMenuOpen] = useState(true);

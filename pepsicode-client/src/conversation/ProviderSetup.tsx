@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore, type ModelCapabilities, type ProviderDraft } from "../stores/session";
 import styles from "./ModelSettings.module.css";
 import Select from "../components/Select";
@@ -6,7 +7,7 @@ import Button from "../components/Button";
 import Icon from "../components/Icon";
 
 export default function ProviderSetup({ initialProvider = "deepseek", onDone, onCancel }: { initialProvider?: string; onDone: () => void; onCancel: () => void }) {
-  const { probeProvider, saveProvider, cancelProviderSetup, providers } = useSessionStore();
+  const { probeProvider, saveProvider, cancelProviderSetup, providers } = useSessionStore(useShallow((state) => ({ probeProvider: state.probeProvider, saveProvider: state.saveProvider, cancelProviderSetup: state.cancelProviderSetup, providers: state.providers })));
   function newDraft(id: string): ProviderDraft {
     const preset = providers.find(item => item.id === id);
     return { provider: id, name: id === "custom" ? "" : preset?.name || id, baseUrl: preset?.baseUrl || "", authType: "bearer", apiKey: "", modelsUrl: "" };

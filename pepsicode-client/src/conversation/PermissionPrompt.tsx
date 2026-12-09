@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore, type PermissionRequest } from "../stores/session";
 import Button from "../components/Button";
 import Icon from "../components/Icon";
@@ -6,7 +7,7 @@ import { permissionChoice, permissionPresentation } from "./permissionPresentati
 import styles from "./PermissionPrompt.module.css";
 
 export default function PermissionPrompt() {
-  const { pendingPermission, approvePermission } = useSessionStore();
+  const { pendingPermission, approvePermission } = useSessionStore(useShallow((state) => ({ pendingPermission: state.pendingPermission, approvePermission: state.approvePermission })));
   return pendingPermission ? <PermissionCard key={pendingPermission.prompt_id} request={pendingPermission} approve={approvePermission} /> : null;
 }
 

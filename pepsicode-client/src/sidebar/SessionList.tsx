@@ -1,4 +1,5 @@
 import { useState, useCallback, useEffect, useRef } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useSessionStore } from "../stores/session";
 import { useProjectsStore, projectKey, projectName } from "../stores/projects";
 import styles from "./SessionList.module.css";
@@ -14,7 +15,7 @@ export default function SessionList() {
   const {
     sessionId, cwd, sessions, sessionsLoading, isRunning, branchUpdating,
     modelUpdating, permissionUpdating, createSession, resumeSession, switchCwd,
-  } = useSessionStore();
+  } = useSessionStore(useShallow((state) => ({ sessionId: state.sessionId, cwd: state.cwd, sessions: state.sessions, sessionsLoading: state.sessionsLoading, isRunning: state.isRunning, branchUpdating: state.branchUpdating, modelUpdating: state.modelUpdating, permissionUpdating: state.permissionUpdating, createSession: state.createSession, resumeSession: state.resumeSession, switchCwd: state.switchCwd })));
   const { projects, byProject, rememberProject, setExpanded, loadSessions, syncSessions } = useProjectsStore();
   const [switching, setSwitching] = useState(false);
   const [actionError, setActionError] = useState("");
