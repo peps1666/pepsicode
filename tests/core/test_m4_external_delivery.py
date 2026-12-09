@@ -14,10 +14,14 @@ from pathlib import Path
 
 import pytest
 
+from pepsicode.core.session import create_new_session
+from pepsicode.execution.runtime import ExecutionScope
 from pepsicode.orchestration import external_delivery
 from pepsicode.orchestration.candidate import record_candidate
+from pepsicode.orchestration.environment import snapshot_directory_files
 from pepsicode.orchestration.external_delivery import DeliveryError, deliver_integration
 from pepsicode.orchestration.integration import integrate_candidates, run_integration_acceptance
+from pepsicode.permissions import PermissionManager
 from tests.core.test_m4_delivery import make_project, settle  # noqa: F401 — fixture helper reuse
 
 
@@ -53,6 +57,47 @@ def test_local_delivery_is_the_default(accepted_integration, monkeypatch):
     assert delivery["head_sha"] == record["head_sha"]
     # No remote interaction happened.
     assert not any(attempt.get("outcome") == "pushing" for attempt in delivery["attempts"])
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_directory_delivery_requires_approval_to_delete(tmp_path, monkeypatch, allow):
+    monkeypatch.setattr("pepsicode.approval.store.PEPSI_CODE_PERMISSIONS_PATH", tmp_path / "permissions.json")
+    target = tmp_path / "obsolete.txt"
+    target.write_text("old contents", encoding="utf-8")
+    integration = {
+        "integration_id": "directory-test",
+        "task_id": "task-test",
+        "revision": 1,
+        "state": "accepted",
+        "acceptance": {"valid": True},
+        "workspace_kind": "directory",
+        "worktree": str(tmp_path / "checkout"),
+        "baseline_files": snapshot_directory_files(tmp_path),
+        "changes": {"deleted": [target.name]},
+    }
+    monkeypatch.setattr(external_delivery, "validate_integration", lambda *args: integration)
+    approvals = []
+
+    def prompt(request):
+        approvals.append(request)
+        return {"decision": "allow_once" if allow else "deny"}
+
+    session = create_new_session(str(tmp_path))
+    permissions = PermissionManager(str(tmp_path), mode="ask", prompt=prompt)
+    try:
+        scope = ExecutionScope(str(tmp_path), permissions=permissions)
+        if allow:
+            delivery = deliver_integration(session, scope, integration["integration_id"])
+            assert delivery["status"] == "local"
+            assert not target.exists()
+        else:
+            with pytest.raises(PermissionError):
+                deliver_integration(session, scope, integration["integration_id"])
+            assert target.read_text(encoding="utf-8") == "old contents"
+    finally:
+        permissions.close()
+    assert len(approvals) == 1
+    assert "Delete file" in "\n".join(approvals[0]["details"])
 
 
 def _bare_remote(tmp_path):

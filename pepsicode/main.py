@@ -224,6 +224,7 @@ def main() -> None:
             runtime=runtime,
             tools=tools,
             model=services.model,
+            context_manager=services.context_manager,
             messages=messages,
             cwd=cwd,
             permissions=permissions,

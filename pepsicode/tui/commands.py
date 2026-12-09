@@ -30,6 +30,7 @@ from pepsicode.llm.mock_model import MockModelAdapter
 from pepsicode.llm.model_settings import image_input_error, model_selection_error
 from pepsicode.llm.providers import PROVIDERS, provider_runtime
 from pepsicode.permissions import PermissionManager
+from pepsicode.runtime_bootstrap import BRANCH_METHODS, parse_branch_command, regenerate_session, select_session_branch
 from pepsicode.tooling import ToolContext
 from pepsicode.tui.command_picker import CommandOption, CommandPicker
 from pepsicode.tui.image_input import image_message, pasted_image_path
@@ -395,33 +396,33 @@ def _handle_input(
         return True
 
     regenerated_prompt = None
-    if input_text.split()[0] in {"/tree", "/fork", "/clone", "/retry"}:
+    if input_text.split()[0] in (*BRANCH_METHODS, "/retry"):
         if state.session is None:
             state.session = create_new_session(args.cwd)
         app._snapshot_session(args, state)
         _queue_ui_write(state, app.save_session, state.session)
-        parts = input_text.split()
         try:
-            if len(parts) > (1 if parts[0] in {"/clone", "/retry"} else 2):
-                raise ValueError("Usage: /tree [entry-id], /fork [user-entry-id], /clone, /retry")
-            if parts[0] in {"/tree", "/fork"} and len(parts) == 1:
+            command, entry_id = parse_branch_command(
+                input_text, usage="Usage: /tree [entry-id], /fork [user-entry-id], /clone, /retry"
+            )
+            if command in {"/tree", "/fork"} and entry_id is None:
                 view = tree_view(state.session)
                 options = []
                 for node in view["nodes"]:
-                    if parts[0] == "/fork" and node["role"] != "user":
+                    if command == "/fork" and node["role"] != "user":
                         continue
                     preview = " ".join("".join(c if c.isprintable() else " " for c in node["preview"]).split())
                     label = f"{'●' if node['active'] else '○'} {'你' if node['role'] == 'user' else '助手'}：{preview or '（空消息）'}"
-                    options.append(CommandOption(label, f"{parts[0]} {node['id']}"))
+                    options.append(CommandOption(label, f"{command} {node['id']}"))
                 state.command_picker = CommandPicker(
-                    "选择分叉起点" if parts[0] == "/fork" else "选择对话位置",
+                    "选择分叉起点" if command == "/fork" else "选择对话位置",
                     options,
                     note="选择后文件保持现状；选择用户消息会取回草稿。",
                 )
                 rerender()
                 return False
-            if parts[0] == "/retry":
-                regenerated_prompt = prepare_regeneration(state.session)
+            if command == "/retry":
+                regenerated_prompt, input_text = regenerate_session(state.session, prepare=prepare_regeneration)
                 args.messages = list(state.session.messages)
                 if args.context_manager:
                     args.context_manager.select_branch(args.messages, args.cwd, args.permissions)
@@ -429,17 +430,12 @@ def _handle_input(
                 state.transcript = [app._restore_transcript_entry(entry) for entry in state.session.transcript_entries]
                 _sync_transcript_index(state)
                 state.next_entry_id = max(state.entry_by_id, default=0) + 1
-                input_text = regenerated_prompt.get("displayContent", regenerated_prompt["content"])
                 if args.runtime is not None:
                     args.runtime.pop("_lastVerification", None)
             else:
-                if parts[0] == "/tree":
-                    draft = checkout_entry(state.session, parts[1])
-                    selected = state.session
-                else:
-                    selected, draft = copy_session(
-                        state.session, entry_id=parts[1] if len(parts) > 1 else None, clone=parts[0] == "/clone"
-                    )
+                selected, draft = select_session_branch(
+                    state.session, BRANCH_METHODS[command], entry_id, checkout=checkout_entry, copy=copy_session
+                )
                 _queue_ui_write(state, app.save_session, selected)
                 app._restore_session_into_state(args, state, selected)
                 state.input, state.cursor_offset = draft, len(draft)

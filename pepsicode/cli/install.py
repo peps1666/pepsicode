@@ -8,9 +8,9 @@ from __future__ import annotations
 import os
 import stat
 import sys
-import tempfile
 from pathlib import Path
 
+from pepsicode.atomic_io import atomic_write_text
 from pepsicode.config import (
     PEPSI_CODE_DIR,
     PEPSI_CODE_SETTINGS_PATH,
@@ -113,18 +113,7 @@ def _install_launcher_script() -> tuple[str, str, str] | None:
     try:
         target_bin_dir.mkdir(parents=True, exist_ok=True)
 
-        # Atomic write
-        fd, tmp_path = tempfile.mkstemp(dir=str(target_bin_dir), suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(launcher_script)
-            os.replace(tmp_path, str(launcher_path))
-        except Exception:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
+        atomic_write_text(launcher_path, launcher_script)
 
         # Make executable on Unix-like systems
         if sys.platform != "win32":

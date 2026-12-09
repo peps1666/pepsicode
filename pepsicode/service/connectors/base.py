@@ -10,12 +10,12 @@ reconnects never trigger duplicate work.
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from pepsicode.atomic_io import atomic_write_json
 
 SEEN_IDS_LIMIT = 2048
 
@@ -86,21 +86,11 @@ class ConnectorManager:
         payload = {"version": 1, "seen": sorted(self._seen.get(name, set()))[-SEEN_IDS_LIMIT:]}
         path = self._state_path(name)
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = None
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
-            ) as stream:
-                temporary = Path(stream.name)
-                json.dump(payload, stream, ensure_ascii=False)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, path)
+            atomic_write_json(path, payload, indent=None, trailing_newline=False, fsync=True)
         except OSError:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-            # Dedup state is best-effort on disk; the in-memory set still
-            # prevents duplicates within this process lifetime.
+            # The in-memory set still prevents duplicates within this process lifetime.
+            pass
 
     # -- polling -------------------------------------------------------------
 

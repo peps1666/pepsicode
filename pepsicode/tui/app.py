@@ -15,8 +15,8 @@ from typing import Any
 from pepsicode.core.session import save_session
 from pepsicode.hooks import HookEngine, HookEvent
 from pepsicode.llm.cost_tracker import CostTracker
-from pepsicode.llm.model_settings import update_context_window
 from pepsicode.permissions import PermissionManager
+from pepsicode.runtime_bootstrap import create_context_manager
 from pepsicode.tooling import ToolRegistry
 from pepsicode.tui.chrome import _cached_terminal_size, invalidate_terminal_size_cache
 from pepsicode.tui.idle_sharks import FRAME_INTERVAL
@@ -128,6 +128,7 @@ def run_tty_app(
     trace_manager: Any | None = None,
     hook_engine: HookEngine | None = None,
     memory: Any | None = None,
+    context_manager: Any | None = None,
 ) -> list[ChatMessage]:
     """Event-driven full-screen TTY application, ported from the TypeScript version.
 
@@ -142,14 +143,8 @@ def run_tty_app(
     # resolve the entry points after the app module has initialized.
     from . import app
 
-    context_manager = None
-    if runtime:
-        from pepsicode.context.context_manager import ContextManager
-
-        context_manager = ContextManager(model=runtime.get("model", "default"))
-        update_context_window(runtime, context_manager)
-        if hasattr(model, "summarize"):
-            context_manager.summarizer = model.summarize
+    if context_manager is None:
+        context_manager = create_context_manager(runtime, model)
 
     args = TtyAppArgs(
         runtime=runtime,

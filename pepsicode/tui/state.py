@@ -8,7 +8,7 @@ import threading
 from bisect import bisect_right
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -29,7 +29,6 @@ from pepsicode.core.session import (
     same_workspace,
 )
 from pepsicode.core.session_tree import rebuild_transcript, record_messages
-from pepsicode.core.state import AppState, Store, create_app_store
 from pepsicode.core.verification import restore_verification_state, snapshot_verification_state
 from pepsicode.hooks import HookContext, HookEngine, HookEvent
 from pepsicode.llm.cost_tracker import CostTracker
@@ -191,8 +190,6 @@ class ScreenState:
     io_completions: SimpleQueue[Callable[[], None]] = field(default_factory=SimpleQueue, init=False, repr=False)
     autosave_pending: Future | None = field(default=None, init=False, repr=False)
     session_changed: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
-    # State management (Zustand-style)
-    app_state: Store[AppState] | None = None
     # Cost tracking
     cost_tracker: CostTracker | None = None
     # Background agent thread
@@ -507,17 +504,6 @@ def _restore_session_into_state(
     state.input = ""
     state.cursor_offset = 0
     state.status = f"Resumed session {session.session_id[:8]}"
-    if state.app_state:
-
-        def update_app_state(app_state: AppState) -> AppState:
-            app_state.session_id = session.session_id
-            app_state.workspace = session.workspace
-            app_state.message_count = len(session.messages)
-            app_state.model = args.runtime.get("model", "unknown") if args.runtime else "unknown"
-            app_state.update_timestamp()
-            return app_state
-
-        state.app_state.set_state(update_app_state)
 
 
 def _mark_running_tools_as_error(state: ScreenState, message: str) -> None:
@@ -697,8 +683,6 @@ def _sync_model_settings_state(args: TtyAppArgs, state: ScreenState) -> None:
         state.session.messages = list(args.messages)
         if state.autosave:
             state.autosave.mark_dirty()
-    if state.app_state:
-        state.app_state.set_state(lambda current: replace(current, model=args.runtime["model"]))
 
 
 def _initialize_screen_state(
@@ -706,7 +690,7 @@ def _initialize_screen_state(
 ) -> ScreenState | None:
     from . import app
 
-    runtime, cwd, permissions = args.runtime, args.cwd, args.permissions
+    cwd, permissions = args.cwd, args.permissions
     # Session initialization
     session: SessionData | None = None
 
@@ -748,15 +732,6 @@ def _initialize_screen_state(
     restore_verification_state(args.tools, args.runtime, session.verification_state, session.messages)
     _restore_model_settings(args, session)
 
-    # Initialize AppState store (Zustand-style)
-    app_state_store = create_app_store(
-        {
-            "session_id": session.session_id,
-            "workspace": cwd,
-            "model": runtime.get("model", "unknown") if runtime else "unknown",
-        }
-    )
-
     # Initialize CostTracker -- reuse the one provided by the caller (so
     # sub-agent token usage recorded via the Task tool is visible) or create a
     # fresh one for this session.
@@ -766,7 +741,6 @@ def _initialize_screen_state(
         history=load_history_entries(),
         session=session,
         autosave=AutosaveManager(session),
-        app_state=app_state_store,
         cost_tracker=cost_tracker,
     )
     state.history_index = len(state.history)

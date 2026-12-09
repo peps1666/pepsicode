@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import re
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from pepsicode.atomic_io import atomic_write_text
 
 ARTIFACT_ID_PATTERN = re.compile(r"^ctx_[0-9a-f]{24}$")
 ARTIFACT_REFERENCE_PATTERN = re.compile(r"\bctx_[0-9a-f]{24}\b")
@@ -58,17 +58,7 @@ class ContextArtifactStore:
         target = self._path_for(artifact_id)
         self.root.mkdir(parents=True, exist_ok=True)
         if not target.exists():
-            fd, temp_name = tempfile.mkstemp(prefix=f".{artifact_id}-", suffix=".tmp", dir=self.root)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-                    handle.write(content)
-                os.replace(temp_name, target)
-            except Exception:
-                try:
-                    os.unlink(temp_name)
-                except OSError:
-                    pass
-                raise
+            atomic_write_text(target, content, newline="")
         return ContextArtifact(
             artifact_id=artifact_id,
             tool_name=tool_name,

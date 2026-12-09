@@ -325,10 +325,10 @@ def test_child_local_cancel_handle_cannot_detach_parent_cancellation(tmp_path):
 
 
 def test_direct_memory_tool_cannot_write_or_update_prompt_memory_when_denied(tmp_path, monkeypatch):
-    from pepsicode.context import memory_store
+    from pepsicode.context import memory
     from pepsicode.context.memory import MemoryManager, MemoryScope
 
-    monkeypatch.setattr(memory_store, "PEPSI_CODE_DIR", tmp_path / "user-home")
+    monkeypatch.setattr(memory, "PEPSI_CODE_DIR", tmp_path / "user-home")
     manager = MemoryManager(str(tmp_path))
     permissions = PermissionManager(str(tmp_path), mode="read_only")
     context = ToolContext(str(tmp_path), permissions=permissions, memory=manager)
