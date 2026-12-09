@@ -169,7 +169,9 @@ def test_stream_header_and_hit_testing_with_activity_and_sidebar(tmp_path, monke
         app._handle_selection_event(
             state, MouseEvent(action=action, x=state.agent_panel_start_col + 1, y=sidebar_y), lambda: None
         )
-    assert node.trace_id in state.transcript[-1].body
+    assert state.agent_panel_selected_id == node.trace_id
+    assert state.transcript[-1].body == "done"
+    assert state.expanded_activity_groups == {2}
 
     # Short screen (< 14 rows): top header is omitted to preserve transcript height.
     monkeypatch.setattr(app, "_get_terminal_size", lambda: (40, 12))
@@ -177,6 +179,40 @@ def test_stream_header_and_hit_testing_with_activity_and_sidebar(tmp_path, monke
     app._render_stream_screen(args, state)
     capsys.readouterr()
     assert not strip_ansi(state.frame_renderer._content[0]).strip().startswith("pepsicode ·")
+
+
+@pytest.mark.parametrize("tool", ["task", "task_dispatch"])
+def test_clicking_folded_turn_subagent_row_opens_right_panel(tmp_path, monkeypatch, tool):
+    session = sessions.create_new_session(str(tmp_path))
+    node = session.agent_traces.create(agent_type="explore", name="Explore", parent_call_id="calling-step")
+    args = SimpleNamespace(
+        cwd=str(tmp_path),
+        runtime={"model": "test-model"},
+        permissions=SimpleNamespace(is_plan_mode=False, access_mode=SimpleNamespace(value="auto")),
+    )
+    entry = (
+        TranscriptEntry(2, "tool", "Dispatch accepted", tool, "success", callId="calling-step")
+        if tool == "task_dispatch"
+        else TranscriptEntry(2, "tool", f"Completed\nTrace: {node.trace_id}", tool, "success")
+    )
+    state = app.ScreenState(
+        session=session,
+        sidebar_mode="closed",
+        transcript=[TranscriptEntry(1, "user", "start"), entry, TranscriptEntry(3, "assistant", "done")],
+    )
+    state.frame_renderer.draw = lambda *_: None
+    monkeypatch.setattr(app, "_get_terminal_size", lambda: (132, 30))
+    app._render_stream_screen(args, state)
+    [(y, trace_id)] = state.subagent_row_traces.items()
+    assert trace_id == node.trace_id
+    for action in ("press", "release"):
+        app._handle_selection_event(state, MouseEvent(action, 5, y), lambda: None)
+    app._render_stream_screen(args, state)
+    assert state.sidebar_mode == "open"
+    assert state.agent_panel_selected_id == node.trace_id
+    assert ("back", None) in state.agent_panel_actions.values()
+    assert not state.expanded_activity_groups
+    assert len(state.transcript) == 3
 
 
 def test_markdown_fenced_code_block_has_uniform_width_and_handles_streaming() -> None:

@@ -79,6 +79,7 @@ def admit_work(
     limit: int = 32,
     active_limit: int = 32,
     receipt_key=None,
+    parent_call_id: str | None = None,
 ):
     """Persist a queued work item and launch effect together, or reject it.
 
@@ -135,6 +136,8 @@ def admit_work(
             "digest": digest,
             "specification": json.loads(encoded),
         }
+        if parent_call_id:
+            item["parent_call_id"] = parent_call_id
         accepted = _append_attempt(state, item)
         if receipt_key:
             receipts[receipt_key] = accepted["attempt_id"]
@@ -280,6 +283,7 @@ def retry_work(
     max_auto_retries=1,
     queue_limit=32,
     active_limit=32,
+    parent_call_id: str | None = None,
 ):
     """Admit one replacement for a confirmed failure or answered question.
 
@@ -362,6 +366,8 @@ def retry_work(
             item["repair_of"] = attempt_id
             record_repair(state, old["work_id"], repair_fingerprint)
         item["run_id"] = _run_identity(state, session, task_id)
+        if parent_call_id:
+            item["parent_call_id"] = parent_call_id
         return _append_attempt(state, item)
 
 

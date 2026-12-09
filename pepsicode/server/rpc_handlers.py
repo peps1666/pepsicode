@@ -192,7 +192,11 @@ async def _agent_snapshot(call: RpcCall) -> Any:
     if trace_id is not None and (not isinstance(trace_id, str) or not 0 < len(trace_id) <= 64):
         raise ValueError("Invalid trace_id")
     return await asyncio.to_thread(
-        app_attr("session_trace_view", session_trace_view), data, offset=offset, trace_id=trace_id
+        app_attr("session_trace_view", session_trace_view),
+        data,
+        offset=offset,
+        trace_id=trace_id,
+        live_first=trace_id is None,
     )
 
 
@@ -267,7 +271,7 @@ async def _session_create(call: RpcCall) -> Any:
         server._maybe_service_resume(session, emit, loop)
     return {
         "session_id": data.session_id,
-        "agents": app_attr("session_trace_view", session_trace_view)(data),
+        "agents": app_attr("session_trace_view", session_trace_view)(data, live_first=True),
         "cwd": session.cwd,
         **(
             {
@@ -359,7 +363,7 @@ async def _session_resume(call: RpcCall) -> Any:
         "verification": (session.runtime or {}).get("_lastVerification"),
         "pending_inputs": loaded.task_control.get("inbox", {}).get("pending", []),
         "task": loaded.task_control.get("task"),
-        "agents": app_attr("session_trace_view", session_trace_view)(loaded),
+        "agents": app_attr("session_trace_view", session_trace_view)(loaded, live_first=True),
         "workspace": session.cwd,
         "profile": loaded.profile,
         **session.model_settings(),

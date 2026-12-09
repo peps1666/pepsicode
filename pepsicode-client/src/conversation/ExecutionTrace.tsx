@@ -6,19 +6,14 @@ import Icon from "../components/Icon";
 import Button from "../components/Button";
 import styles from "./ExecutionTrace.module.css";
 import { hasCurrentAcceptance, satisfiedCount, taskOutcome } from "./taskOutcome";
+import { formatAgentStage } from "./subagentPresentation";
 
-const agentStages: Record<string, string> = {
-  queued: "排队中", stop_requested: "正在停止",
-  starting: "正在启动", idle: "等待下一步", running: "运行中", completed: "已返回",
-  waiting_user: "等待回复", awaiting_continuation: "等待继续", waiting_approval: "等待审批",
-  pending_verification: "结果待核验", reported_blocked: "Worker 报告受阻", reported_failed: "Worker 报告失败",
-  verified: "父任务验收通过",
-  reported_dropped: "Worker 报告放弃", stale_result: "旧版本结果", recovery_pending: "中断待核对",
-  unknown: "结果未知", cancelled: "已停止", timed_out: "超时", failed: "失败", blocked: "受阻",
-  budget_exhausted: "达到预算或执行限制",
-};
-
-function AgentCards({ canReply, running, onSelectCall }: { canReply: boolean; running: boolean; onSelectCall: (id: string) => void }) {
+function AgentCards({ canReply, running, onSelectCall, onInspectSubagent }: {
+  canReply: boolean;
+  running: boolean;
+  onSelectCall: (id: string) => void;
+  onInspectSubagent?: (traceId?: string | null) => void;
+}) {
   const live = useSessionStore(state => state.agents);
   const fetchAgents = useSessionStore(state => state.fetchAgents);
   const stopWorker = useSessionStore(state => state.stopWorker);
@@ -33,8 +28,13 @@ function AgentCards({ canReply, running, onSelectCall }: { canReply: boolean; ru
     {error && <p role="alert">{error}</p>}
     {view.records.map(agent => <details key={agent.trace_id} className={styles.agentCard}>
       <summary>
-        <strong>{agent.name}</strong> · {agentStages[agent.stage] || agent.stage}
+        <strong>{agent.name}</strong> · {formatAgentStage(agent)}
         {agent.historical && " · 历史分支"} · {formatDuration(agent.elapsed_seconds * 1000)}
+        {onInspectSubagent && <button type="button" onClick={event => {
+          event.preventDefault();
+          event.stopPropagation();
+          onInspectSubagent(agent.trace_id);
+        }}>侧边查看</button>}
         <small>{agent.task}</small>
         {agent.activities.map(activity => <small key={activity.id}>{activity.summary}</small>)}
       </summary>
@@ -75,10 +75,12 @@ function AgentCards({ canReply, running, onSelectCall }: { canReply: boolean; ru
   </section>;
 }
 
-export default function ExecutionTrace({ messages, running, verification, taskReport, canContinue, onContinue }: {
+export default function ExecutionTrace({ messages, running, verification, taskReport, canContinue, onContinue, focusedCall, onInspectSubagent }: {
   messages: ChatMessage[]; running: boolean; verification: VerificationReport | null;
   taskReport?: TaskReport | null;
   canContinue: boolean; onContinue: (row: TraceRow) => void;
+  focusedCall?: { callId: string } | null;
+  onInspectSubagent?: (traceId?: string | null) => void;
 }) {
   const rows = useMemo(() => buildTrajectory(messages, running, verification), [messages, running, verification]);
   const [query, setQuery] = useState("");
@@ -88,6 +90,7 @@ export default function ExecutionTrace({ messages, running, verification, taskRe
   const selected = useMemo(() => rows.find(row => row.id === selectedId), [rows, selectedId]);
   const ledger = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  const handledFocus = useRef<typeof focusedCall>(null);
   const task = useMemo(() => taskReport !== undefined ? taskReport : messages[findLastIndex(messages, message => message.task)]?.task, [messages, taskReport]);
   const latestUser = useMemo(() => messages[findLastIndex(messages, message => message.role === "user")], [messages]);
   const validAcceptance = task ? hasCurrentAcceptance(task) : false;
@@ -98,6 +101,21 @@ export default function ExecutionTrace({ messages, running, verification, taskRe
     (!needle || [row.label, row.summary, row.output, row.callId].filter(Boolean).join(" ").toLocaleLowerCase().includes(needle))), [rows, errorsOnly, needle]);
   const visible = useMemo(() => filtered.slice(-limit), [filtered, limit]);
   const indices = useMemo(() => new Map(rows.map((row, index) => [row.id, index + 1])), [rows]);
+  const focusedRow = focusedCall ? rows.find(row => row.callId === focusedCall.callId) : undefined;
+  const rowsFromFocus = focusedRow ? rows.length - (indices.get(focusedRow.id) ?? 1) + 1 : 0;
+  useEffect(() => {
+    if (!focusedRow || handledFocus.current === focusedCall) return;
+    handledFocus.current = focusedCall;
+    follow.current = false;
+    setQuery("");
+    setErrorsOnly(false);
+    setLimit(current => Math.max(current, rowsFromFocus));
+    setSelectedId(focusedRow.id);
+  }, [focusedCall, focusedRow?.id, rowsFromFocus]);
+  useEffect(() => {
+    if (!focusedRow || selectedId !== focusedRow.id) return;
+    ledger.current?.querySelector('[data-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [focusedCall, focusedRow?.id, selectedId, visible]);
   useEffect(() => {
     if (follow.current && ledger.current) ledger.current.scrollTop = ledger.current.scrollHeight;
   }, [rows.length]);
@@ -113,7 +131,7 @@ export default function ExecutionTrace({ messages, running, verification, taskRe
         <ul>{task.criteria.map(criterion => <li key={criterion.id}>{criterion.purpose || criterion.id}：{criterion.kind === "command" ? "执行检查" : criterion.kind === "file_contains" ? "文本匹配" : "文件存在"} · {(criterion.path || criterion.argv?.join(" ") || "").slice(0, 1000)}</li>)}</ul>
       </details>}
     </div>}
-    <AgentCards canReply={canContinue} running={running} onSelectCall={id => {
+    <AgentCards canReply={canContinue} running={running} onInspectSubagent={onInspectSubagent} onSelectCall={id => {
       const row = rows.find(item => item.callId === id);
       if (row) setSelectedId(row.id);
     }} />

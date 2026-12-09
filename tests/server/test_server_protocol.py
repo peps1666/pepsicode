@@ -65,6 +65,8 @@ def test_agent_snapshot_is_scoped_to_active_session(tmp_path) -> None:
         client.session_data = create_new_session(str(tmp_path))
         manager = client.session_data.agent_traces
         node = manager.create(agent_type="explore", name="Explore")
+        newer = manager.create(agent_type="explore", name="Finished")
+        manager.complete(newer.trace_id)
         server = PepsiCodeServer()
         snapshot = await server._dispatch(
             "agent/snapshot", {"trace_id": node.trace_id}, client, None, None, asyncio.get_running_loop()
@@ -72,6 +74,12 @@ def test_agent_snapshot_is_scoped_to_active_session(tmp_path) -> None:
         assert snapshot["version"] == 1
         assert snapshot["session_id"] == client.session_data.session_id
         assert snapshot["records"][0]["trace_id"] == node.trace_id
+        listing = await server._dispatch("agent/snapshot", {}, client, None, None, asyncio.get_running_loop())
+        assert [row["trace_id"] for row in listing["records"]] == [node.trace_id, newer.trace_id]
+        assert [row["trace_id"] for row in client.conversation_view()["agents"]["records"]] == [
+            node.trace_id,
+            newer.trace_id,
+        ]
         with pytest.raises(ValueError, match="active session"):
             await server._dispatch(
                 "agent/snapshot", {"session_id": "other-session"}, client, None, None, asyncio.get_running_loop()

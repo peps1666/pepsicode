@@ -56,11 +56,22 @@ export interface VerificationReport {
   ok: boolean;
 }
 
+export interface AgentReport {
+  id: string;
+  status: string;
+  summary: string;
+  revision?: number | null;
+  stale?: boolean;
+  question_id?: string | null;
+  submitted_at: number;
+}
+
 export interface AgentStatus {
   trace_id: string;
   parent_id: string | null;
   parent_call_id: string | null;
   name: string;
+  agent_type?: string;
   task: string;
   stage: string;
   status: string;
@@ -73,8 +84,13 @@ export interface AgentStatus {
   result_summary: string;
   can_stop?: boolean;
   can_reply_running?: boolean;
-  activities: Array<{ id: string; kind: string; summary: string }>;
-  report: { id: string; status: string; summary: string; submitted_at: number } | null;
+  input_tokens?: number;
+  output_tokens?: number;
+  tool_call_count?: number;
+  last_activity_at?: number;
+  activities: Array<{ id: string; kind: string; summary: string; started_at?: number; tool?: string | null; input_preview?: string }>;
+  report: AgentReport | null;
+  reports?: AgentReport[];
   questions: Array<{
     id: string;
     question: string;
@@ -99,6 +115,8 @@ export interface AgentSnapshot {
   session_id: string;
   sequence: number;
   records: AgentStatus[];
+  active_count?: number;
+  total?: number;
   next_offset: number | null;
   persistence_error: string | null;
 }

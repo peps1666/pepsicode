@@ -9,6 +9,7 @@ from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
 
+from pepsicode.agents.status import SUBAGENT_TOOLS, extract_trace_id, is_agent_active
 from pepsicode.branding import terminal_mark
 from pepsicode.core.session import SessionMetadata
 from pepsicode.llm.assistant_text import parse_assistant_text
@@ -313,6 +314,8 @@ def _screen_trace_view(state: ScreenState) -> dict | None:
             state.trace_cache_key = None
             state.trace_cache_view = None
             state.trace_cache_summary = None
+            state.agent_panel_selected_id = None
+            state.agent_panel_detail_scroll = 0
             return None
         key = (
             session.session_id,
@@ -334,6 +337,15 @@ def _screen_trace_view(state: ScreenState) -> dict | None:
             recent = sorted(view["records"], key=lambda row: (not row["historical"], row["started_at"]), reverse=True)
             agent = next((row for row in recent[:4] if not row["historical"] and row["activities"]), None)
             state.trace_cache_summary = f"{agent['name']} ? {agent['activities'][-1]['summary']}" if agent else None
+        if selected := state.agent_panel_selected_id:
+            detail_key = (state.trace_cache_key, selected)
+            if state.agent_panel_detail_key != detail_key:
+                detail = app.session_trace_view(session, trace_id=selected)
+                state.agent_panel_detail_view = detail
+                state.agent_panel_detail_key = detail_key
+                if not detail["records"]:
+                    state.agent_panel_selected_id = None
+                    state.agent_panel_detail_scroll = 0
     finally:
         session._tree_lock.release()
     view = state.trace_cache_view
@@ -716,22 +728,37 @@ def _build_stream_transcript_lines(
 ) -> list[str]:
     """Render the stream transcript; ``header_lines`` collects line index -> group id."""
     rendered: list[str] = []
-    for group_id, block in _stream_transcript_blocks(entries, cols, expanded_groups, streaming_entry_id):
+    for group_id, _, block in _stream_transcript_blocks(entries, cols, expanded_groups, streaming_entry_id):
         if group_id is not None and header_lines is not None:
             header_lines[len(rendered)] = group_id
         rendered.extend(block)
     return rendered
 
 
-def _layout_stream_transcript(state: ScreenState, cols: int, *, row_limit: int | None = None) -> _StreamLayout | None:
+def _layout_stream_transcript(
+    state: ScreenState, cols: int, *, row_limit: int | None = None, allow_agent_links: bool = False
+) -> _StreamLayout | None:
     layout = _StreamLayout()
+    view = state.trace_cache_view
+    session_id = state.session.session_id if state.session else None
+    by_call: dict[str, str] = {}
+    if allow_agent_links and view and view["session_id"] == session_id:
+        for row in view["records"]:
+            if row.get("parent_call_id"):
+                by_call.setdefault(row["parent_call_id"], row["trace_id"])
     total = 0
-    for group_id, block in _stream_transcript_blocks(
-        state.transcript, cols, state.expanded_activity_groups, state.streaming_entry_id
+    for group_id, entry, block in _stream_transcript_blocks(
+        state.transcript, cols, state.expanded_activity_groups, state.streaming_entry_id, agent_hint=allow_agent_links
     ):
         if group_id is not None:
             layout.headers[total] = group_id
         if block:
+            if allow_agent_links and entry is not None and entry.toolName in SUBAGENT_TOOLS:
+                trace_id = entry.traceId or by_call.get(entry.callId or "")
+                if not trace_id and entry.status != "running":
+                    trace_id = extract_trace_id(entry.toolName or "", entry.body)
+                if trace_id:
+                    layout.subagent_rows[total] = trace_id
             total += len(block)
             if row_limit is not None and total > row_limit:
                 return None
@@ -760,9 +787,14 @@ def _stream_transcript_blocks(
     cols: int,
     expanded_groups: set[int] | frozenset[int],
     streaming_entry_id: int | None,
-) -> Iterator[tuple[int | None, list[str]]]:
+    *,
+    agent_hint: bool = False,
+) -> Iterator[tuple[int | None, TranscriptEntry | None, list[str]]]:
     def is_activity(entry: TranscriptEntry) -> bool:
         return entry.kind in ("progress", "thinking", "tool")
+
+    def entry_lines(entry: TranscriptEntry) -> list[str]:
+        return _stream_entry_lines(entry, cols, streaming_entry_id, agent_hint=agent_hint)
 
     # Fold runs with one entry of lookahead. The full-width overflow probe can
     # then stop at one screen without walking all the later activity groups.
@@ -777,17 +809,22 @@ def _stream_transcript_blocks(
                 if answered and all(item.status != "running" for item in run):
                     group_id = run[0].id
                     expanded = group_id in expanded_groups
-                    yield group_id, [_render_activity_header(run, expanded, cols), ""]
-                    if expanded:
-                        yield from ((None, _stream_entry_lines(item, cols, streaming_entry_id)) for item in run)
+                    yield group_id, None, [_render_activity_header(run, expanded, cols), ""]
+                    for item in run:
+                        if expanded:
+                            yield None, item, entry_lines(item)
+                        elif item.toolName in SUBAGENT_TOOLS:
+                            yield None, item, entry_lines(item)[:1]
                 else:
-                    yield from ((None, _stream_entry_lines(item, cols, streaming_entry_id)) for item in run)
+                    yield from ((None, item, entry_lines(item)) for item in run)
                 run = []
-            yield None, _stream_entry_lines(entry, cols, streaming_entry_id)
-    yield from ((None, _stream_entry_lines(item, cols, streaming_entry_id)) for item in run)
+            yield None, entry, entry_lines(entry)
+    yield from ((None, item, entry_lines(item)) for item in run)
 
 
-def _stream_entry_lines(entry: TranscriptEntry, cols: int, streaming_entry_id: int | None) -> list[str]:
+def _stream_entry_lines(
+    entry: TranscriptEntry, cols: int, streaming_entry_id: int | None, *, agent_hint: bool = False
+) -> list[str]:
     active = entry.id == streaming_entry_id or (entry.kind == "thinking" and entry.status == "running")
     render = _render_active_stream_entry if active else _render_cached_stream_entry
     return render(
@@ -800,6 +837,7 @@ def _stream_entry_lines(entry: TranscriptEntry, cols: int, streaming_entry_id: i
         entry.collapsedSummary,
         entry.collapsePhase,
         entry.toolSummary,
+        agent_hint and entry.toolName in SUBAGENT_TOOLS,
     )
 
 
@@ -813,6 +851,7 @@ def _render_stream_entry(
     summary: str | None,
     phase: int | None,
     tool_summary: str | None,
+    agent_hint: bool,
 ) -> list[str]:
     # Snapshot the render inputs so a cache key and its result describe the
     # same entry even when the background agent updates the live object.
@@ -861,7 +900,7 @@ def _render_stream_entry(
         return rendered
 
     if entry.kind == "tool":
-        rendered.extend(render_tool_activity(entry, cols))
+        rendered.extend(render_tool_activity(entry, cols, agent_hint=agent_hint))
         rendered.append("")
 
     return rendered
@@ -952,6 +991,16 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
     state.activity_header_rows = {}
     state.agent_panel_start_col = None
     state.agent_panel_actions = {}
+    state.subagent_row_traces = {}
+    session_id = state.session.session_id if state.session else None
+    if state.agent_panel_session != session_id:
+        state.agent_panel_session = session_id
+        state.agent_panel_offset = 0
+        state.agent_panel_live_ids.clear()
+        state.agent_panel_selected_id = None
+        state.agent_panel_detail_scroll = 0
+        state.agent_panel_detail_key = None
+        state.agent_panel_detail_view = None
     state.home_sharks_visible = False
     state.scrollbar_rect = None
     state.transcript_window_rows = []
@@ -1027,18 +1076,15 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         state.frame_renderer.draw(_truncate_frame_lines((input_lines + status_lines)[-rows:], cols, rows), cols, rows)
         return
 
-    if state.agent_panel_session != (state.session.session_id if state.session else None):
-        state.agent_panel_session = state.session.session_id if state.session else None
-        state.agent_panel_offset = 0
-        state.agent_panel_live_ids = set()
-    live_ids = {row["trace_id"] for row in agent_view["records"] if row["ended_at"] is None} if agent_view else set()
+    live_ids = {row["trace_id"] for row in agent_view["records"] if is_agent_active(row)} if agent_view else set()
     if live_ids - state.agent_panel_live_ids:
         state.agent_panel_offset = 0
     state.agent_panel_live_ids = live_ids
     todos = list(state.session.task_control.get("todos", [])) if state.session else []
     has_panel_data = bool(agent_view) or bool(todos)
     want_panel = state.sidebar_mode == "open" or (state.sidebar_mode == "auto" and has_panel_data)
-    sidebar_width = panel_width(cols, transcript_height) if want_panel else 0
+    available_sidebar_width = panel_width(cols, transcript_height)
+    sidebar_width = available_sidebar_width if want_panel else 0
     strip = []
     if state.sidebar_mode != "closed" and has_panel_data and not sidebar_width and transcript_height >= 5:
         strip = render_agent_strip(agent_view, cols, todos=todos)
@@ -1053,11 +1099,14 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         rendered = None
         if not can_scroll or not _streaming_fence_overflows(state, transcript_height):
             rendered = app._layout_stream_transcript(
-                state, text_cols, row_limit=transcript_height if can_scroll else None
+                state,
+                text_cols,
+                row_limit=transcript_height if can_scroll else None,
+                allow_agent_links=bool(available_sidebar_width),
             )
         if rendered is None:
             text_cols = scrollbar_width
-            rendered = app._layout_stream_transcript(state, text_cols)
+            rendered = app._layout_stream_transcript(state, text_cols, allow_agent_links=bool(available_sidebar_width))
             assert rendered is not None
     header_lines = rendered.headers
     scrollbar_col = scrollbar_width if text_cols == scrollbar_width else None
@@ -1092,6 +1141,11 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
     state.activity_header_rows = {
         row + header_height: header_lines[index] for row, index in enumerate(window_rows) if index in header_lines
     }
+    state.subagent_row_traces = {
+        row + header_height: rendered.subagent_rows[index]
+        for row, index in enumerate(window_rows)
+        if index in rendered.subagent_rows
+    }
     transcript_lines = _window_stream_transcript(rendered, state.transcript_scroll_offset, transcript_height)
     # Anchor the composer while new output streams in.
     transcript_lines += [""] * max(0, transcript_height - len(transcript_lines))
@@ -1106,11 +1160,12 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
             for row_idx, line in enumerate(transcript_lines)
         ]
     if sidebar_width:
-        if agent_view:
-            # Time advances even while the trace revision stays unchanged.
-            now = app.time.time()
-            for row in agent_view["records"]:
-                if row["ended_at"] is None and row["started_at"]:
+        detail_view = state.agent_panel_detail_view
+        # Time advances even while the trace revision stays unchanged.
+        now = app.time.time()
+        for view in (agent_view, detail_view):
+            for row in view["records"] if view else ():
+                if is_agent_active(row) and row["started_at"]:
                     row["elapsed_seconds"] = max(0.0, now - row["started_at"])
         sidebar, raw_actions = render_agent_panel(
             agent_view,
@@ -1118,6 +1173,9 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
             transcript_height,
             state.agent_panel_offset,
             todos=todos,
+            selected_trace_id=state.agent_panel_selected_id,
+            detail_view=detail_view,
+            detail_scroll=state.agent_panel_detail_scroll,
         )
         state.agent_panel_start_col = base_content_cols + 3
         state.agent_panel_actions = {row + header_height: action for row, action in raw_actions.items()}

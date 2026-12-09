@@ -7,6 +7,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
 
+from pepsicode.agents.status import extract_trace_id
 from pepsicode.context.prompt import PROMPT_FORMAT_VERSION
 from pepsicode.core.session import create_new_session
 from pepsicode.core.session_tree import record_messages, recording_session
@@ -167,7 +168,7 @@ def _start_agent_turn(
 
     rerender()
 
-    pending_tool_entries: dict[str, list[int]] = defaultdict(list)
+    pending_tool_entries: dict[tuple[str, str | None], list[int]] = defaultdict(list)
     aggregated_edit_by_key: dict[str, AggregatedEditProgress] = {}
     aggregated_edit_by_entry_id: dict[int, AggregatedEditProgress] = {}
 
@@ -276,7 +277,7 @@ def _start_agent_turn(
         _reset_scroll_if_needed(state)
         rerender()
 
-    def on_tool_start(tool_name: str, tool_input: Any) -> None:
+    def on_tool_start(tool_name: str, tool_input: Any, call_id: str | None = None) -> None:
         finish_thinking()
         state.status = f"Running {tool_name}..."
         state.active_tool = tool_name
@@ -325,14 +326,15 @@ def _start_agent_turn(
                 toolName=tool_name,
                 status="running",
                 body=app._summarize_tool_input(tool_name, tool_input),
+                callId=call_id,
             )
 
-        pending_tool_entries[tool_name].append(entry_id)
+        pending_tool_entries[tool_name, call_id].append(entry_id)
         _reset_scroll_if_needed(state)
         rerender()
 
-    def on_tool_result(tool_name: str, output: str, is_error: bool) -> None:
-        pending = pending_tool_entries.get(tool_name, [])
+    def on_tool_result(tool_name: str, output: str, is_error: bool, call_id: str | None = None) -> None:
+        pending = pending_tool_entries.get((tool_name, call_id), [])
         entry_id = pending.pop(0) if pending else None
         if entry_id is not None:
             aggregated = aggregated_edit_by_entry_id.get(entry_id)
@@ -368,6 +370,10 @@ def _start_agent_turn(
                 else:
                     _update_tool_entry(state, entry_id, status, body)
             else:
+                with state.stream_lock:
+                    entry = _stream_entry(state, entry_id)
+                    if entry is not None:
+                        entry.traceId = extract_trace_id(tool_name, output)
                 state.recent_tools.append(
                     {
                         "name": tool_name,
@@ -429,8 +435,17 @@ def _start_agent_turn(
         rerender()
 
     def on_tool_event(event: str, data: dict) -> None:
-        if data.get("trace_id") and event in {"tool/call", "tool/result"}:
+        if event not in {"tool/call", "tool/result"}:
+            return
+        if data.get("trace_id"):
             rerender()
+            return
+        with state.stream_lock:
+            call_id = data.get("call_id") or None
+            if event == "tool/call":
+                on_tool_start(data["tool"], data["input"], call_id)
+            else:
+                on_tool_result(data["tool"], data["output"], data["is_error"], call_id)
 
     # Run agent turn in background thread to keep UI responsive
     agent_result: dict = {"messages": None}

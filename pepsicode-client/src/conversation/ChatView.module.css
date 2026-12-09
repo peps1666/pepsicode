@@ -89,6 +89,25 @@
   opacity: .45;
 }
 
+.agentPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 12px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.agentPill:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.agentPill > span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-success-primary);
+}
+
 .planBadge {
   background: #f5efdc;
   color: #8b702b;

@@ -306,6 +306,7 @@ def rebuild_transcript(session: SessionData) -> None:
                     "id": len(entries) + 1,
                     "kind": "tool",
                     "toolName": message.get("toolName"),
+                    "callId": message.get("toolUseId"),
                     "body": json.dumps(message.get("input"), ensure_ascii=False)
                     if role == "assistant_tool_call"
                     else message.get("content", ""),

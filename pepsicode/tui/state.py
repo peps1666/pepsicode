@@ -131,6 +131,7 @@ class _StreamLayout:
     blocks: list[list[str]] = field(default_factory=list)
     ends: list[int] = field(default_factory=list)
     headers: dict[int, int] = field(default_factory=dict)
+    subagent_rows: dict[int, str] = field(default_factory=dict)
 
     def __len__(self) -> int:
         return self.ends[-1] if self.ends else 0
@@ -238,6 +239,11 @@ class ScreenState:
     # Keep a toggled header on the row it was on: (group id, screen row).
     activity_anchor: tuple[int, int] | None = None
     agent_panel_offset: int = 0
+    agent_panel_selected_id: str | None = None
+    agent_panel_detail_scroll: int = 0
+    agent_panel_detail_key: tuple | None = field(default=None, init=False, repr=False)
+    agent_panel_detail_view: dict | None = field(default=None, init=False, repr=False)
+    subagent_row_traces: dict[int, str] = field(default_factory=dict)
     agent_panel_session: str | None = None
     agent_panel_live_ids: set[str] = field(default_factory=set)
     agent_panel_start_col: int | None = None
@@ -300,6 +306,8 @@ def _snapshot_session(args: TtyAppArgs, state: ScreenState) -> None:
                     "collapsedSummary": entry.collapsedSummary,
                     "collapsePhase": entry.collapsePhase,
                     "toolSummary": entry.toolSummary,
+                    "callId": entry.callId,
+                    "traceId": entry.traceId,
                 }
                 for entry in state.transcript
             ]

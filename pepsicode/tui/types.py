@@ -17,6 +17,8 @@ class TranscriptEntry:
     collapsedSummary: str | None = None
     collapsePhase: Literal[1, 2, 3] | None = None
     toolSummary: str | None = None
+    callId: str | None = None
+    traceId: str | None = None
 
 
 # TranscriptEntry 对象池，减少频繁创建和 GC 压力
@@ -35,6 +37,8 @@ def _create_transcript_entry(
     collapsedSummary: str | None = None,
     collapsePhase: Literal[1, 2, 3] | None = None,
     toolSummary: str | None = None,
+    callId: str | None = None,
+    traceId: str | None = None,
 ) -> TranscriptEntry:
     """创建 TranscriptEntry，使用对象池减少 GC 压力"""
     if _entry_pool:
@@ -48,6 +52,8 @@ def _create_transcript_entry(
         entry.collapsedSummary = collapsedSummary
         entry.collapsePhase = collapsePhase
         entry.toolSummary = toolSummary
+        entry.callId = callId
+        entry.traceId = traceId
         return entry
     else:
         return TranscriptEntry(
@@ -60,6 +66,8 @@ def _create_transcript_entry(
             collapsedSummary=collapsedSummary,
             collapsePhase=collapsePhase,
             toolSummary=toolSummary,
+            callId=callId,
+            traceId=traceId,
         )
 
 

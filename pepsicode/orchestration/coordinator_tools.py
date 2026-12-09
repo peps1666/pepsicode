@@ -108,6 +108,7 @@ def _build_dispatch(turn, require_deliverable):
                 work_key=work_key,
                 specification=specification,
                 limit=turn.queue_limit,
+                parent_call_id=context.tool_use_id or None,
                 active_limit=turn.active_limit,
                 receipt_key=f"{scope.task_id}:{context.tool_use_id}" if scope.journal and context.tool_use_id else None,
             )
@@ -199,6 +200,7 @@ def _build_retry(turn):
                 max_repair_attempts=turn.max_repair_attempts,
                 max_auto_retries=turn.max_auto_retries,
                 queue_limit=turn.queue_limit,
+                parent_call_id=context.tool_use_id or None,
                 active_limit=turn.active_limit,
             )
         except WorktreeBaselineError as error:

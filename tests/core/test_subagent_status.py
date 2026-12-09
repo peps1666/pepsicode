@@ -65,6 +65,26 @@ def test_trace_reads_are_snapshots():
     assert trace.get_total(created.trace_id)["output_tokens"] == 4
 
 
+def test_trace_detail_adds_activity_arguments_and_report_history():
+    from pepsicode.agents.status import observe_activity, trace_view
+    from pepsicode.agents.trace import AgentReport
+
+    manager = TraceManager("session")
+    node = manager.create(agent_type="explore", name="Explore")
+    observe_activity(
+        manager, node.trace_id, "tool/call", {"call_id": "read", "tool": "read_file", "input": {"path": "README.md"}}
+    )
+    manager.record_report(node.trace_id, AgentReport("first", "progress", "Started", 1, False))
+    manager.record_report(node.trace_id, AgentReport("second", "progress", "Investigating", 1, False))
+    short = trace_view(manager, {})["records"][0]
+    detail = trace_view(manager, {}, trace_id=node.trace_id)["records"][0]
+    assert "input_preview" not in short["activities"][0]
+    assert "reports" not in short
+    assert detail["activities"][0]["input_preview"] == '{"path": "README.md"}'
+    assert [report["id"] for report in detail["reports"]] == ["first", "second"]
+    assert detail["report"] == detail["reports"][-1] == short["report"]
+
+
 def test_cancelled_turn_records_cancelled_status():
     from pepsicode.core.agent_loop import _finish_cancelled_turn
 
@@ -362,7 +382,11 @@ def test_old_settled_traces_page_from_the_session_archive(tmp_path, monkeypatch)
     assert {node.trace_id for node in manager.snapshot(include_history=False)[1]} == {*ids[-2:], live.trace_id}
     assert manager.get(ids[0]).result_summary == "result 0"
     reloaded = sessions.load_session(session.session_id)
-    page = session_trace_view(reloaded, offset=3, limit=2)
+    latest = session_trace_view(session, limit=2, live_first=True)
+    assert [row["trace_id"] for row in latest["records"]] == [live.trace_id, ids[-1]]
+    assert latest["next_offset"] == 2
+    assert latest["active_count"] == 1
+    page = session_trace_view(reloaded, offset=3, limit=2, live_first=True)
     assert [row["trace_id"] for row in page["records"]] == ids[:2][::-1]
     assert page["next_offset"] is None
 

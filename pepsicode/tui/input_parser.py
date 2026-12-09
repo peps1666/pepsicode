@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import codecs
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Union
 
 # Pre-compiled regexes for escape sequence parsing
@@ -60,6 +60,8 @@ class PasteEvent:
 class WheelEvent:
     direction: Literal["up", "down"]
     kind: str = "wheel"
+    x: int | None = field(default=None, compare=False)
+    y: int | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -78,9 +80,9 @@ ParsedInputEvent = Union[KeyEvent, TextEvent, PasteEvent, WheelEvent, MouseEvent
 def _decode_mouse_button(button: int, x: int, y: int, released: bool) -> ParsedInputEvent | None:
     # Wheel events (button & 0x43 == 0x40 → up, 0x41 → down)
     if (button & 0x43) == 0x40:
-        return WheelEvent(direction="up")
+        return WheelEvent(direction="up", x=x, y=y)
     if (button & 0x43) == 0x41:
-        return WheelEvent(direction="down")
+        return WheelEvent(direction="down", x=x, y=y)
     if button & 0x40:
         return None
     low = button & 0x03

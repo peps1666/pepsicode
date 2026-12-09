@@ -4,12 +4,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from pepsicode.agents.status import STEP_LIMIT_MESSAGE, format_trace_view, trace_view
+from pepsicode.agents.status import STEP_LIMIT_MESSAGE, format_trace_view, observe_activity, trace_view
 from pepsicode.agents.trace import Activity, AgentReport, TraceManager
 from pepsicode.core import session as sessions
 from pepsicode.tui import app
 from pepsicode.tui.chrome import string_display_width, strip_ansi
-from pepsicode.tui.input_parser import MouseEvent
+from pepsicode.tui.input_parser import MouseEvent, WheelEvent, parse_input_chunk
 from pepsicode.tui.types import TranscriptEntry
 
 
@@ -80,21 +80,78 @@ def test_sidebar_click_and_session_switch(terminal, monkeypatch):
     args, state, frames = terminal
     monkeypatch.setattr(app, "_get_terminal_size", lambda: (132, 30))
     node = add_worker(state.session.agent_traces)
+    manager = state.session.agent_traces
+    manager.record_tokens(node.trace_id, 1200, 34)
+    recent = {"call_id": "finished", "tool": "read_file"}
+    observe_activity(manager, node.trace_id, "tool/call", {**recent, "input": {"path": "README.md"}})
+    observe_activity(
+        manager,
+        node.trace_id,
+        "tool/result",
+        {**recent, "status": "completed", "output": "Read the documentation", "duration_ms": 5},
+    )
+    manager.activity(
+        node.trace_id, "read", Activity("read", "tool", "读取 src/client/provider.tsx", input_preview="provider.tsx")
+    )
+    before = list(state.transcript)
     app._render_stream_screen(args, state)
-    y = next(y for y, action in state.agent_panel_actions.items() if action == ("detail", node.trace_id))
+    clickable = [y for y, action in state.agent_panel_actions.items() if action == ("detail", node.trace_id)]
+    assert len(clickable) >= 4
+    y = clickable[2]
     x = state.agent_panel_start_col + 1
     # A sidebar click must not fold the conversation's activity on the same row.
     state.activity_header_rows[y] = 999
     for action in ("press", "release"):
         app._handle_selection_event(state, MouseEvent(action, x, y), lambda: None)
-    assert node.trace_id in state.transcript[-1].body
-    assert "调查主题：前端状态展示" in state.transcript[-1].body
+    assert state.transcript == before
+    assert state.agent_panel_selected_id == node.trace_id
+    app._render_stream_screen(args, state)
+    frame = strip_ansi("\n".join(frames[-1]))
+    for label in ("‹ 返回列表", "当前实时活动", "1200 / 输出 34", "调查主题：前端状态展示", "Read the documentation"):
+        assert label in frame
+    assert all(string_display_width(line) <= 132 for line in frames[-1])
     assert not state.expanded_activity_groups
     assert state.input == "keep my draft"
+
+    y = next(y for y, action in state.agent_panel_actions.items() if action == ("back", None))
+    for action in ("press", "release"):
+        app._handle_selection_event(state, MouseEvent(action, x, y), lambda: None)
+    app._render_stream_screen(args, state)
+    assert state.agent_panel_selected_id is None
+    assert ("detail", node.trace_id) in state.agent_panel_actions.values()
+
+    for action in ("press", "release"):
+        app._handle_selection_event(state, MouseEvent(action, x, clickable[2]), lambda: None)
+    assert state.agent_panel_selected_id == node.trace_id
     state.session = sessions.create_new_session(args.cwd)
     app._render_stream_screen(args, state)
     assert state.agent_panel_start_col is None
     assert not state.agent_panel_actions
+    assert state.agent_panel_selected_id is None
+    assert state.agent_panel_detail_scroll == 0
+    assert state.subagent_row_traces == {}
+
+
+def test_side_panel_wheel_scrolls_details_without_moving_transcript(terminal, monkeypatch):
+    args, state, frames = terminal
+    monkeypatch.setattr(app, "_get_terminal_size", lambda: (132, 20))
+    manager = state.session.agent_traces
+    node = manager.create(agent_type="general", name="Worker", task="\n".join(f"Task line {i}" for i in range(25)))
+    state.transcript.extend(TranscriptEntry(i, "assistant", f"Message {i}") for i in range(2, 35))
+    app._render_stream_screen(args, state)
+    state.agent_panel_selected_id = node.trace_id
+    app._render_stream_screen(args, state)
+    state.transcript_scroll_offset = 4
+    app._render_stream_screen(args, state)
+    before = state.transcript_scroll_offset
+    assert before == 4
+    [event] = parse_input_chunk(f"\x1b[<65;{state.agent_panel_start_col + 1};{state.transcript_top_row + 1}M").events
+    assert isinstance(event, WheelEvent)
+    assert (event.x, event.y) == (state.agent_panel_start_col, state.transcript_top_row)
+    assert app._handle_normal_mode_wheel(args, state, event, lambda: app._render_stream_screen(args, state))
+    assert state.agent_panel_detail_scroll == 3
+    assert state.transcript_scroll_offset == before
+    assert "Task line 8" in strip_ansi("\n".join(frames[-1]))
 
 
 def test_status_and_sidebar_share_trace_projection(terminal, monkeypatch):

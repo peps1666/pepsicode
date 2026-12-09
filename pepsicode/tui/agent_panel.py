@@ -1,6 +1,6 @@
 """Bounded, passive Todo + Agent status view for the terminal's right-hand pane."""
 
-from pepsicode.agents.status import assignment_summary, display_text, report_summary, stage_label
+from pepsicode.agents.status import assignment_summary, display_text, is_agent_active, report_summary, stage_label
 from pepsicode.tui.chrome import (
     ACCENT,
     BOLD,
@@ -76,8 +76,15 @@ def render_agent_panel(
     offset: int = 0,
     *,
     todos: list[dict] | None = None,
+    selected_trace_id: str | None = None,
+    detail_view: dict | None = None,
+    detail_scroll: int = 0,
 ) -> tuple[list[str], dict]:
     records = view["records"] if view else []
+    if selected_trace_id and detail_view and height >= 6:
+        row = next((item for item in detail_view["records"] if item["trace_id"] == selected_trace_id), None)
+        if row is not None:
+            return _render_agent_detail(row, width, height, detail_scroll)
     persistence_error = view["persistence_error"] if view else None
     todo_items = list(todos or [])
     has_agents = bool(records or persistence_error)
@@ -106,28 +113,27 @@ def render_agent_panel(
     shown = 0
     if has_agents:
         offset = min(max(0, offset), max(0, len(records) - 1))
-        active = sum(
-            row["ended_at"] is None and not row["historical"] and row["stage"] not in {"queued", "recovery_pending"}
-            for row in records
-        )
+        active = sum(map(is_agent_active, records))
         active_text = f"{BRAND_LIME}● {active} 个执行中{RESET}" if active else f"{SUBTLE}0 个执行中{RESET}"
         lines.append(f"{BRAND_LIME}◆{RESET} {BRIGHT_WHITE}{BOLD}子 Agent{RESET}  {active_text}")
         if not todo_items:
-            lines.append(f"{TEXT_FAINT}自动更新 · 点击名称查看详情{RESET}")
+            lines.append(f"{TEXT_FAINT}自动更新 · 点击卡片查看详情{RESET}")
         if height >= 10 and len(lines) < height - 2:
             lines.append(render_divider(width))
         if persistence_error and len(lines) < height - 1:
             lines.append(f"{YELLOW}保存失败：{display_text(persistence_error)}{RESET}")
         for row in records[offset:]:
-            available = height - 2 - len(lines)
-            if available < 4:
+            available = height - 1 - len(lines)
+            if available < 1:
                 break
-            actions[len(lines)] = ("detail", row["trace_id"])
             title = f"{row['name']} · {row['trace_id'][:8]}"
             color, icon = _agent_status_badge(row)
+            tokens = row["input_tokens"] + row["output_tokens"]
+            token_summary = f"{tokens / 1000:.1f}k" if tokens >= 1000 else str(tokens)
             block = [
                 f"{color}{icon}{RESET} {BRIGHT_WHITE}{BOLD}{display_text(title)}{RESET}",
-                f"  {color}{stage_label(row)}{RESET} {TEXT_FAINT}·{RESET} {SUBTLE}{round(row['elapsed_seconds'])}秒{RESET}"
+                f"  {color}{stage_label(row)}{RESET} {TEXT_FAINT}·{RESET} "
+                f"{SUBTLE}{round(row['elapsed_seconds'])}秒 · {row['tool_call_count']} 工具 · {token_summary} tok{RESET}"
                 + (f" {TEXT_FAINT}· 历史{RESET}" if row["historical"] else ""),
                 *[
                     f"  {TEXT}{line}{RESET}"
@@ -147,7 +153,9 @@ def render_agent_panel(
             proof = row["acceptance"]
             if proof["total"]:
                 block.append(f"  {SUBTLE}父任务验收 {proof['passed']}/{proof['total']}{RESET}")
-            lines.extend(block[:available])
+            for line in block[:available]:
+                actions[len(lines)] = ("detail", row["trace_id"])
+                lines.append(line)
             if len(lines) < height - 2:
                 lines.append(render_divider(width))
             else:
@@ -156,15 +164,86 @@ def render_agent_panel(
 
     lines = lines[: max(0, height - 1)]
     lines += [""] * max(0, height - 1 - len(lines))
-    if has_agents and offset + shown < len(records):
+    if shown and offset + shown < len(records):
         lines.append(f"{ACCENT}下一页 ›{RESET}  {SUBTLE}· {offset + 1}–{offset + shown}/{len(records)}{RESET}")
         actions[height - 1] = ("page", offset + shown)
     elif has_agents and offset:
         lines.append(f"{ACCENT}回到最新执行 ↑{RESET}")
         actions[height - 1] = ("page", 0)
     else:
-        lines.append(f"{TEXT_FAINT}Ctrl+B 收起面板{RESET}")
+        lines.append(f"{TEXT_FAINT}点击卡片查看详情 · Ctrl+B 收起{RESET}")
     return [truncate_plain(line, width) for line in lines[:height]], actions
+
+
+def _render_agent_detail(row: dict, width: int, height: int, scroll: int) -> tuple[list[str], dict]:
+    color, icon = _agent_status_badge(row)
+    lines = [
+        f"{ACCENT}‹ 返回列表{RESET}",
+        f"{color}{icon}{RESET} {BOLD}{display_text(row['name'])}{RESET} · {row['trace_id'][:8]}",
+        f"{color}{stage_label(row)}{RESET} · {round(row['elapsed_seconds'])}秒 · {row['tool_call_count']} 工具",
+        f"Token 输入 {row['input_tokens']} / 输出 {row['output_tokens']}",
+    ]
+    body: list[str] = []
+
+    def append_text(text: str) -> None:
+        clean = "".join(char for char in text if char.isprintable() or char in "\n\t").expandtabs(4)
+        body.extend(wrap_text(clean, max(1, width)).split("\n"))
+
+    proof = row["acceptance"]
+    if proof["total"]:
+        append_text(f"父任务验收 {proof['passed']}/{proof['total']}")
+    if row["activities"]:
+        body.append(f"{BOLD}当前实时活动{RESET}")
+        for activity in row["activities"]:
+            tool = activity.get("tool")
+            append_text(f"{tool} · {activity['summary']}" if tool else activity["summary"])
+            if activity.get("input_preview"):
+                append_text(activity["input_preview"])
+    for question in row["questions"]:
+        if question["actionable"]:
+            body.append(f"{YELLOW}待回复问题{RESET}")
+            append_text(question["question"])
+            append_text(f"/answer {question['id']} <内容>")
+    body.append(f"{BOLD}任务目标{RESET}")
+    append_text(row["task"])
+    if row["recent_tools"]:
+        body.append(f"{BOLD}最近工具调用{RESET}")
+        for tool in row["recent_tools"]:
+            mark = "✓" if tool["status"] == "completed" else "·" if tool["status"] == "cancelled" else "✖"
+            append_text(f"{mark} {tool['summary']} · {tool['status']} · {tool['duration_ms']}ms")
+            if tool["input_preview"]:
+                append_text(tool["input_preview"])
+            if tool["output"]:
+                append_text(display_text(tool["output"], 180))
+    summary = (row["report"] or {}).get("summary")
+    if summary:
+        body.append(f"{BOLD}最新报告{RESET}")
+        append_text(summary)
+    if row["result_summary"] and row["result_summary"] != summary:
+        body.append(f"{BOLD}结果摘要{RESET}")
+        append_text(row["result_summary"])
+    if row["end_reason"]:
+        append_text(f"结束原因：{row['end_reason']}")
+
+    actions: dict = {0: ("back", None)}
+    visible = max(1, height - len(lines) - 2)
+    # Keep at least one content row on short terminals.
+    if height == 6:
+        lines.pop()
+    last = max(0, len(body) - visible)
+    start = min(max(0, scroll), last)
+    lines.extend(body[start : start + visible])
+    lines += [""] * (height - 2 - len(lines))
+    lines.append(f"{ACCENT}↑ 上滚{RESET}" if start else f"{SUBTLE}滚轮浏览 · 点击 ‹ 返回{RESET}")
+    lines.append(
+        (f"{ACCENT}↓ 下滚{RESET} · " if start < last else "")
+        + f"{start + 1}–{min(start + visible, len(body))}/{len(body)}"
+    )
+    if start:
+        actions[height - 2] = ("scroll", max(0, start - 3) - scroll)
+    if start < last:
+        actions[height - 1] = ("scroll", min(start + 3, last) - scroll)
+    return [truncate_plain(line, width) for line in lines], actions
 
 
 def render_agent_strip(
@@ -192,14 +271,18 @@ def render_agent_strip(
         )
 
     if records or persistence_error:
-        parts = [f"{TEXT}{row['name']}{RESET} {SUBTLE}{stage_label(row)}{RESET}" for row in records[:2]]
+        active = [row for row in records if is_agent_active(row)]
+        parts = [
+            f"{TEXT}{display_text(row['name'])}{RESET} {SUBTLE}{stage_label(row)}{RESET}"
+            for row in (active or records)[:2]
+        ]
         lines.append(
             f"{BRAND_LIME}◆{RESET} {BOLD}子 Agent{RESET} {TEXT_FAINT}·{RESET} " + f" {TEXT_FAINT}/{RESET} ".join(parts)
         )
         if persistence_error:
             lines.append(f"{YELLOW}状态保存失败：{display_text(persistence_error)}{RESET}")
-        elif records and not todo_items:
-            row = records[0]
+        elif records and (active or not todo_items):
+            row = (active or records)[0]
             questions = [q for q in row["questions"] if q["actionable"]]
             detail = (
                 f"{YELLOW}待回复：{display_text(questions[0]['question'])}{RESET}"
@@ -210,4 +293,4 @@ def render_agent_strip(
             )
             lines.append(detail)
 
-    return ["  " + truncate_plain(line, max(1, width - 4)) for line in lines]
+    return [truncate_plain("  " + line, width) for line in lines]

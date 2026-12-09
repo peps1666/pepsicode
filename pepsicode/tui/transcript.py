@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pepsicode.agents.status import SUBAGENT_TOOLS
 from pepsicode.llm.assistant_text import parse_assistant_text
 
 from .chrome import (
@@ -73,6 +74,14 @@ _TOOL_LABELS = {
     "file_tree": "Explore files",
     "web_fetch": "Fetch page",
     "task": "Run agent",
+    "task_dispatch": "Dispatch agent",
+    "task_retry": "Retry agent",
+    "task_cancel": "Stop agent",
+    "task_note": "Add agent context",
+    "task_integrate": "Integrate agent changes",
+    "task_deliver": "Deliver task result",
+    "agent_status": "View agent status",
+    "agent_report": "Report agent progress",
     "load_skill": "Load skill",
 }
 
@@ -212,7 +221,7 @@ def _looks_like_diff_lines(lines: list[str]) -> bool:
     return has_header and has_hunk
 
 
-def render_tool_activity(entry: TranscriptEntry, cols: int) -> list[str]:
+def render_tool_activity(entry: TranscriptEntry, cols: int, *, agent_hint: bool = False) -> list[str]:
     """Render a tool call as a compact header plus a left-railed output well."""
     cols = max(8, cols)
     name = entry.toolName or "tool"
@@ -221,7 +230,10 @@ def render_tool_activity(entry: TranscriptEntry, cols: int) -> list[str]:
     failed = entry.status == "error"
     color, icon, status = _tool_status(entry)
     summary = _tool_summary(entry, name)
-    header = _render_tool_header(name, label, summary, cols, color, icon, status)
+    hint = "  · 点击侧边查看" if agent_hint and name in SUBAGENT_TOOLS and cols >= 60 else ""
+    header = _render_tool_header(name, label, summary, cols - string_display_width(hint), color, icon, status)
+    if hint:
+        header += f"{SUBTLE}{hint}{RESET}"
 
     # Two spaces, one rail cell, one gutter, and one unused terminal column.
     content_width = max(1, cols - 5)

@@ -88,6 +88,71 @@ def worker_scope(session, monkeypatch):
         permissions.close()
 
 
+def test_dispatch_and_retry_link_parent_calls_before_and_during_worker_execution(session, worker_scope):
+    from pepsicode.agents.status import session_trace_view
+    from pepsicode.orchestration.coordinator import coordinator_turn
+
+    seen = {}
+
+    class WorkerModel:
+        def next(self, messages):
+            trace_id = current_scope().trace_id
+            seen[trace_id] = session_trace_view(session, trace_id=trace_id)["records"][0]
+            if len(seen) == 1:
+                raise RuntimeError("First inspection failed")
+            return AgentStep(type="assistant", content="Inspected files", kind="final")
+
+    worker = WorkerExecutor(worker_scope, ToolRegistry([]), model_factory=lambda _: WorkerModel())
+    with worker.bind(session, generation="host") as execute:
+        with coordinator_turn(session, cancel=lambda *_: None) as tools:
+            dispatched = tools.execute(
+                "task_dispatch",
+                {"work_key": "inspect", "goal": "Inspect the project", "agent_type": "explore"},
+                ToolContext(session.workspace, permissions=worker_scope.permissions, tool_use_id="dispatch-step"),
+            )
+        assert dispatched.ok
+        first = dispatched.details
+        queued = session_trace_view(session)["records"][0]
+        assert (queued["trace_id"], queued["stage"], queued["parent_call_id"]) == (
+            first["trace_id"],
+            "queued",
+            "dispatch-step",
+        )
+        claimed = claim_launch(session, generation="host")
+        outcome, summary = execute(claimed, Event())
+        assert outcome == "failed", summary
+        assert seen[first["trace_id"]]["status"] == "running"
+        assert seen[first["trace_id"]]["parent_call_id"] == "dispatch-step"
+        assert settle_launch(
+            session, attempt_id=first["attempt_id"], generation="host", outcome=outcome, summary=summary
+        )
+
+        with coordinator_turn(session, cancel=lambda *_: None) as tools:
+            retried = tools.execute(
+                "task_retry",
+                {"attempt_id": first["attempt_id"]},
+                ToolContext(session.workspace, permissions=worker_scope.permissions, tool_use_id="retry-step"),
+            )
+        assert retried.ok
+        second = retried.details
+        queued = session_trace_view(session, trace_id=second["trace_id"])["records"][0]
+        assert (queued["stage"], queued["parent_call_id"]) == ("queued", "retry-step")
+        claimed = claim_launch(session, generation="host")
+        outcome, summary = execute(claimed, Event())
+        assert outcome == "result_ready", summary
+        assert seen[second["trace_id"]]["status"] == "running"
+        assert seen[second["trace_id"]]["parent_call_id"] == "retry-step"
+        assert settle_launch(
+            session, attempt_id=second["attempt_id"], generation="host", outcome=outcome, summary=summary
+        )
+
+    with edit_control(session=session) as control:
+        del control["orchestration"]["work"][0]["parent_call_id"]
+    loaded = sessions.load_session(session.session_id)
+    assert "parent_call_id" not in loaded.task_control["orchestration"]["work"][0]
+    assert loaded.task_control["orchestration"]["work"][1]["parent_call_id"] == "retry-step"
+
+
 @pytest.mark.parametrize("live_reply", [False, True])
 def test_managed_worker_question_is_delivered_while_sibling_runs(session, worker_scope, live_reply):
     sibling_started = Event()

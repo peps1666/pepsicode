@@ -237,7 +237,7 @@ def _start_trace(
             spawn_revision=spawn_identity[1] if spawn_identity else None,
             task=task,
             branch_entry_id=branch_entry_id,
-            parent_call_id=context.tool_use_id or None,
+            parent_call_id=(attempt.get("parent_call_id") if attempt else None) or context.tool_use_id or None,
             status="starting",
             trace_id=attempt["trace_id"] if attempt is not None else None,
         ).trace_id

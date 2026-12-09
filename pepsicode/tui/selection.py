@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 
-from pepsicode.agents.status import format_trace_view
 from pepsicode.tui.chrome import strip_ansi
 from pepsicode.tui.input_parser import KeyEvent, MouseEvent, ParsedInputEvent, WheelEvent
 from pepsicode.tui.screen import Selection, slice_columns
@@ -273,9 +272,14 @@ def _handle_selection_event(
                 if state.transcript_selection.is_empty:
                     state.transcript_selection = None
                     renderer.row_highlights = None
-                    group_id = state.activity_header_rows.get(event.y)
-                    if group_id is not None:
-                        _toggle_activity_group(state, group_id, event.y)
+                    if t_cell is not None:
+                        if trace_id := state.subagent_row_traces.get(event.y):
+                            if state.sidebar_mode == "closed":
+                                state.sidebar_mode = "open"
+                            state.agent_panel_selected_id = trace_id
+                            state.agent_panel_detail_scroll = 0
+                        elif (group_id := state.activity_header_rows.get(event.y)) is not None:
+                            _toggle_activity_group(state, group_id, event.y)
         elif state.selection_dragging and renderer.selection is not None:
             renderer.selection.focus = cell
             if event.action == "drag":
@@ -289,9 +293,11 @@ def _handle_selection_event(
                         action = state.agent_panel_actions.get(event.y)
                         if action and action[0] == "page":
                             state.agent_panel_offset = action[1]
-                        elif action and action[0] == "detail" and state.session:
-                            view = app.session_trace_view(state.session, trace_id=action[1])
-                            app._push_transcript_entry(state, kind="assistant", body=format_trace_view(view))
+                        elif action and action[0] in {"detail", "back"}:
+                            state.agent_panel_selected_id = action[1]
+                            state.agent_panel_detail_scroll = 0
+                        elif action and action[0] == "scroll":
+                            state.agent_panel_detail_scroll += action[1]
                         rerender()
                         return True
                     # A plain click on an activity header folds/unfolds it.

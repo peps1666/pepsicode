@@ -185,7 +185,7 @@ class PepsiCodeServer(ServiceLifecycle):
                     continue
                 if (data.session_id, data.agent_traces.sequence) == last:
                     continue
-                view = await asyncio.to_thread(session_trace_view, data)
+                view = await asyncio.to_thread(session_trace_view, data, live_first=True)
                 key = (view["session_id"], view["sequence"])
                 current = attachment.session
                 if current is not None and data is current.session_data and key != last:

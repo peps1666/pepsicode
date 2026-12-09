@@ -1,8 +1,8 @@
-import { useEffect, useCallback } from "react";
+import { useEffect, useCallback, useState } from "react";
 import AppFrame from "./layout/AppFrame";
 import ChatView from "./conversation/ChatView";
 import SessionList from "./sidebar/SessionList";
-import DetailsPanel from "./panels/DetailsPanel";
+import DetailsPanel, { type DetailsTab } from "./panels/DetailsPanel";
 import ServiceBanner from "./components/ServiceBanner";
 import { useConnectionStore } from "./stores/connection";
 import { useSessionStore, type InputMode } from "./stores/session";
@@ -12,6 +12,16 @@ export default function App() {
   const status = useConnectionStore(state => state.status);
   const error = useConnectionStore(state => state.error);
   const initialize = useSessionStore(state => state.initialize);
+  const sessionId = useSessionStore(state => state.sessionId);
+  const [activeTab, setActiveTab] = useState<DetailsTab>("cost");
+  const [agentSelection, setAgentSelection] = useState<{ sessionId: string | null; traceId: string } | null>(null);
+  const [callSelection, setCallSelection] = useState<{ sessionId: string | null; callId: string } | null>(null);
+  const selectAgent = (traceId: string | null) => setAgentSelection(traceId ? { sessionId, traceId } : null);
+
+  useEffect(() => {
+    setAgentSelection(null);
+    setCallSelection(null);
+  }, [sessionId]);
 
   useEffect(() => {
     let active = true;
@@ -55,8 +65,19 @@ export default function App() {
       <ServiceBanner />
       <AppFrame
         sidebar={<SessionList />}
-        center={(controls) => <ChatView onSend={handleSend} frameControls={controls} />}
-        details={<DetailsPanel />}
+        center={(controls) => <ChatView onSend={handleSend} frameControls={controls}
+          focusedCall={callSelection?.sessionId === sessionId ? callSelection : null}
+          onInspectSubagent={(traceId = null) => {
+            controls.openDetails();
+            setActiveTab("agents");
+            selectAgent(traceId);
+          }} />}
+        details={(open, closeOverlay) => <DetailsPanel visible={open} activeTab={activeTab} onTabChange={setActiveTab}
+          selectedTraceId={agentSelection?.sessionId === sessionId ? agentSelection?.traceId ?? null : null}
+          onSelectTrace={selectAgent} onLocateCall={callId => {
+            setCallSelection({ sessionId, callId });
+            closeOverlay();
+          }} />}
       />
     </>
   );

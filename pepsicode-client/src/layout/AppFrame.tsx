@@ -4,7 +4,7 @@ import styles from "./AppFrame.module.css";
 interface AppFrameProps {
   sidebar: ReactNode;
   center: (controls: FrameControls) => ReactNode;
-  details: ReactNode;
+  details: (open: boolean, closeOverlay: () => void) => ReactNode;
 }
 
 export interface FrameControls {
@@ -12,6 +12,8 @@ export interface FrameControls {
   detailsCollapsed: boolean;
   toggleSidebar: () => void;
   toggleDetails: () => void;
+  openDetails: () => void;
+  closeDetails: () => void;
 }
 
 const MIN_SIDEBAR = 180;
@@ -90,6 +92,11 @@ export default function AppFrame({ sidebar, center, details }: AppFrameProps) {
   const detailsStyle = detailsCollapsed
     ? { width: 0, borderLeft: "none" as const, overflow: "hidden" as const }
     : { width: detailsWidth };
+  const openDetails = () => {
+    setDetailsCollapsed(false);
+    if (window.innerWidth < 1150) setSidebarCollapsed(true);
+  };
+  const closeDetails = () => setDetailsCollapsed(true);
 
   return (
     <div className={styles.frame}>
@@ -102,13 +109,15 @@ export default function AppFrame({ sidebar, center, details }: AppFrameProps) {
       )}
       <main className={styles.center}>{center({ sidebarCollapsed, detailsCollapsed,
         toggleSidebar: () => { setSidebarCollapsed((value) => !value); if (window.innerWidth < 1150) setDetailsCollapsed(true); },
-        toggleDetails: () => { setDetailsCollapsed((value) => !value); if (window.innerWidth < 1150) setSidebarCollapsed(true); },
+        toggleDetails: detailsCollapsed ? openDetails : closeDetails,
+        openDetails,
+        closeDetails,
       })}</main>
       {!detailsCollapsed && !narrow && (
         <div className={styles.dragHandle} onMouseDown={handleMouseDown("details")} />
       )}
       <aside id="session-details" aria-label="会话详情" aria-hidden={detailsCollapsed} {...(detailsCollapsed ? { inert: "" } : {})} className={`${styles.details} ${narrow ? styles.overlayDetails : ""}`} style={detailsStyle}>
-        {details}
+        {details(!detailsCollapsed, () => { if (narrow) closeDetails(); })}
       </aside>
     </div>
   );

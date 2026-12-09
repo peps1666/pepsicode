@@ -225,7 +225,7 @@ def run_tty_app(
                         last_session_revision = revision
                     agent_state = (
                         revision,
-                        int(now) if state.is_busy and state.session.agent_traces.has_records() else 0,
+                        int(now) if state.agent_panel_live_ids else 0,
                     )
                     if agent_state != last_agent_state:
                         last_agent_state = agent_state
@@ -279,8 +279,11 @@ def run_tty_app(
                 ]
                 if state.is_busy and state.pending_approval is None:
                     deadlines.append(state._spinner_last_tick_at + app._BUSY_SPINNER_INTERVAL)
-                if state.is_busy and state.session and state.session.agent_traces.has_records():
+                if state.agent_panel_live_ids:
                     deadlines.append(math.floor(now) + 1)
+                    if state.session and state.session.task_control.get("orchestration"):
+                        # Managed workers also change traces while the composer is idle.
+                        deadlines.append(now + 0.25)
                 sharks_animating = app._home_sharks_animating(args, state)
                 if sharks_animating:
                     last = state.home_sharks.last_frame_at

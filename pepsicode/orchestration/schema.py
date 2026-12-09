@@ -47,6 +47,7 @@ def validate_orchestration(state):
     attempts, traces = {}, set()
     for row in _rows(state, "work"):
         fields = ("work_id", "attempt_id", "trace_id", "task_id", "work_key", "digest")
+        parent_call_id = row.get("parent_call_id")
         if (
             not all(_identity(row.get(field)) for field in fields)
             or type(row.get("revision")) is not int
@@ -60,6 +61,7 @@ def validate_orchestration(state):
             or row.get("state") not in _WORK_STATES
             or row["attempt_id"] in attempts
             or row["trace_id"] in traces
+            or (parent_call_id is not None and not (isinstance(parent_call_id, str) and parent_call_id))
             or ("run_id" in row and row["run_id"] != runs.get(row["task_id"], {}).get("run_id"))
         ):
             raise ValueError("Invalid persisted Worker attempt")

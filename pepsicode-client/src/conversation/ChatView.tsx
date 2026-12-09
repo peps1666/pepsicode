@@ -12,6 +12,10 @@ import BrandLogo from "../components/BrandLogo";
 import type { FrameControls } from "../layout/AppFrame";
 import ExecutionTrace from "./ExecutionTrace";
 import type { TraceRow } from "./trajectory";
+import { isAgentActive } from "./subagentPresentation";
+import type { AgentStatus } from "../stores/sessionTypes";
+
+const NO_AGENTS: AgentStatus[] = [];
 
 const suggestions: { icon: IconName; title: string; detail: string; prompt: string }[] = [
   { icon: "search", title: "了解这个项目", detail: "梳理结构与核心逻辑", prompt: "帮我梳理这个项目的目录结构、技术栈和核心执行流程。" },
@@ -45,7 +49,12 @@ function buildTimeline(messages: ChatMessage[]): TimelineBlock[] {
   return blocks;
 }
 
-export default function ChatView({ onSend, frameControls }: { onSend: (input: string, mode?: InputMode) => Promise<void>; frameControls: FrameControls }) {
+export default function ChatView({ onSend, frameControls, onInspectSubagent, focusedCall }: {
+  onSend: (input: string, mode?: InputMode) => Promise<void>;
+  frameControls: FrameControls;
+  onInspectSubagent?: (traceId?: string | null) => void;
+  focusedCall?: { callId: string } | null;
+}) {
   const { messages, isRunning, cwd, modelUpdating, permissionUpdating, sessionId, planMode, verification, task, branchUpdating, branchError, setDraft } = useSessionStore(useShallow(state => ({
     messages: state.messages, isRunning: state.isRunning, cwd: state.cwd, modelUpdating: state.modelUpdating,
     permissionUpdating: state.permissionUpdating, sessionId: state.sessionId, planMode: state.planMode, verification: state.verification,
@@ -53,6 +62,12 @@ export default function ChatView({ onSend, frameControls }: { onSend: (input: st
   })));
   const [treeOpen, setTreeOpen] = useState(false);
   const [view, setView] = useState<"chat" | "trace">("chat");
+  const snapshot = useSessionStore(state => state.agents);
+  const agents = snapshot?.session_id === sessionId ? snapshot.records : NO_AGENTS;
+  const liveCount = snapshot?.active_count ?? agents.filter(isAgentActive).length;
+  useEffect(() => {
+    if (focusedCall) setView("trace");
+  }, [focusedCall]);
   const [continuationError, setContinuationError] = useState("");
   const traceFailures = useMemo(() => messages.filter(message => message.isError && ["tool_result", "assistant"].includes(message.role)).length, [messages]);
   function continueFrom(row: TraceRow) {
@@ -109,6 +124,9 @@ export default function ChatView({ onSend, frameControls }: { onSend: (input: st
         </div>
         <div className={styles.headerRight}>
           <button className={styles.branchButton} type="button" onClick={() => setTreeOpen(!treeOpen)} disabled={branchUpdating || !sessionId} aria-expanded={treeOpen}><Icon name="branch" size={15} /><span>对话分支</span></button>
+          {agents.length > 0 && onInspectSubagent && <button type="button" className={styles.agentPill} onClick={() => onInspectSubagent()} aria-controls="session-details">
+            {liveCount > 0 ? <><span aria-hidden="true" />子 Agent · {liveCount} 执行中</> : `子 Agent (${agents.length})`}
+          </button>}
           <button className={styles.iconButton} type="button" onClick={frameControls.toggleDetails} title={frameControls.detailsCollapsed ? "展开会话详情" : "收起会话详情"} aria-label={frameControls.detailsCollapsed ? "展开会话详情" : "收起会话详情"} aria-expanded={!frameControls.detailsCollapsed} aria-controls="session-details"><Icon name="panel" /></button>
         </div>
       </header>
@@ -125,7 +143,8 @@ export default function ChatView({ onSend, frameControls }: { onSend: (input: st
       {branchError && !treeOpen && <p className={styles.branchError} role="alert">{branchError}</p>}
       {continuationError && <p className={styles.branchError} role="alert">{continuationError}</p>}
       {view === "trace" ? <div id="execution-content" role="tabpanel" aria-labelledby="trace-tab" className={styles.traceArea}>
-        <ExecutionTrace messages={messages} running={isRunning} verification={verification} taskReport={task} canContinue={Boolean(sessionId) && !isRunning && !modelUpdating && !branchUpdating && !permissionUpdating} onContinue={continueFrom} />
+        <ExecutionTrace key={sessionId} messages={messages} running={isRunning} verification={verification} taskReport={task} canContinue={Boolean(sessionId) && !isRunning && !modelUpdating && !branchUpdating && !permissionUpdating} onContinue={continueFrom}
+          focusedCall={focusedCall} onInspectSubagent={onInspectSubagent} />
       </div> : <div id="conversation-content" role="tabpanel" aria-labelledby="chat-tab" className={styles.messageList} ref={scrollRef} onScroll={handleScroll}>
         {messages.length === 0 ? (
           <div className={styles.emptyState}>
@@ -148,6 +167,8 @@ export default function ChatView({ onSend, frameControls }: { onSend: (input: st
                 messages={block.messages}
                 autoExpanded={isRunning && !currentTurnHasAnswer && block.endIndex > lastUserIndex}
                 onViewTrace={onViewTrace}
+                agents={agents}
+                onInspectSubagent={onInspectSubagent}
               />
             ))}
           </div>

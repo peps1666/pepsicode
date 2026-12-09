@@ -1111,6 +1111,27 @@ def _handle_normal_mode_wheel(
 ) -> bool:
     """Handle wheel events in normal mode for scrolling. Returns True if handled."""
     delta = 3 if event.direction == "up" else -3
+    if (
+        state.agent_panel_start_col is not None
+        and event.x is not None
+        and event.x >= state.agent_panel_start_col
+        and event.y is not None
+        and state.transcript_top_row <= event.y < state.transcript_top_row + state.transcript_view_height
+    ):
+        if state.agent_panel_selected_id:
+            footer = state.transcript_top_row + state.transcript_view_height - (2 if delta > 0 else 1)
+            action = state.agent_panel_actions.get(footer)
+            if action and action[0] == "scroll":
+                state.agent_panel_detail_scroll += action[1]
+        elif delta < 0:
+            next_page = next((value for kind, value in state.agent_panel_actions.values() if kind == "page"), 0)
+            if next_page:
+                state.agent_panel_offset = next_page
+        else:
+            visible = len({value for kind, value in state.agent_panel_actions.values() if kind == "detail"})
+            state.agent_panel_offset = max(0, state.agent_panel_offset - max(1, visible))
+        rerender()
+        return True
     if _scroll_transcript_by(args, state, delta):
         if state.selection_dragging and state.transcript_selection is not None and state.selection_drag_pos is not None:
             _sync_transcript_selection_after_scroll(state, *state.selection_drag_pos)

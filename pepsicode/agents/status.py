@@ -3,11 +3,31 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict
 
 from pepsicode.agents.trace import TRACE_VERSION, Activity, TraceNode
 
 PAGE_SIZE = 20
+SUBAGENT_TOOLS = frozenset({"task", "task_dispatch", "task_retry"})
+
+
+def extract_trace_id(tool: str, output: str) -> str | None:
+    if tool == "task":
+        match = re.search(r"^Trace: ([\w-]{1,64})(?:[ \t]|$)", output, re.MULTILINE)
+        return match[1] if match else None
+    if tool not in SUBAGENT_TOOLS:
+        return None
+    try:
+        receipt = json.loads(output)
+    except ValueError:
+        return None
+    trace_id = receipt.get("trace_id") if isinstance(receipt, dict) else None
+    return trace_id if isinstance(trace_id, str) and 0 < len(trace_id) <= 64 else None
+
+
+def is_agent_active(row: dict) -> bool:
+    return not row["historical"] and row["ended_at"] is None and row["stage"] != "recovery_pending"
 
 
 def tool_summary(tool: str, arguments: dict) -> str:
@@ -161,10 +181,12 @@ def project(
                 "summary": item.summary,
                 "started_at": item.started_at,
                 "tool": item.tool,
+                **({"input_preview": item.input_preview} if detail else {}),
             }
             for item in activities
         ],
         "report": {**asdict(report), "summary": report.summary if detail else report.summary[:600]} if report else None,
+        **({"reports": [asdict(item) for item in node.reports]} if detail else {}),
         "questions": [
             {
                 **{key: q.get(key) for key in ("id", "required", "status", "answer_input_id")},
@@ -193,6 +215,7 @@ def trace_view(
         return branch is None or node.branch_entry_id is None or node.branch_entry_id in branch
 
     sequence, nodes = manager.snapshot(include_history=False)
+    has_more_history = manager.has_history
     task = control.get("task") or {}
     questions = control.get("questions", [])
     work = (control.get("orchestration") or {}).get("work", [])
@@ -205,8 +228,9 @@ def trace_view(
         node = manager.get(trace_id)
         nodes = [node] if node else []
     else:
-        if not live_first and manager.has_history and sum(on_branch(node) for node in nodes) <= offset + limit:
+        if has_more_history and sum(on_branch(node) for node in nodes) <= offset + limit:
             sequence, nodes = manager.snapshot()
+            has_more_history = False
     represented = {node.trace_id for node in nodes}
     queued = set()
     for reserved_id, item in current_work.items():
@@ -227,6 +251,7 @@ def trace_view(
                 name=spec.get("agent_type", "Worker"),
                 parent_task_id=item["task_id"],
                 spawn_revision=item["revision"],
+                parent_call_id=item.get("parent_call_id"),
                 task=spec.get("goal", ""),
                 status=item["state"],
                 started_at=item.get("queued_at", 0),
@@ -234,8 +259,16 @@ def trace_view(
                 result_summary=item.get("summary", ""),
             )
         )
+
+    def live(node):
+        return (
+            node.ended_at is None
+            and node.status not in {"interrupted", "recovery_pending"}
+            and node.trace_id not in unresolved
+        )
+
     if not trace_id:
-        nodes.sort(key=lambda node: (on_branch(node), live_first and node.ended_at is None, node.started_at))
+        nodes.sort(key=lambda node: (on_branch(node), live_first and live(node), node.started_at))
     page = list(reversed(nodes))[offset : offset + limit]
     records = []
     for node in page:
@@ -262,7 +295,15 @@ def trace_view(
         "session_id": manager.session_id,
         "sequence": sequence,
         "records": records,
-        "next_offset": offset + limit if offset + limit < len(nodes) else None,
+        "next_offset": offset + limit if not trace_id and (offset + limit < len(nodes) or has_more_history) else None,
+        **(
+            {
+                "active_count": sum(on_branch(node) and live(node) for node in nodes),
+                **({"total": len(nodes)} if not has_more_history else {}),
+            }
+            if live_first and not trace_id
+            else {}
+        ),
         "persistence_error": manager.persistence_error,
     }
 

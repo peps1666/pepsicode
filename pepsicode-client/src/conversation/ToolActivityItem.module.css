@@ -39,6 +39,18 @@
 }
 .status > span:not(.spinner) { color: var(--dsw-alias-state-success-primary); }
 .running { color: var(--dsw-alias-state-business-primary); }
+.agentActivity { display: grid; min-width: 0; line-height: 16px; }
+.agentActivity > :last-child { color: var(--dsw-alias-label-secondary); }
+.agentMetrics { color: var(--dsw-alias-label-tertiary); font-size: inherit; }
+.inspect {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 6px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+}
+.inspect:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .failed .status, .failed .status > span { color: var(--dsw-alias-state-error-primary); }
 .chevron { width: 13px; height: 13px; flex-shrink: 0; color: var(--dsw-alias-label-tertiary); transition: transform .15s ease; }
 .activity[open] > summary .chevron { transform: rotate(90deg); }
@@ -77,4 +89,4 @@
 .spinner { width: 10px; height: 10px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } .chevron { transition: none; } }
-@media (max-width: 560px) { .activityHeader { gap: 6px; } .detailsBlock { margin-left: 9px; } }
+@media (max-width: 560px) { .activityHeader { gap: 6px; } .detailsBlock { margin-left: 9px; } .agentMetrics { display: none; } }

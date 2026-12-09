@@ -237,7 +237,7 @@ class ClientSession:
             "verification": (self.runtime or {}).get("_lastVerification"),
             "execution": data.execution_state,
             "task": data.task_control.get("task"),
-            "agents": session_trace_view(data),
+            "agents": session_trace_view(data, live_first=True),
             "pending_inputs": data.task_control.get("inbox", {}).get("pending", []),
         }
 
