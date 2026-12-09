@@ -9,6 +9,7 @@ from typing import Any
 from pepsicode.execution import process as process_service
 from pepsicode.execution.filesystem import FILES
 from pepsicode.tooling import ToolDefinition, ToolResult
+from pepsicode.tools._output import truncate_output
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -71,7 +72,7 @@ def _parse_python_error(output: str, cwd: str) -> list[dict[str, Any]]:
                 lines = content.split("\n")
                 line_idx = int(line_num) - 1
 
-                # Get surrounding context (卤2 lines)
+                # Get surrounding context (±2 lines)
                 start = max(0, line_idx - 2)
                 end = min(len(lines), line_idx + 3)
 
@@ -212,15 +213,12 @@ def _run(input_data: dict, context) -> ToolResult:
         shell_cmd = ["/bin/sh", "-c", command]
 
     try:
-        from pepsicode.subprocess_utils import hide_window_kwargs
-
         result = process_service.run(
             shell_cmd,
             cwd=str(work_dir),
             capture_output=True,
             text=True,
             timeout=timeout,
-            **hide_window_kwargs(),
         )
 
         success = result.returncode == 0
@@ -230,17 +228,17 @@ def _run(input_data: dict, context) -> ToolResult:
     except subprocess.TimeoutExpired:
         return ToolResult(
             ok=False,
-            output=f"鉂?Command timed out after {timeout} seconds\n\nCommand: {command}",
+            output=f"❌ Command timed out after {timeout} seconds\n\nCommand: {command}",
         )
     except FileNotFoundError:
         return ToolResult(
             ok=False,
-            output=f"鉂?Command not found\n\nCommand: {command}",
+            output=f"❌ Command not found\n\nCommand: {command}",
         )
     except Exception as e:
         return ToolResult(
             ok=False,
-            output=f"鉂?Execution error: {e}\n\nCommand: {command}",
+            output=f"❌ Execution error: {e}\n\nCommand: {command}",
         )
 
     # Parse errors if any
@@ -263,11 +261,9 @@ def _run(input_data: dict, context) -> ToolResult:
         lines.append("")
         if stdout:
             lines.append("Output:")
-            lines.append(stdout[:5000])  # Limit output
-            if len(stdout) > 5000:
-                lines.append("\n... (output truncated, showing first 5000 chars)")
+            lines.append(truncate_output(stdout, 5000, "\n\n... (output truncated, showing first 5000 chars)"))
     else:
-        lines.append("鉂?Command failed")
+        lines.append("❌ Command failed")
         lines.append(f"Exit code: {result.returncode}")
         lines.append("")
 
@@ -295,16 +291,14 @@ def _run(input_data: dict, context) -> ToolResult:
             lines.append("-" * 60)
             lines.append("")
             lines.append("Full Error Output:")
-            lines.append(error_output[:3000])
-            if len(error_output) > 3000:
-                lines.append("\n... (error output truncated)")
+            lines.append(truncate_output(error_output, 3000, "\n\n... (error output truncated)"))
         else:
             if stderr:
                 lines.append("Error Output:")
-                lines.append(stderr[:3000])
+                lines.append(truncate_output(stderr, 3000))
             if stdout:
                 lines.append("Standard Output:")
-                lines.append(stdout[:3000])
+                lines.append(truncate_output(stdout, 3000))
 
     return ToolResult(
         ok=success,

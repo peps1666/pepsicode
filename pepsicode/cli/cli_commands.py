@@ -289,39 +289,22 @@ def try_handle_local_command(
 
             memory_mgr = create_memory_manager(os.getcwd())
 
-            # get_stats() returns per-scope counts/size/categories; flatten it
-            # into the per-scope entry counts this command has always shown.
+            # This command includes a chronological preview and compact scope counts.
             stats = memory_mgr.get_stats()
-
+            scopes = (MemoryScope.USER, MemoryScope.PROJECT, MemoryScope.LOCAL)
+            counts = {scope: stats.get(scope.value, {}).get("entries", 0) for scope in scopes}
             lines = ["Memory System Status", "=" * 40, ""]
-
-            total_entries = 0
-            # Display order: user -> project -> local
-            scope_labels = {
-                MemoryScope.USER: "User memory",
-                MemoryScope.PROJECT: "Project memory",
-                MemoryScope.LOCAL: "Local memory",
-            }
-            for scope in [MemoryScope.USER, MemoryScope.PROJECT, MemoryScope.LOCAL]:
-                scope_stats = stats.get(scope.value, {})
-                count = scope_stats.get("entries", 0)
-                total_entries += count
-                lines.append(f"{scope_labels[scope]}: {count} entries")
-            lines.append(f"Total: {total_entries} entries")
-            lines.append("")
-
-            # Show recent entries (most recently created first)
-            lines.append("Recent Entries:")
-            all_entries: list = []
-            for scope in MemoryScope:
-                all_entries.extend(memory_mgr.memories[scope].entries)
-            all_entries.sort(key=lambda e: e.created_at, reverse=True)
-            recent = all_entries[:10]
-            if recent:
-                for entry in recent:
-                    tags_str = f" [{', '.join(entry.tags)}]" if entry.tags else ""
-                    lines.append(f"  - {entry.id} {entry.content[:80]}{tags_str}")
-            else:
+            lines.extend(f"{scope.value.title()} memory: {count} entries" for scope, count in counts.items())
+            lines.extend([f"Total: {sum(counts.values())} entries", "", "Recent Entries:"])
+            recent = sorted(
+                (entry for scope in MemoryScope for entry in memory_mgr.memories[scope].entries),
+                key=lambda entry: entry.created_at,
+                reverse=True,
+            )[:10]
+            for entry in recent:
+                tags = f" [{', '.join(entry.tags)}]" if entry.tags else ""
+                lines.append(f"  - {entry.id} {entry.content[:80]}{tags}")
+            if not recent:
                 lines.append("  No entries yet")
 
             return "\n".join(lines)

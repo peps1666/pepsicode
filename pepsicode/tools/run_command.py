@@ -222,8 +222,6 @@ def _run(input_data: dict, context) -> ToolResult:
     )
 
     if use_shell and background_shell:
-        from pepsicode.subprocess_utils import hide_window_kwargs
-
         # Platform-specific process isolation flags
         popen_kwargs: dict = {}
         if os.name == "nt":
@@ -232,8 +230,6 @@ def _run(input_data: dict, context) -> ToolResult:
             # On Unix, start the background process in its own session so
             # it is not killed when the parent terminal closes.
             popen_kwargs["start_new_session"] = True
-        # Merge in CREATE_NO_WINDOW + STARTUPINFO on Windows.
-        popen_kwargs.update(hide_window_kwargs(popen_kwargs))
 
         child = process_service.Popen(  # noqa: S603
             [command, *args],
