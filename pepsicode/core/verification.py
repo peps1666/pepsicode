@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import os
-import re
-import subprocess
 import threading
 from dataclasses import asdict
-from tempfile import TemporaryDirectory
 
+from pepsicode.core.acceptance_runner import execution_argv as execution_argv
+from pepsicode.core.acceptance_runner import run_verification_command
 from pepsicode.core.agent_loop import append_queued_inputs
 from pepsicode.core.input_queue import TurnInputQueue
 from pepsicode.core.loop_engine import VerificationResult, run_loop
@@ -18,7 +17,7 @@ from pepsicode.core.task_verification import TaskVerifier, settle_task, settle_t
 from pepsicode.core.verification_discovery import Check as Check
 from pepsicode.core.verification_discovery import command_timeout, discover_checks
 from pepsicode.execution.runtime import scoped_turn
-from pepsicode.tooling import ToolContext, ToolRegistry
+from pepsicode.tooling import ToolContext
 from pepsicode.tools.run_command import run_command_tool
 from pepsicode.workspace import resolve_tool_path
 
@@ -55,18 +54,6 @@ def restore_verification_state(tools, runtime, state, messages=()) -> None:
         runtime.pop("_lastVerification", None)
         if isinstance(state, dict) and isinstance(state.get("last_report"), dict):
             runtime["_lastVerification"] = state["last_report"]
-
-
-def execution_argv(argv: list[str], *, windows: bool) -> list[str]:
-    if windows and argv[0].lower() in {"npm", "pnpm", "yarn", "bun"}:
-        # Windows package manager shims require cmd. Reject its expansion and
-        # control characters instead of silently changing argv semantics.
-        if any(re.search(r'["&|<>^%!\r\n]', arg) for arg in argv):
-            raise ValueError(
-                "Windows package manager arguments contain shell control characters; use a direct executable or wrapper"
-            )
-        return ["cmd", "/d", "/s", "/c", subprocess.list2cmdline(argv)]
-    return argv
 
 
 class ProjectVerifier:
@@ -131,13 +118,14 @@ class ProjectVerifier:
                 data = {"command": argv[0], "args": argv[1:], "cwd": str(target), "timeout": check.timeout or timeout}
                 if self.on_tool_start:
                     self.on_tool_start("verification", {"name": check.name, **data})
-                # Repeated fixes can keep the same size and filesystem timestamp.
-                # Isolate Python bytecode caches so a verification pass cannot
-                # accidentally execute a stale .pyc from the previous pass.
-                with TemporaryDirectory(prefix="pepsi-verify-cache-") as cache:
-                    context.environment = {"PYTHONPYCACHEPREFIX": cache, "PYTHONDONTWRITEBYTECODE": "1", **check.env}
-                    command_tools = tools if tools.find("run_command") is not None else ToolRegistry([run_command_tool])
-                    result = command_tools.execute("run_command", data, context)
+                result = run_verification_command(
+                    tools,
+                    data,
+                    context,
+                    cache_prefix="pepsi-verify-cache-",
+                    fallback_tool=run_command_tool,
+                    env=check.env,
+                )
                 if self.on_tool_result:
                     self.on_tool_result("verification", f"{check.name}\n{result.output}", not result.ok)
             except (ValueError, OSError, PermissionError) as error:
