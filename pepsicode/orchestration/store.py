@@ -22,6 +22,13 @@ from pepsicode.orchestration.repair import (
 from pepsicode.orchestration.reporting import bind_worker_output
 
 
+def require_active_task(session, action):
+    task = session.task_control.get("task") or {}
+    if task.get("status") != "active" or not isinstance(task.get("id"), str) or type(task.get("revision")) is not int:
+        raise ValueError(f"No active parent task for {action}")
+    return task
+
+
 def _check_capacity(state, task_id, revision, limit):
     queued = sum(
         item["state"] == "queued" and (item["task_id"], item["revision"]) == (task_id, revision)

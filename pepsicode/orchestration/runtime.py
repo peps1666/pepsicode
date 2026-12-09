@@ -2,21 +2,37 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
-import os
-import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
-from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Condition, Event, RLock
+from threading import Event, RLock
 
 from pepsicode.core import session as sessions
 from pepsicode.orchestration.coordinator import coordinator_turn
+from pepsicode.orchestration.locks import (
+    _HOST_SLOT_COND as _HOST_SLOT_COND,
+)
+from pepsicode.orchestration.locks import (
+    _HOST_SLOT_LOCK as _HOST_SLOT_LOCK,
+)
+from pepsicode.orchestration.locks import (
+    _own_lock as _own_lock,
+)
+from pepsicode.orchestration.locks import (
+    _release_host_slot,
+    _try_acquire_host_slot,
+    _wait_for_host_slot,
+)
+from pepsicode.orchestration.locks import (
+    own_session as own_session,
+)
+from pepsicode.orchestration.locks import (
+    own_workspace as own_workspace,
+)
 from pepsicode.orchestration.store import (
     cancel_queued,
     claim_activation,
@@ -25,65 +41,6 @@ from pepsicode.orchestration.store import (
     request_stop,
     settle_launch,
 )
-
-_HOST_SLOT_LOCK = RLock()
-_HOST_SLOT_COND = Condition(_HOST_SLOT_LOCK)
-_HOST_ACTIVE_WORKERS = 0
-
-
-def _try_acquire_host_slot(max_total_workers: int | None) -> bool:
-    global _HOST_ACTIVE_WORKERS
-    with _HOST_SLOT_COND:
-        if max_total_workers is not None and max_total_workers <= _HOST_ACTIVE_WORKERS:
-            return False
-        _HOST_ACTIVE_WORKERS += 1
-        return True
-
-
-def _wait_for_host_slot(timeout: float = 0.05) -> None:
-    with _HOST_SLOT_COND:
-        _HOST_SLOT_COND.wait(timeout=timeout)
-
-
-def _release_host_slot() -> None:
-    global _HOST_ACTIVE_WORKERS
-    with _HOST_SLOT_COND:
-        _HOST_ACTIVE_WORKERS = max(0, _HOST_ACTIVE_WORKERS - 1)
-        _HOST_SLOT_COND.notify_all()
-
-
-@contextmanager
-def _own_lock(path, resource):
-    with path.open("a+b") as stream:
-        stream.seek(0)
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            raise RuntimeError(f"Could not acquire orchestration ownership for {resource}") from error
-        yield
-
-
-def own_session(session_id):
-    """Hold an OS lock for an orchestration host, including across processes."""
-    path = sessions._session_file(session_id).with_suffix(".orchestration.lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return _own_lock(path, "session")
-
-
-def own_workspace(workspace):
-    """Reserve the real workspace for a single scheduling run."""
-    root = Path(tempfile.gettempdir()) / "pepsicode-orchestration-locks"
-    root.mkdir(exist_ok=True)
-    identity = os.path.normcase(str(Path(workspace).resolve()))
-    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
-    return _own_lock(root / f"{digest}.lock", "workspace")
 
 
 def _deliver_results(session, on_result, *, batch_reports=False):
@@ -319,6 +276,193 @@ def _collect_finished(ready, active, finished, debounce_ms, max_delay_ms):
     return finished
 
 
+class _WorkerControls:
+    def __init__(self, session):
+        self.session = session
+        self.stops = {}
+        self.ready = SimpleQueue()
+        self.lock = RLock()
+        self.open = True
+
+    def cancel(self, task_id, revision, attempt_id):
+        with self.lock:
+            if not self.open:
+                raise ValueError("No active orchestration run")
+            state = request_stop(self.session, task_id=task_id, revision=revision, attempt_id=attempt_id)
+            if state == "stop_requested":
+                self.stops[attempt_id].set()
+            return state
+
+    def user_stop(self, trace_id):
+        with self.lock, self.session._tree_lock:
+            control = self.session.task_control
+            task = control.get("task") or {}
+            work = (control.get("orchestration") or {}).get("work", [])
+            item = next((item for item in work if item["trace_id"] == trace_id), None)
+            if item is None:
+                raise ValueError("No Worker matches this trace ID")
+            return self.cancel(task.get("id"), task.get("revision"), item["attempt_id"])
+
+    @contextmanager
+    def bind(self, input_queue):
+        with input_queue.wake_on_steering(lambda: self.ready.put(None), stop_worker=self.user_stop):
+            try:
+                yield
+            finally:
+                with self.lock:
+                    self.open = False
+
+
+def _current_revision_rows(session, key):
+    task = session.task_control.get("task") or {}
+    identity = task.get("id"), task.get("revision")
+    return (
+        row
+        for row in (session.task_control.get("orchestration") or {}).get(key, [])
+        if (row["task_id"], row["revision"]) == identity
+    )
+
+
+def _has_pending_launch(session):
+    pending_ids = {row["attempt_id"] for row in _current_revision_rows(session, "work") if row["state"] == "queued"}
+    return any(
+        effect["state"] == "pending" and effect["attempt_id"] in pending_ids
+        for effect in (session.task_control.get("orchestration") or {}).get("effects", [])
+    )
+
+
+class _SchedulerState:
+    def __init__(self, session, execute, generation, scope, controls, is_read_only, max_total_workers):
+        self.session = session
+        self.execute = execute
+        self.generation = generation
+        self.scope = scope
+        self.controls = controls
+        self.is_read_only = is_read_only
+        self.max_total_workers = max_total_workers
+        self.active = {}
+        self.failure = None
+
+    def can_continue(self):
+        return self.scope is None or not (self.scope.cancellation_event.is_set() or self.scope.has_unknown)
+
+    def eligible(self, candidate):
+        return not self.active or (
+            all(parallel for _, parallel in self.active.values()) and self.is_read_only(candidate)
+        )
+
+    def settle(self, attempt_id, outcome, summary):
+        settled = settle_launch(
+            self.session, attempt_id=attempt_id, generation=self.generation, outcome=outcome, summary=summary
+        )
+        return settled and any(
+            event["attempt_id"] == attempt_id for event in _current_revision_rows(self.session, "events")
+        )
+
+    def prepare(self, candidate, isolation, worker_timeout):
+        from pepsicode.orchestration.environment import prepare_owned
+
+        try:
+            prepare_owned(
+                self.session, candidate["work_id"], scope=self.scope, isolation=isolation, worker_timeout=worker_timeout
+            )
+        except (ValueError, RuntimeError, OSError) as error:
+            if self.scope is not None and self.scope.has_unknown:
+                self.failure = error
+                return False, None
+            attempt_id = candidate["attempt_id"]
+            claimed = None
+            with self.controls.lock:
+                if self.can_continue():
+                    claimed = claim_launch(
+                        self.session,
+                        generation=self.generation,
+                        eligible=lambda row: row["attempt_id"] == attempt_id,
+                    )
+            if claimed is None:
+                self.failure = error
+                return False, None
+            permission_denied = isinstance(error, PermissionError)
+            evidence = json.dumps(
+                {
+                    "stage": "prepare",
+                    "class": "permission" if permission_denied else "environment",
+                    "check": "prepare_owned",
+                    "output": str(error)[:1000],
+                },
+                ensure_ascii=False,
+            )
+            settled = self.settle(attempt_id, "blocked" if permission_denied else "failed", evidence)
+            return False, attempt_id if settled else None
+        return True, None
+
+    def launch(self, pool, candidate):
+        if not _try_acquire_host_slot(self.max_total_workers):
+            return False
+        item = None
+        submitted = False
+        try:
+            with self.controls.lock:
+                if self.can_continue():
+                    item = claim_launch(
+                        self.session,
+                        generation=self.generation,
+                        eligible=lambda row: self.eligible(row)
+                        and (candidate is None or candidate["attempt_id"] == row["attempt_id"]),
+                    )
+                    if item is not None and self.scope is not None:
+                        stop = self.controls.stops[item["attempt_id"]] = Event()
+            if item is None:
+                return bool(candidate and candidate["state"] == "cancelled")
+            if self.scope is None:
+                future = pool.submit(self.execute, item)
+            else:
+                future = pool.submit(self.execute, item, stop)
+            submitted = True
+        finally:
+            if not submitted:
+                _release_host_slot()
+        self.active[future] = (item["attempt_id"], self.is_read_only(item))
+        future.add_done_callback(self.controls.ready.put)
+        return True
+
+    def fill_slots(self, pool, max_workers, isolation, worker_timeout):
+        wake = []
+        while self.failure is None and self.can_continue() and len(self.active) < max_workers:
+            candidate = None
+            if isolation != "shared":
+                candidate = next(
+                    (row for row in _current_revision_rows(self.session, "work") if row["state"] == "queued"), None
+                )
+                if candidate and self.eligible(candidate) and candidate["specification"]["agent_type"] == "general":
+                    prepared, attempt_id = self.prepare(candidate, isolation, worker_timeout)
+                    if attempt_id is not None:
+                        wake.append(attempt_id)
+                    if not prepared:
+                        continue
+            if not self.launch(pool, candidate):
+                break
+        return wake
+
+    def settle_finished(self, finished):
+        wake = []
+        for future in finished:
+            attempt_id, _ = self.active.pop(future)
+            # Unexpected executor exceptions leave the durable claim unsettled.
+            # Stop admitting work while still settling confirmed sibling results.
+            try:
+                if self.settle(attempt_id, *future.result()) and self.failure is None:
+                    wake.append(attempt_id)
+            except Exception as error:
+                if self.failure is None:
+                    self.failure = error
+            finally:
+                with self.controls.lock:
+                    self.controls.stops.pop(attempt_id, None)
+                _release_host_slot()
+        return wake
+
+
 def _schedule(
     session,
     execute,
@@ -341,45 +485,12 @@ def _schedule(
     event_max_delay_ms=1000,
     max_total_workers=None,
 ):
-    stops = {}
-    ready = SimpleQueue()
-    stop_lock = RLock()
-    controls_open = True
-
-    def cancel(task_id, revision, attempt_id):
-        with stop_lock:
-            if not controls_open:
-                raise ValueError("No active orchestration run")
-            state = request_stop(session, task_id=task_id, revision=revision, attempt_id=attempt_id)
-            if state == "stop_requested":
-                stops[attempt_id].set()
-            return state
-
-    def user_stop(trace_id):
-        with stop_lock, session._tree_lock:
-            control = session.task_control
-            task = control.get("task") or {}
-            work = (control.get("orchestration") or {}).get("work", [])
-            item = next((item for item in work if item["trace_id"] == trace_id), None)
-            if item is None:
-                raise ValueError("No Worker matches this trace ID")
-            return cancel(task.get("id"), task.get("revision"), item["attempt_id"])
-
-    @contextmanager
-    def bind_controls():
-        nonlocal controls_open
-        with input_queue.wake_on_steering(lambda: ready.put(None), stop_worker=user_stop):
-            try:
-                yield
-            finally:
-                with stop_lock:
-                    controls_open = False
-
-    def can_continue():
-        return scope is None or not (scope.cancellation_event.is_set() or scope.has_unknown)
+    controls = _WorkerControls(session)
+    state = _SchedulerState(session, execute, generation, scope, controls, is_read_only, max_total_workers)
+    worker_timeout = ((runtime or {}).get("orchestration") or {}).get("workerTimeoutSeconds", 300)
 
     def notify(session, attempt_id):
-        if not can_continue():
+        if not state.can_continue():
             return
         if scope is not None and attempt_id is not None and not claim_activation(session, limit=activation_limit):
             return
@@ -390,7 +501,7 @@ def _schedule(
                 prepare_coordinate(session)
             with coordinator_turn(
                 session,
-                cancel=cancel if scope is not None else None,
+                cancel=controls.cancel if scope is not None else None,
                 admitted_only=prepare_coordinate is not None,
                 require_deliverable=prepare_coordinate is not None,
                 runtime=runtime,
@@ -398,198 +509,51 @@ def _schedule(
             ) as tools:
                 coordinate(session, tools, attempt_id)
 
-    steering = bind_controls() if input_queue is not None else nullcontext()
+    def deliver(attempt_ids):
+        if state.failure is not None or not attempt_ids:
+            return
+        try:
+            if batch_results:
+                _deliver_results(session, notify, batch_reports=True)
+            else:
+                for attempt_id in attempt_ids:
+                    notify(session, attempt_id)
+        except Exception as error:
+            state.failure = error
+
+    steering = controls.bind(input_queue) if input_queue is not None else nullcontext()
     with steering, ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="orchestration") as pool:
         if start_turn and (session.task_control.get("task") or {}).get("status") == "active":
             notify(session, None)
         _deliver_results(session, notify, batch_reports=batch_results)
-        active = {}
-        failure = None
         while True:
             if (
-                failure is None
-                and can_continue()
+                state.failure is None
+                and state.can_continue()
                 and input_queue is not None
                 and input_queue.has_steering
-                and (not active or steering_safe())
+                and (not state.active or steering_safe())
             ):
                 try:
                     notify(session, None)
                 except Exception as error:
-                    failure = error
-            prepare_wake = []
-            while failure is None and can_continue() and len(active) < max_workers:
-
-                def eligible(candidate):
-                    return not active or (all(parallel for _, parallel in active.values()) and is_read_only(candidate))
-
-                candidate = None
-                if launch_isolation != "shared":
-                    task = session.task_control.get("task") or {}
-                    candidate = next(
-                        (
-                            row
-                            for row in session.task_control["orchestration"]["work"]
-                            if row["state"] == "queued"
-                            and (row["task_id"], row["revision"]) == (task.get("id"), task.get("revision"))
-                        ),
-                        None,
-                    )
-                    if candidate and eligible(candidate) and candidate["specification"]["agent_type"] == "general":
-                        from pepsicode.orchestration.environment import prepare_owned
-
-                        worker_timeout = ((runtime or {}).get("orchestration") or {}).get("workerTimeoutSeconds", 300)
-                        try:
-                            prepare_owned(
-                                session,
-                                candidate["work_id"],
-                                scope=scope,
-                                isolation=launch_isolation,
-                                worker_timeout=worker_timeout,
-                            )
-                        except (ValueError, RuntimeError, OSError) as error:
-                            if scope is not None and scope.has_unknown:
-                                failure = error
-                                break
-                            attempt_id = candidate["attempt_id"]
-                            claimed = None
-                            with stop_lock:
-                                if can_continue():
-                                    claimed = claim_launch(
-                                        session,
-                                        generation=generation,
-                                        eligible=lambda row, aid=attempt_id: row["attempt_id"] == aid,
-                                    )
-                            if claimed is None:
-                                failure = error
-                                break
-                            permission_denied = isinstance(error, PermissionError)
-                            evidence = json.dumps(
-                                {
-                                    "stage": "prepare",
-                                    "class": "permission" if permission_denied else "environment",
-                                    "check": "prepare_owned",
-                                    "output": str(error)[:1000],
-                                },
-                                ensure_ascii=False,
-                            )
-                            settled = settle_launch(
-                                session,
-                                attempt_id=attempt_id,
-                                generation=generation,
-                                outcome="blocked" if permission_denied else "failed",
-                                summary=evidence,
-                            )
-                            if settled:
-                                task = session.task_control.get("task") or {}
-                                if any(
-                                    event["attempt_id"] == attempt_id
-                                    and (event["task_id"], event["revision"]) == (task.get("id"), task.get("revision"))
-                                    for event in session.task_control.get("orchestration", {}).get("events", [])
-                                ):
-                                    prepare_wake.append(attempt_id)
-                            continue
-                if not _try_acquire_host_slot(max_total_workers):
-                    break
-                item = None
-                try:
-                    with stop_lock:
-                        if can_continue():
-                            item = claim_launch(
-                                session,
-                                generation=generation,
-                                eligible=lambda row, cand=candidate: eligible(row)
-                                and (cand is None or cand["attempt_id"] == row["attempt_id"]),
-                            )
-                            if item is not None and scope is not None:
-                                stop = stops[item["attempt_id"]] = Event()
-                except Exception:
-                    _release_host_slot()
-                    raise
-                if item is None:
-                    _release_host_slot()
-                    if candidate and candidate["state"] == "cancelled":
+                    state.failure = error
+            prepare_wake = state.fill_slots(pool, max_workers, launch_isolation, worker_timeout)
+            deliver(prepare_wake)
+            if not state.active:
+                if state.failure is not None:
+                    raise state.failure
+                if state.can_continue():
+                    if prepare_wake:
                         continue
-                    break
-                try:
-                    if scope is None:
-                        future = pool.submit(execute, item)
-                    else:
-                        future = pool.submit(execute, item, stop)
-                except Exception:
-                    _release_host_slot()
-                    raise
-                active[future] = (item["attempt_id"], is_read_only(item))
-                future.add_done_callback(ready.put)
-            if failure is None and prepare_wake:
-                try:
-                    if batch_results:
-                        _deliver_results(session, notify, batch_reports=True)
-                    else:
-                        for attempt_id in prepare_wake:
-                            notify(session, attempt_id)
-                except Exception as error:
-                    failure = error
-                else:
-                    if not active and can_continue():
-                        continue
-            if not active:
-                if failure is not None:
-                    raise failure
-                if can_continue() and max_total_workers is not None:
-                    task = session.task_control.get("task") or {}
-                    pending_ids = {
-                        row["attempt_id"]
-                        for row in session.task_control.get("orchestration", {}).get("work", [])
-                        if row["state"] == "queued"
-                        and (row["task_id"], row["revision"]) == (task.get("id"), task.get("revision"))
-                    }
-                    if pending_ids and any(
-                        effect["state"] == "pending" and effect["attempt_id"] in pending_ids
-                        for effect in session.task_control.get("orchestration", {}).get("effects", [])
-                    ):
+                    if max_total_workers is not None and _has_pending_launch(session):
                         _wait_for_host_slot(0.05)
                         continue
                 return
-            future = ready.get()
+            future = controls.ready.get()
             if future is None:
                 continue
             finished = [future]
             if batch_results:
-                _collect_finished(ready, active, finished, event_debounce_ms, event_max_delay_ms)
-            wake = []
-            for future in finished:
-                attempt_id, _ = active.pop(future)
-                # Unexpected executor exceptions leave the durable claim
-                # unsettled. It may already have produced side effects.
-                try:
-                    outcome, summary = future.result()
-                    settled = settle_launch(
-                        session, attempt_id=attempt_id, generation=generation, outcome=outcome, summary=summary
-                    )
-                    if settled and failure is None:
-                        task = session.task_control.get("task") or {}
-                        if any(
-                            event["attempt_id"] == attempt_id
-                            and (event["task_id"], event["revision"]) == (task.get("id"), task.get("revision"))
-                            for event in session.task_control.get("orchestration", {}).get("events", [])
-                        ):
-                            wake.append(attempt_id)
-                except Exception as error:
-                    # Stop admitting work but still preserve confirmed
-                    # results from siblings that were already started.
-                    if failure is None:
-                        failure = error
-                finally:
-                    with stop_lock:
-                        stops.pop(attempt_id, None)
-                    _release_host_slot()
-            if failure is None and wake:
-                try:
-                    if batch_results:
-                        _deliver_results(session, notify, batch_reports=True)
-                    else:
-                        for attempt_id in wake:
-                            notify(session, attempt_id)
-                except Exception as error:
-                    failure = error
+                _collect_finished(controls.ready, state.active, finished, event_debounce_ms, event_max_delay_ms)
+            deliver(state.settle_finished(finished))
