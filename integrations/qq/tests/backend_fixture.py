@@ -154,7 +154,10 @@ class OrchestrationFixtureModel(ChatFixtureModel):
         return AgentStep(
             type="tool_calls",
             calls=[
-                call(key, "task_dispatch", {"work_key": key, "goal": goal, "agent_type": "explore"})
+                call(
+                    key, "task_dispatch",
+                    {"work_key": key, "goal": goal, "agent_type": "explore", "deliverable": "worker_reports"},
+                )
                 for key, goal in (("question", "Question investigation"), ("sibling", "Sibling investigation"))
             ],
         )

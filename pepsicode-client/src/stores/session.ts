@@ -21,6 +21,8 @@ import {
   appendError,
   applyMessageDelta,
   applyMessageEnd,
+  applyThinkingDelta,
+  applyThinkingEnd,
   hydrateSessionHistory,
   mergeQueuedInputs,
   modelSettings,
@@ -65,6 +67,38 @@ async function changeBranch(
   }
 }
 
+let unsubscribeMessages: (() => void) | undefined;
+let initialization = 0;
+let deltaFrame: number | undefined;
+const deltaBoundaries = new Set([
+  "message/start", "message/end", "thinking/start", "thinking/end",
+  "tool/call", "tool/result", "turn/end", "session/view", "input/queue",
+]);
+const pendingDeltas = new Map<string | null, string>();
+
+function flushDeltas() {
+  if (deltaFrame !== undefined) cancelAnimationFrame(deltaFrame);
+  deltaFrame = undefined;
+  if (!pendingDeltas.size) return;
+  const state = useSessionStore.getState();
+  let messages = state.messages;
+  for (const [id, text] of pendingDeltas) {
+    messages = id === null ? applyMessageDelta(messages, text) : applyThinkingDelta(messages, id, text);
+  }
+  pendingDeltas.clear();
+  if (messages !== state.messages) useSessionStore.setState({ messages });
+}
+
+function queueDelta(id: string | null, text: unknown) {
+  if (typeof text !== "string" || !text) return;
+  pendingDeltas.set(id, (pendingDeltas.get(id) ?? "") + text);
+  if (typeof requestAnimationFrame !== "function") flushDeltas();
+  else deltaFrame ??= requestAnimationFrame(() => {
+    deltaFrame = undefined;
+    flushDeltas();
+  });
+}
+
 export const useSessionStore = create<SessionState>((set, get) => ({
   agents: null,
   stopWorker: async (traceId) => {
@@ -105,6 +139,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     set({ isRunning: true, branchError: "", verification: null, task: null, cacheHitPercentage: null });
     const { ws } = useConnectionStore.getState();
     void sendRequest(ws, "turn/regenerate", { entry_id: id }, { timeoutMs: null }).catch((error) => {
+      flushDeltas();
       set((state) => ({
         isRunning: false, isStopping: false, branchError: String(error),
         messages: settleStreaming(state.messages, "interrupted"),
@@ -203,10 +238,15 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   serviceNotifications: 0,
 
   initialize: async () => {
+    const attempt = ++initialization;
+    unsubscribeMessages?.();
+    unsubscribeMessages = undefined;
+    flushDeltas();
     const { ws } = useConnectionStore.getState();
     if (!ws) return;
     try {
       const result = await sendRequest(ws, "session/create", {});
+      if (attempt !== initialization) return;
       set({
         sessionId: result.session_id,
         agents: result.agents || null,
@@ -218,17 +258,30 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         ...modelSettings(result),
       });
       await get().refreshSessions();
+      if (attempt !== initialization) return;
       await Promise.all([get().refreshCost(), get().refreshContext(), get().refreshCommands()]);
     } catch (e) {
       console.error("Failed to initialize session:", e);
     }
+    if (attempt !== initialization) return;
     get().serviceInfo && void get().refreshServiceNotifications();
 
     let agentResync: { sessionId: string } | undefined;
     // Subscribe to events
-    onMessage((message) => {
+    unsubscribeMessages = onMessage((message) => {
       if (message.kind !== "event") return;
       const { event, data } = message;
+
+      if (event === "message/delta") {
+        queueDelta(null, data.text);
+        return;
+      }
+      if (event === "thinking/delta") {
+        if (typeof data.id === "string") queueDelta(data.id, data.text);
+        return;
+      }
+      // Auxiliary usage and status events need not break the current batch.
+      if (deltaBoundaries.has(event)) flushDeltas();
 
       switch (event) {
         case "connection/ready": {
@@ -299,12 +352,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           }));
           break;
         }
-        case "message/delta": {
-          set((state) => ({ messages: applyMessageDelta(state.messages, data.text || "") }));
-          break;
-        }
         case "message/end": {
-          set((state) => ({ messages: applyMessageEnd(state.messages, data) }));
+          set(state => {
+            const messages = applyMessageEnd(state.messages, data);
+            return messages === state.messages ? state : { messages };
+          });
           break;
         }
         case "thinking/start": {
@@ -315,18 +367,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           }] }));
           break;
         }
-        case "thinking/delta": {
-          set(state => ({ messages: state.messages.map(message =>
-            message.role === "thinking" && message.thinkingId === data.id && message.isStreaming
-              ? { ...message, content: message.content + (typeof data.text === "string" ? data.text : "") }
-              : message) }));
-          break;
-        }
         case "thinking/end": {
-          set(state => ({ messages: state.messages.map(message =>
-            message.role === "thinking" && message.thinkingId === data.id && message.isStreaming
-              ? { ...message, isStreaming: false, thinkingStatus: data.status === "cancelled" ? "cancelled" : data.status === "interrupted" ? "interrupted" : "completed" }
-              : message) }));
+          set(state => {
+            const messages = applyThinkingEnd(state.messages, data.id, data.status);
+            return messages === state.messages ? state : { messages };
+          });
           break;
         }
         case "progress/message": {
@@ -486,6 +531,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     // Stream events (message/delta, tool/call, etc.) arrive in the meantime
     // via the onMessage subscription registered in initialize().
     sendRequest(ws, "turn/run", { input, ...(answerTo.length ? { answer_to: answerTo } : {}) }, { timeoutMs: null }).catch((e) => {
+      flushDeltas();
       console.error("turn/run error:", e);
       set((state) => ({
         isRunning: false,

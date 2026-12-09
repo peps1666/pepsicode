@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, useCallback } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { useSessionStore, type ChatMessage, type InputMode } from "../stores/session";
 import MessageItem from "./MessageItem";
 import Composer from "./Composer";
@@ -46,11 +46,15 @@ function buildTimeline(messages: ChatMessage[]): TimelineBlock[] {
 }
 
 export default function ChatView({ onSend, frameControls }: { onSend: (input: string, mode?: InputMode) => Promise<void>; frameControls: FrameControls }) {
-  const { messages, isRunning, cwd, modelUpdating, permissionUpdating, sessionId, planMode, verification, task, branchUpdating, branchError, setDraft } = useSessionStore(useShallow((state) => ({ messages: state.messages, isRunning: state.isRunning, cwd: state.cwd, modelUpdating: state.modelUpdating, permissionUpdating: state.permissionUpdating, sessionId: state.sessionId, planMode: state.planMode, verification: state.verification, task: state.task, branchUpdating: state.branchUpdating, branchError: state.branchError, setDraft: state.setDraft })));
+  const { messages, isRunning, cwd, modelUpdating, permissionUpdating, sessionId, planMode, verification, task, branchUpdating, branchError, setDraft } = useSessionStore(useShallow(state => ({
+    messages: state.messages, isRunning: state.isRunning, cwd: state.cwd, modelUpdating: state.modelUpdating,
+    permissionUpdating: state.permissionUpdating, sessionId: state.sessionId, planMode: state.planMode, verification: state.verification,
+    task: state.task, branchUpdating: state.branchUpdating, branchError: state.branchError, setDraft: state.setDraft,
+  })));
   const [treeOpen, setTreeOpen] = useState(false);
   const [view, setView] = useState<"chat" | "trace">("chat");
   const [continuationError, setContinuationError] = useState("");
-  const traceFailures = messages.filter(message => message.isError && ["tool_result", "assistant"].includes(message.role)).length;
+  const traceFailures = useMemo(() => messages.filter(message => message.isError && ["tool_result", "assistant"].includes(message.role)).length, [messages]);
   function continueFrom(row: TraceRow) {
     if (isRunning || modelUpdating || branchUpdating || permissionUpdating || !sessionId) return;
     setContinuationError("");
@@ -62,27 +66,31 @@ export default function ChatView({ onSend, frameControls }: { onSend: (input: st
   }
 
   const projectName = cwd.replace(/\\/g, "/").split("/").filter(Boolean).pop() || "本地项目";
-  const taskName = messages.find((message) => message.role === "user")?.content || "新任务";
+  const taskName = useMemo(() => messages.find((message) => message.role === "user")?.content || "新任务", [messages]);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const openSettings = useCallback(() => setSettingsOpen(true), []);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [autoScroll, setAutoScroll] = useState(true);
-  const timeline = buildTimeline(messages);
-  let lastUserIndex = -1;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (messages[index].role === "user") {
-      lastUserIndex = index;
-      break;
+  const timeline = useMemo(() => buildTimeline(messages), [messages]);
+  const onViewTrace = useCallback(() => setView("trace"), []);
+  const { lastUserIndex, currentTurnHasAnswer } = useMemo(() => {
+    let currentTurnHasAnswer = false;
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const message = messages[index];
+      if (message.role === "user") return { lastUserIndex: index, currentTurnHasAnswer };
+      if (message.role === "assistant" && !message.isStreaming && message.content) currentTurnHasAnswer = true;
     }
-  }
-  const currentTurnHasAnswer = messages.slice(lastUserIndex + 1).some(
-    (message) => message.role === "assistant" && !message.isStreaming && Boolean(message.content)
-  );
+    return { lastUserIndex: -1, currentTurnHasAnswer };
+  }, [messages]);
 
   useEffect(() => {
-    if (autoScroll && scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [messages, autoScroll]);
+    if (!autoScroll || view !== "chat") return;
+    const frame = requestAnimationFrame(() => {
+      const node = scrollRef.current;
+      if (node) node.scrollTop = node.scrollHeight;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [messages, autoScroll, view]);
 
   const handleScroll = useCallback(() => {
     if (!scrollRef.current) return;
@@ -139,13 +147,13 @@ export default function ChatView({ onSend, frameControls }: { onSend: (input: st
                 key={`thinking-${block.messages[0].id}`}
                 messages={block.messages}
                 autoExpanded={isRunning && !currentTurnHasAnswer && block.endIndex > lastUserIndex}
-                onViewTrace={() => setView("trace")}
+                onViewTrace={onViewTrace}
               />
             ))}
           </div>
         )}
       </div>}
-      <Composer onSend={onSend} onOpenSettings={() => setSettingsOpen(true)} disabled={!sessionId || modelUpdating || permissionUpdating || branchUpdating} running={isRunning} />
+      <Composer onSend={onSend} onOpenSettings={openSettings} disabled={!sessionId || modelUpdating || permissionUpdating || branchUpdating} running={isRunning} />
       {settingsOpen && <ModelSettings onClose={() => setSettingsOpen(false)} />}
     </div>
   );

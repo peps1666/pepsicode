@@ -51,3 +51,24 @@ test("trajectory inspector continues from the selected error and disables contin
   assert.equal(button().props.disabled,true);
   act(()=>renderer.unmount());
 });
+
+
+test("tool details serialize input and mount output only while open", () => {
+  const ToolActivityItem = load(path.resolve(__dirname, "../src/conversation/ToolActivityItem")).default;
+  let serializationCount = 0;
+  const toolInput = { toJSON() { serializationCount++; return { path: "example.txt" }; } };
+  const message = { id: "call", role: "tool_call", toolName: "read_file", toolInput, content: "", timestamp: 0 };
+  const result = { id: "result", role: "tool_result", content: "file content", timestamp: 1 };
+  let renderer;
+  act(() => { renderer = create(React.createElement(ToolActivityItem, { activity: { message, result }, active: false })); });
+  const toggle = open => act(() => renderer.root.findByType("details").props.onToggle({ currentTarget: { open } }));
+  assert.equal(serializationCount, 0);
+  assert.equal(renderer.root.findAllByType("pre").length, 0);
+  toggle(true);
+  assert.equal(serializationCount, 1);
+  assert.equal(renderer.root.findAllByType("pre").length, 2);
+  toggle(false);
+  assert.equal(serializationCount, 1);
+  assert.equal(renderer.root.findAllByType("pre").length, 0);
+  act(() => renderer.unmount());
+});

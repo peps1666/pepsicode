@@ -1,13 +1,17 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { useEffect, useRef, useMemo, useState, type FormEvent } from "react";
 import { useSessionStore, type ModelCapabilities, type ProviderDraft } from "../stores/session";
 import styles from "./ModelSettings.module.css";
 import Select from "../components/Select";
 import Button from "../components/Button";
 import Icon from "../components/Icon";
 
+const AUTH_OPTIONS = [{ value: "bearer", label: "Bearer Token", description: "Authorization 请求头" }, { value: "api_key", label: "API Key", description: "x-api-key 请求头" }];
+
 export default function ProviderSetup({ initialProvider = "deepseek", onDone, onCancel }: { initialProvider?: string; onDone: () => void; onCancel: () => void }) {
-  const { probeProvider, saveProvider, cancelProviderSetup, providers } = useSessionStore(useShallow((state) => ({ probeProvider: state.probeProvider, saveProvider: state.saveProvider, cancelProviderSetup: state.cancelProviderSetup, providers: state.providers })));
+  const { probeProvider, saveProvider, cancelProviderSetup, providers } = useSessionStore(useShallow(state => ({
+    probeProvider: state.probeProvider, saveProvider: state.saveProvider, cancelProviderSetup: state.cancelProviderSetup, providers: state.providers,
+  })));
   function newDraft(id: string): ProviderDraft {
     const preset = providers.find(item => item.id === id);
     return { provider: id, name: id === "custom" ? "" : preset?.name || id, baseUrl: preset?.baseUrl || "", authType: "bearer", apiKey: "", modelsUrl: "" };
@@ -21,6 +25,8 @@ export default function ProviderSetup({ initialProvider = "deepseek", onDone, on
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const providerOptions = useMemo(() => [...providers.filter(item => item.id !== "custom").map(item => ({ value: item.id, label: item.name })), { value: "custom", label: "自定义厂商", separator: true }], [providers]);
+  const modelOptions = useMemo(() => models.map(item => ({ value: item.id, label: item.name || item.id, description: item.name && item.name !== item.id ? item.id : undefined })), [models]);
   const active = useRef(true);
   useEffect(() => {
     active.current = true;
@@ -79,7 +85,7 @@ export default function ProviderSetup({ initialProvider = "deepseek", onDone, on
     {step === 0 && <>
       <div className={styles.field}><span className={styles.fieldTitle}>服务商</span>
         <Select label="配置服务商" value={draft.provider} disabled={busy} onChange={value => { setDraft(newDraft(value)); setError(""); }}
-          options={[...providers.filter(item => item.id !== "custom").map(item => ({ value: item.id, label: item.name })), { value: "custom", label: "自定义厂商", separator: true }]} />
+          options={providerOptions} />
       </div>
       {draft.provider === "custom" && <label className={styles.field}>厂商名称
         <input aria-label="厂商名称" required maxLength={60} value={draft.name} disabled={busy} onChange={event => change("name", event.target.value)} />
@@ -95,7 +101,7 @@ export default function ProviderSetup({ initialProvider = "deepseek", onDone, on
           <span>使用 Anthropic Messages 兼容接口的 Base URL，省略 /messages。</span>
         </label>
         <label className={styles.field}>鉴权方式
-        <Select label="鉴权方式" value={draft.authType} disabled={busy} onChange={value => change("authType", value)} options={[{ value: "bearer", label: "Bearer Token", description: "Authorization 请求头" }, { value: "api_key", label: "API Key", description: "x-api-key 请求头" }]} />
+        <Select label="鉴权方式" value={draft.authType} disabled={busy} onChange={value => change("authType", value)} options={AUTH_OPTIONS} />
         </label>
         <label className={styles.field}>模型列表地址（可选）
           <input aria-label="模型列表地址" value={draft.modelsUrl || ""} disabled={busy || draft.modelsUrl === false} onChange={event => change("modelsUrl", event.target.value)} />
@@ -107,7 +113,7 @@ export default function ProviderSetup({ initialProvider = "deepseek", onDone, on
     {step === 1 && <>
       {notice && <p role="status">{notice}</p>}
       <label className={styles.field}>{models.length ? "选择模型" : "模型 ID"}
-        {models.length > 0 ? <Select label="选择模型" autoFocus value={model} onChange={setModel} options={models.map(item => ({ value: item.id, label: item.name || item.id, description: item.name && item.name !== item.id ? item.id : undefined }))} /> : <input aria-label="选择模型" autoFocus required disabled={verified} value={model} onChange={event => setModel(event.target.value)} />}
+        {models.length > 0 ? <Select label="选择模型" autoFocus value={model} onChange={setModel} options={modelOptions} /> : <input aria-label="选择模型" autoFocus required disabled={verified} value={model} onChange={event => setModel(event.target.value)} />}
         {!models.length && <span>{verified ? "接口返回空列表，请返回检查地址或账号权限。" : "从服务商控制台或文档复制完整模型 ID，首次对话时验证可用性。"}</span>}
       </label>
     </>}

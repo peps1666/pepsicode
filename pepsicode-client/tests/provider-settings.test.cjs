@@ -15,7 +15,7 @@ function component(name, state, directory = "conversation") {
   const result = {};
   const requireLocal = createRequire(filename);
   new Function("require", "exports", code)((id) => {
-    if (id === "../stores/session") return { useSessionStore: () => state };
+    if (id === "../stores/session") return { useSessionStore: typeof state === "function" ? state : (selector) => selector ? selector(state) : state };
     if (id.endsWith(".css")) return { default: {} };
     if (id === "./ProviderSetup") return { default: component("ProviderSetup", state), __esModule: true };
     if (id.startsWith("../components/") || id === "./Icon") return { default: component(id.split("/").pop(), state, "components"), __esModule: true };
@@ -99,4 +99,27 @@ test("changing provider clears the previous key and cancel never saves configura
   assert.equal(cancelled, 1);
   await act(async () => renderer.unmount());
   assert.equal(cleaned, 1);
+});
+
+
+test("model settings ignore streaming changes and retain option identity across busy-state updates", async () => {
+  const { create: createStore } = require("zustand");
+  const store = createStore(() => ({ ...state(), messages: [] }));
+  let renderer;
+  let commits = 0;
+  const Settings = component("ModelSettings", store);
+  await act(async () => {
+    renderer = create(React.createElement(React.Profiler, { id: "settings", onRender: () => commits++ },
+      React.createElement(Settings, { onClose() {} })));
+  });
+  const mountedCommits = commits;
+  act(() => store.setState({ messages: [{ role: "assistant", content: "a streamed token" }] }));
+  assert.equal(commits, mountedCommits);
+
+  const options = () => renderer.root.findByProps({ label: "服务商" }).props.options;
+  const originalOptions = options();
+  act(() => store.setState({ modelUpdating: true }));
+  assert.ok(commits > mountedCommits);
+  assert.equal(options(), originalOptions);
+  act(() => renderer.unmount());
 });

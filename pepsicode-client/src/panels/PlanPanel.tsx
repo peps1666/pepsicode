@@ -3,7 +3,9 @@ import { useSessionStore } from "../stores/session";
 import styles from "./Panels.module.css";
 
 export default function PlanPanel() {
-  const { planMode, planFile, enterPlanMode, exitPlanMode } = useSessionStore(useShallow((state) => ({ planMode: state.planMode, planFile: state.planFile, enterPlanMode: state.enterPlanMode, exitPlanMode: state.exitPlanMode })));
+  const { planMode, planFile, enterPlanMode, exitPlanMode } = useSessionStore(useShallow(state => ({
+    planMode: state.planMode, planFile: state.planFile, enterPlanMode: state.enterPlanMode, exitPlanMode: state.exitPlanMode,
+  })));
 
   return (
     <div className={styles.panel}>

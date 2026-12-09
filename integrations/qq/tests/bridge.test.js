@@ -332,3 +332,47 @@ test('service generation is tracked and offline notifications are fetched once',
   await f.bridge.fetchServiceNotifications();
   assert.equal(f.texts().filter((text) => text.includes('需要审批')).length, 1);
 });
+
+test('service notice cursor and all queued notices commit before the first send', async (t) => {
+  const { bridge, pepsi, onebot, store } = await fixture(t);
+  const request = pepsi.request.bind(pepsi);
+  pepsi.request = (method, ...args) => method === 'notifications/fetch'
+    ? { cursor: 9, notifications: [{ id: 'a', title: 'first' }, { id: 'b', title: 'second' }, { id: 'a', title: 'duplicate' }] }
+    : request(method, ...args);
+  const send = onebot.request.bind(onebot);
+  let firstSend;
+  onebot.request = (method, ...args) => {
+    if (method === 'send_private_msg' && !firstSend) firstSend = store.saves.slice();
+    return send(method, ...args);
+  };
+  store.saves.length = 0;
+
+  await bridge.fetchServiceNotifications();
+  await bridge.flushing;
+  assert.equal(firstSend.length, 2);
+  for (const snapshot of firstSend) {
+    assert.equal(snapshot.notificationCursor, 9);
+    assert.deepEqual(snapshot.agentNotices, ['svc:a', 'svc:b']);
+    assert.deepEqual(snapshot.outbox.map(item => item.text), ['first', 'second']);
+  }
+  assert.deepEqual(firstSend.map(snapshot => snapshot.outbox.map(item => item.status)), [
+    ['pending', 'pending'], ['sending', 'pending'],
+  ]);
+});
+
+test('agent notices commit once and duplicate events do not write again', async (t) => {
+  const { bridge, store } = await fixture(t);
+  bridge.gatewayReady = false;
+  const view = { session_id: store.data.sessionId, records: [{
+    name: 'Agent', stage: 'completed', trace_id: 'worker', ended_at: 1, report: { summary: 'done' }, questions: [
+      { id: 'q1', question: 'first', actionable: true },
+      { id: 'q2', question: 'second', actionable: true },
+    ],
+  }] };
+  store.saves.length = 0;
+  bridge.agentNotices(view);
+  bridge.agentNotices(view);
+  assert.equal(store.saves.length, 1);
+  assert.deepEqual(store.saves[0].agentNotices, ['q1', 'q2', 'worker:ended']);
+  assert.equal(store.saves[0].outbox.length, 3);
+});

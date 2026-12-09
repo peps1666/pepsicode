@@ -14,7 +14,7 @@ export interface SelectOption {
 interface SelectProps {
   label: string;
   value: string;
-  options: SelectOption[];
+  options: readonly SelectOption[];
   onChange: (value: string) => void;
   placeholder?: string;
   disabled?: boolean;

@@ -35,6 +35,9 @@ test('pepsi authenticates first and correlates concurrent RPC replies with event
   const events = [];
   client.on('notification', (packet) => events.push(packet));
   await client.connect();
+  assert.equal(client.socket.listenerCount('open'), 0);
+  assert.equal(client.socket.listenerCount('error'), 1);
+  assert.equal(client.socket.listenerCount('close'), 1);
   const results = await Promise.all([client.request('slow'), client.request('fast')]);
   assert.deepEqual(results, ['slow', 'fast']);
   assert.equal(methods[0], 'connection/auth');

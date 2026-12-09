@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -61,22 +62,28 @@ try {
     const reconnect = async () => {
       let backoff = 1000;
       while (!stopping) {
-        if (!bridge.gatewayReady) {
-          try {
-            // Recreate the transport after a timed-out action, as well as disconnect.
+        try {
+          if (!bridge.gatewayReady) {
             await bridge.onebot.close();
+            if (stopping) break;
             await bridge.connectGateway();
+            if (!bridge.gatewayReady) throw new Error('Gateway disconnected during setup');
             log('QQ 已连接，等待你的私聊。');
             backoff = 1000;
-          } catch {
-            log('QQ 网关连接或账号校验失败；检查网关是否登录、令牌、botQQ 和历史账号绑定，将自动重试。');
-            backoff = Math.min(backoff * 2, 30000);
           }
+          await once(bridge.onebot, 'disconnected', { signal: startupAbort.signal });
+        } catch {
+          if (stopping) break;
+          log('QQ 网关连接或账号校验失败；检查网关是否登录、令牌、botQQ 和历史账号绑定，将自动重试。');
+          await delay(backoff, undefined, { signal: startupAbort.signal }).catch((error) => {
+            if (error.name !== 'AbortError') throw error;
+          });
+          backoff = Math.min(backoff * 2, 30000);
         }
-        await Promise.race([delay(backoff), finished]);
       }
     };
     await reconnect();
+    if (stopping) await finished;
   }
 } catch (error) {
   // Config errors have useful field names; socket/child errors are sanitized upstream.

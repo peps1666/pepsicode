@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ChatMessage } from "../stores/session";
 import ToolActivityItem from "./ToolActivityItem";
 import { buildToolActivities } from "./toolActivity";
@@ -14,12 +14,12 @@ interface ThinkingGroupProps {
   onViewTrace?: () => void;
 }
 
-export default function ThinkingGroup({ messages, autoExpanded, onViewTrace }: ThinkingGroupProps) {
+export default memo(function ThinkingGroup({ messages, autoExpanded, onViewTrace }: ThinkingGroupProps) {
   const failures = messages.filter((message) => message.role === "tool_result" && message.isError).length;
   const [expanded, setExpanded] = useState(autoExpanded);
   const wasAutoExpanded = useRef(autoExpanded);
   const contentId = useId();
-  const activities = buildToolActivities(messages);
+  const activities = useMemo(() => expanded ? buildToolActivities(messages) : [], [expanded, messages]);
 
   useEffect(() => {
     if (autoExpanded) {
@@ -58,4 +58,9 @@ export default function ThinkingGroup({ messages, autoExpanded, onViewTrace }: T
       )}
     </section>
   );
-}
+}, (previous, next) =>
+  previous.autoExpanded === next.autoExpanded &&
+  previous.onViewTrace === next.onViewTrace &&
+  previous.messages.length === next.messages.length &&
+  previous.messages.every((message, index) => message === next.messages[index]),
+);

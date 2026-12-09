@@ -13,7 +13,10 @@ async function serviceFixture() {
   const calls = [];
   const connection = {
     useConnectionStore: { getState: () => ({ ws: {} }) },
-    onMessage: (handler) => handlers.push(handler),
+    onMessage: (handler) => {
+      handlers.push(handler);
+      return () => handlers.splice(handlers.indexOf(handler), 1);
+    },
     sendRequest: async (_ws, method, params) => {
       calls.push({ method, params });
       if (method === "session/create") return { session_id: "test", cwd: "/project" };

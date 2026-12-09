@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { useEffect, useRef, useMemo, useState, type FormEvent } from "react";
 import { useSessionStore, type ModelCapabilities } from "../stores/session";
 import styles from "./ModelSettings.module.css";
 import ProviderSetup from "./ProviderSetup";
@@ -12,7 +12,11 @@ export const effortLabels: Record<string, string> = {
 };
 
 export default function ModelSettings({ onClose }: { onClose: () => void }) {
-  const { model, provider, providers, reasoningEffort, models, catalogError, loadProviderModels, isRunning, isMock, modelUpdating, updateModel } = useSessionStore(useShallow((state) => ({ model: state.model, provider: state.provider, providers: state.providers, reasoningEffort: state.reasoningEffort, models: state.models, catalogError: state.catalogError, loadProviderModels: state.loadProviderModels, isRunning: state.isRunning, isMock: state.isMock, modelUpdating: state.modelUpdating, updateModel: state.updateModel })));
+  const { model, provider, providers, reasoningEffort, models, catalogError, loadProviderModels, isRunning, isMock, modelUpdating, updateModel } = useSessionStore(useShallow(state => ({
+    model: state.model, provider: state.provider, providers: state.providers, reasoningEffort: state.reasoningEffort,
+    models: state.models, catalogError: state.catalogError, loadProviderModels: state.loadProviderModels, isRunning: state.isRunning,
+    isMock: state.isMock, modelUpdating: state.modelUpdating, updateModel: state.updateModel,
+  })));
   const [setupProvider, setSetupProvider] = useState<string | null>(null);
   const [draftProvider, setDraftProvider] = useState(provider);
   const [choices, setChoices] = useState(models);
@@ -27,6 +31,9 @@ export default function ModelSettings({ onClose }: { onClose: () => void }) {
   const capabilities: ModelCapabilities | undefined = choices.find((item) => item.id === selectedModel);
   const busy = isRunning || modelUpdating || refreshing;
   const unconfigured = isMock || !providers.find((item) => item.id === draftProvider)?.configured;
+  const providerOptions = useMemo(() => [...providers.map(item => ({ value: item.id, label: item.name, description: item.configured ? "已配置" : "填写 API Key 后使用" })), { value: "__add__", label: "添加自定义厂商", separator: true }], [providers]);
+  const modelOptions = useMemo(() => unconfigured ? [] : choices.map(item => ({ value: item.id, label: item.name || item.id, description: item.name && item.name !== item.id ? item.id : undefined })), [unconfigured, choices]);
+  const effortOptions = useMemo(() => (capabilities?.reasoningLevels || ["default"]).map(level => ({ value: level, label: effortLabels[level] || level })), [capabilities?.reasoningLevels]);
 
   async function refresh() {
     setRefreshing(true);
@@ -85,7 +92,7 @@ export default function ModelSettings({ onClose }: { onClose: () => void }) {
           <div className={styles.field}>
             <div className={styles.fieldHeading}><span>服务商</span><Button variant="ghost" className={styles.inlineButton} onClick={() => setSetupProvider(draftProvider || "deepseek")} disabled={isRunning || modelUpdating}>配置 API Key</Button></div>
             <Select label="服务商" value={draftProvider} disabled={isRunning || modelUpdating} placeholder="选择服务商"
-              options={[...providers.map(item => ({ value: item.id, label: item.name, description: item.configured ? "已配置" : "填写 API Key 后使用" })), { value: "__add__", label: "添加自定义厂商", separator: true }]}
+              options={providerOptions}
               onChange={(value) => {
                 if (value === "__add__") { setSetupProvider("custom"); return; }
                 const selected = providers.find(item => item.id === value);
@@ -98,13 +105,13 @@ export default function ModelSettings({ onClose }: { onClose: () => void }) {
             <div className={styles.fieldHeading}><span>模型</span><Button variant="ghost" className={styles.inlineButton} onClick={() => void refresh()} disabled={busy || unconfigured}><Icon name="refresh" size={13} />{refreshing ? "读取中" : "刷新列表"}</Button></div>
             <Select label="模型" value={draftModel} disabled={busy || unconfigured} autoFocus={!unconfigured}
               placeholder={unconfigured ? "请先配置服务商" : refreshing ? "正在读取模型…" : "选择模型"}
-              options={unconfigured ? [] : choices.map(item => ({ value: item.id, label: item.name || item.id, description: item.name && item.name !== item.id ? item.id : undefined }))}
+              options={modelOptions}
               onChange={value => { setDraftModel(value); setEffort("default"); }} />
             {catalogNotice && <p className={styles.notice} role="status">{catalogNotice}</p>}
           </div>
           <div className={styles.field}>
             <span className={styles.fieldTitle}>思考深度</span>
-            <Select label="思考深度" value={effort} options={(capabilities?.reasoningLevels || ["default"]).map(level => ({ value: level, label: effortLabels[level] || level }))}
+            <Select label="思考深度" value={effort} options={effortOptions}
               onChange={setEffort} disabled={busy || !capabilities || capabilities.reasoningLevels.length <= 1} />
             <p className={styles.hint}>{capabilities?.reasoningMode === "none" ? "当前模型使用服务端默认思考设置。" : "新设置从下一轮对话生效，当前聊天记录会保留。"}</p>
           </div>

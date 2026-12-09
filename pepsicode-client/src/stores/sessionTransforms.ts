@@ -42,15 +42,18 @@ export function appendError(messages: ChatMessage[], content: unknown): ChatMess
 }
 
 export function settleStreaming(messages: ChatMessage[], status: "cancelled" | "interrupted"): ChatMessage[] {
-  return messages.map((message) =>
-    message.isStreaming
-      ? {
-          ...message,
-          isStreaming: false,
-          ...(message.role === "thinking" ? { thinkingStatus: status } : {}),
-        }
-      : message,
-  );
+  let next = messages;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (!message.isStreaming) continue;
+    if (next === messages) next = messages.slice();
+    next[index] = {
+      ...message,
+      isStreaming: false,
+      ...(message.role === "thinking" ? { thinkingStatus: status } : {}),
+    };
+  }
+  return next;
 }
 
 export function hydrateSessionHistory(value: unknown): ChatMessage[] {
@@ -103,46 +106,66 @@ export function restoreDraftWithPending(pendingInputs: QueuedInput[], draft: str
   );
 }
 
-export function applyMessageDelta(messages: ChatMessage[], text: string): ChatMessage[] {
-  const next = [...messages];
-  const last = next[next.length - 1];
-  if (last?.role === "assistant" && last.isStreaming) {
-    next[next.length - 1] = { ...last, content: last.content + text };
+export function findLastIndex<T>(items: readonly T[], predicate: (item: T) => unknown): number {
+  for (let index = items.length - 1; index >= 0; index--) {
+    if (predicate(items[index])) return index;
   }
+  return -1;
+}
+
+const isStreamingAssistant = (message: ChatMessage) => message.role === "assistant" && message.isStreaming;
+
+function updateMessage(messages: ChatMessage[], index: number, patch: Partial<ChatMessage>): ChatMessage[] {
+  if (index < 0) return messages;
+  const next = messages.slice();
+  next[index] = { ...messages[index], ...patch };
   return next;
+}
+
+export function applyMessageDelta(messages: ChatMessage[], text: string): ChatMessage[] {
+  if (!text) return messages;
+  const index = findLastIndex(messages, isStreamingAssistant);
+  return index < 0 ? messages : updateMessage(messages, index, { content: messages[index].content + text });
 }
 
 export function applyMessageEnd(
   messages: ChatMessage[],
   data: { role?: string; is_error?: boolean; content?: string },
 ): ChatMessage[] {
-  const next = [...messages];
-  let streamingIndex = -1;
-  for (let index = next.length - 1; index >= 0; index -= 1) {
-    if (next[index].role === "assistant" && next[index].isStreaming) {
-      streamingIndex = index;
-      break;
-    }
-  }
-  if (streamingIndex >= 0) {
-    const streaming = next[streamingIndex];
-    next[streamingIndex] = {
-      ...streaming,
+  const index = findLastIndex(messages, isStreamingAssistant);
+  if (index >= 0) {
+    const streaming = messages[index];
+    return updateMessage(messages, index, {
       role: data.role === "progress" ? "progress" : streaming.role,
       isStreaming: false,
       isError: Boolean(data.is_error),
       content: data.content || streaming.content,
-    };
-  } else if (data.content) {
-    next.push({
-      id: nextMsgId(),
-      role: "assistant",
-      content: data.content,
-      isError: Boolean(data.is_error),
-      timestamp: Date.now(),
     });
   }
-  return next;
+  return data.content ? [...messages, {
+    id: nextMsgId(),
+    role: "assistant",
+    content: data.content,
+    isError: Boolean(data.is_error),
+    timestamp: Date.now(),
+  }] : messages;
+}
+
+function findStreamingThought(messages: ChatMessage[], id: string): number {
+  return findLastIndex(messages, message => message.role === "thinking" && message.thinkingId === id && message.isStreaming);
+}
+
+export function applyThinkingDelta(messages: ChatMessage[], id: string, text: string): ChatMessage[] {
+  if (!text) return messages;
+  const index = findStreamingThought(messages, id);
+  return index < 0 ? messages : updateMessage(messages, index, { content: messages[index].content + text });
+}
+
+export function applyThinkingEnd(messages: ChatMessage[], id: string, status: string): ChatMessage[] {
+  return updateMessage(messages, findStreamingThought(messages, id), {
+    isStreaming: false,
+    thinkingStatus: status === "cancelled" || status === "interrupted" ? status : "completed",
+  });
 }
 
 export function mergeQueuedInputs(
@@ -153,8 +176,8 @@ export function mergeQueuedInputs(
   const returned: QueuedInput[] = data.returned || [];
   return {
     pendingInputs: data.pending || [],
-    draft: restoreDraftWithPending(returned, state.draft),
-    messages: [
+    draft: returned.length ? restoreDraftWithPending(returned, state.draft) : state.draft,
+    messages: delivered.length ? [
       ...state.messages,
       ...delivered.map((item) => ({
         id: item.id,
@@ -162,7 +185,7 @@ export function mergeQueuedInputs(
         content: item.display_content || item.content,
         timestamp: Date.now(),
       })),
-    ],
+    ] : state.messages,
   };
 }
 

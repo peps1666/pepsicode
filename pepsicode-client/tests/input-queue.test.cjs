@@ -15,7 +15,10 @@ async function session() {
   let agentSnapshot;
   const connection = {
     useConnectionStore: { getState: () => ({ ws: {} }) },
-    onMessage: (handler) => handlers.push(handler),
+    onMessage: (handler) => {
+      handlers.push(handler);
+      return () => handlers.splice(handlers.indexOf(handler), 1);
+    },
     sendRequest: async (_ws, method, params, options) => {
       calls.push({ method, params });
       policies.push({ method, options });
@@ -66,6 +69,7 @@ async function session() {
   await store.getState().initialize();
   return {
     store, calls, policies,
+    listenerCount: () => handlers.length,
     emit: (data) => handlers.forEach((handler) => handler({ kind: "event", event: "input/queue", data })),
     event: (event, data) => handlers.forEach((handler) => handler({ kind: "event", event, data })),
     rejectEnqueue: () => { enqueueError = new Error("task is finishing"); },
@@ -392,4 +396,48 @@ test("regeneration waits for authoritative history and restores queued drafts on
   assert.match(api.store.getState().branchError, /closed/);
   assert.equal(api.store.getState().messages.at(-1).isStreaming,false);
   assert.equal(api.store.getState().messages.at(-1).thinkingStatus,"interrupted");
+});
+
+test("reinitializing leaves one event subscriber", async () => {
+  const api = await session();
+  await Promise.all([api.store.getState().initialize(), api.store.getState().initialize()]);
+  assert.equal(api.listenerCount(), 1);
+  api.event("message/start", {});
+  assert.equal(api.store.getState().messages.length, 1);
+});
+
+test("streaming deltas publish together and flush before message boundaries", async (t) => {
+  const frames = new Map();
+  let nextFrame = 0;
+  globalThis.requestAnimationFrame = callback => { frames.set(++nextFrame, callback); return nextFrame; };
+  globalThis.cancelAnimationFrame = id => frames.delete(id);
+  t.after(() => {
+    delete globalThis.requestAnimationFrame;
+    delete globalThis.cancelAnimationFrame;
+  });
+  const api = await session();
+  const contents = () => api.store.getState().messages.map(message => message.content);
+  api.event("thinking/start", { id: "t" });
+  api.event("thinking/delta", { id: "t", text: "A" });
+  api.event("usage/update", { cache_hit_percentage: 25 });
+  api.event("thinking/delta", { id: "t", text: "B" });
+  assert.deepEqual(contents(), [""]);
+  assert.equal(frames.size, 1);
+  for (const [id, callback] of frames) { frames.delete(id); callback(); }
+  assert.deepEqual(contents(), ["AB"]);
+  api.event("thinking/delta", { id: "t", text: "C" });
+  api.event("thinking/end", { id: "t" });
+  api.event("message/start", {});
+  api.event("message/delta", { text: "answer" });
+  api.event("tool/call", { tool: "read" });
+  api.event("message/delta", { text: " continued" });
+  api.event("message/end", {});
+  assert.deepEqual(contents(), ["ABC", "answer continued", ""]);
+  assert.equal(frames.size, 0);
+  const messages = api.store.getState().messages;
+  api.event("thinking/end", { id: "missing" });
+  api.event("message/end", {});
+  api.emit({ pending: [] });
+  api.event("turn/end", { status: "completed" });
+  assert.equal(api.store.getState().messages, messages);
 });

@@ -28,32 +28,12 @@ export default function AppFrame({ sidebar, center, details }: AppFrameProps) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => window.innerWidth < COLLAPSE_THRESHOLD);
   const [detailsCollapsed, setDetailsCollapsed] = useState(true);
   const [narrow, setNarrow] = useState(() => window.innerWidth < COLLAPSE_THRESHOLD);
-  const draggingRef = useRef<"sidebar" | "details" | null>(null);
+  const sidebarWidthRef = useRef(DEFAULT_SIDEBAR);
+  const [dragging, setDragging] = useState<"sidebar" | "details" | null>(null);
 
   const handleMouseDown = useCallback((which: "sidebar" | "details") => (e: React.MouseEvent) => {
     e.preventDefault();
-    draggingRef.current = which;
-    document.body.style.cursor = "col-resize";
-    document.body.style.userSelect = "none";
-  }, []);
-
-  const handleMouseMove = useCallback((e: MouseEvent) => {
-    if (!draggingRef.current) return;
-    if (draggingRef.current === "sidebar") {
-      const newWidth = Math.min(MAX_SIDEBAR, Math.max(MIN_SIDEBAR, e.clientX));
-      setSidebarWidth(newWidth);
-    } else if (draggingRef.current === "details") {
-      const fromRight = window.innerWidth - e.clientX;
-      const available = window.innerWidth - (sidebarCollapsed ? 0 : sidebarWidth) - 400;
-      const newWidth = Math.min(MAX_DETAILS, Math.max(MIN_DETAILS, Math.min(available, fromRight)));
-      setDetailsWidth(newWidth);
-    }
-  }, [sidebarCollapsed, sidebarWidth]);
-
-  const handleMouseUp = useCallback(() => {
-    draggingRef.current = null;
-    document.body.style.cursor = "";
-    document.body.style.userSelect = "";
+    setDragging(which);
   }, []);
 
   // Auto-collapse on narrow windows
@@ -75,13 +55,33 @@ export default function AppFrame({ sidebar, center, details }: AppFrameProps) {
   }, []);
 
   useEffect(() => {
+    if (!dragging) return;
+    function handleMouseMove(event: MouseEvent) {
+      if (dragging === "sidebar") {
+        const width = Math.min(MAX_SIDEBAR, Math.max(MIN_SIDEBAR, event.clientX));
+        sidebarWidthRef.current = width;
+        setSidebarWidth(width);
+      } else {
+        const fromRight = window.innerWidth - event.clientX;
+        const available = window.innerWidth - (sidebarCollapsed ? 0 : sidebarWidthRef.current) - 400;
+        setDetailsWidth(Math.min(MAX_DETAILS, Math.max(MIN_DETAILS, Math.min(available, fromRight))));
+      }
+    }
+    const handleMouseUp = () => setDragging(null);
+    const { cursor, userSelect } = document.body.style;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
     window.addEventListener("mousemove", handleMouseMove);
     window.addEventListener("mouseup", handleMouseUp);
+    window.addEventListener("blur", handleMouseUp);
     return () => {
       window.removeEventListener("mousemove", handleMouseMove);
       window.removeEventListener("mouseup", handleMouseUp);
+      window.removeEventListener("blur", handleMouseUp);
+      document.body.style.cursor = cursor;
+      document.body.style.userSelect = userSelect;
     };
-  }, [handleMouseMove, handleMouseUp]);
+  }, [dragging, sidebarCollapsed]);
 
   const sidebarStyle = sidebarCollapsed
     ? { width: 0, borderRight: "none" as const, overflow: "hidden" as const }

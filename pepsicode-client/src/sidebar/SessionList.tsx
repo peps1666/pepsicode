@@ -1,5 +1,5 @@
-import { useState, useCallback, useEffect, useRef } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { useSessionStore } from "../stores/session";
 import { useProjectsStore, projectKey, projectName } from "../stores/projects";
 import styles from "./SessionList.module.css";
@@ -15,7 +15,11 @@ export default function SessionList() {
   const {
     sessionId, cwd, sessions, sessionsLoading, isRunning, branchUpdating,
     modelUpdating, permissionUpdating, createSession, resumeSession, switchCwd,
-  } = useSessionStore(useShallow((state) => ({ sessionId: state.sessionId, cwd: state.cwd, sessions: state.sessions, sessionsLoading: state.sessionsLoading, isRunning: state.isRunning, branchUpdating: state.branchUpdating, modelUpdating: state.modelUpdating, permissionUpdating: state.permissionUpdating, createSession: state.createSession, resumeSession: state.resumeSession, switchCwd: state.switchCwd })));
+  } = useSessionStore(useShallow(state => ({
+    sessionId: state.sessionId, cwd: state.cwd, sessions: state.sessions, sessionsLoading: state.sessionsLoading,
+    isRunning: state.isRunning, branchUpdating: state.branchUpdating, modelUpdating: state.modelUpdating, permissionUpdating: state.permissionUpdating,
+    createSession: state.createSession, resumeSession: state.resumeSession, switchCwd: state.switchCwd,
+  })));
   const { projects, byProject, rememberProject, setExpanded, loadSessions, syncSessions } = useProjectsStore();
   const [switching, setSwitching] = useState(false);
   const [actionError, setActionError] = useState("");
@@ -33,7 +37,10 @@ export default function SessionList() {
 
   useEffect(() => {
     for (const project of projects) {
-      if (project.expanded && projectKey(project.path) !== currentKey) void loadSessions(project.path);
+      const key = projectKey(project.path);
+      if (project.expanded && key !== currentKey && !useProjectsStore.getState().byProject[key]) {
+        void loadSessions(project.path);
+      }
     }
   }, [projects, currentKey, loadSessions]);
 

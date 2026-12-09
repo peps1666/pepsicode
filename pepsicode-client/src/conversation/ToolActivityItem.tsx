@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { memo, useId, useState } from "react";
 import type { ToolActivity } from "./toolActivity";
 import { describeTool } from "./toolActivity";
 import styles from "./ToolActivityItem.module.css";
@@ -15,9 +15,10 @@ function ToolIcon({ name }: { name: string }) {
   return <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{path}</svg>;
 }
 
-export default function ToolActivityItem({ activity, active }: { activity: ToolActivity; active: boolean }) {
+export default memo(function ToolActivityItem({ activity, active }: { activity: ToolActivity; active: boolean }) {
   const detailsId = useId();
   const { message } = activity;
+  const [expanded, setExpanded] = useState(Boolean(activity.result?.isError || message.isError));
   if (message.role === "thinking") return <ModelThinking message={message} />;
   if (message.role === "progress") {
     return <p className={styles.progress}>{message.content}</p>;
@@ -28,11 +29,11 @@ export default function ToolActivityItem({ activity, active }: { activity: ToolA
   const running = !result && active;
   const status = failed ? "失败" : result ? "完成" : running ? "运行中" : "已停止";
   const { label, target } = describeTool(message);
-  const input = message.toolInput ? JSON.stringify(message.toolInput, null, 2) : "";
+  const input = expanded && message.toolInput ? JSON.stringify(message.toolInput, null, 2) : "";
   const output = result ? result.content || "没有返回输出。" : running ? "等待结果…" : "没有收到结果。";
 
   return (
-    <details className={`${styles.activity} ${failed ? styles.failed : ""}`} open={failed || undefined}>
+    <details className={`${styles.activity} ${failed ? styles.failed : ""}`} open={failed || undefined} onToggle={event => setExpanded(event.currentTarget.open)}>
       <summary className={styles.activityHeader} aria-controls={detailsId}>
         <span className={styles.activityIcon}><ToolIcon name={message.toolName || ""} /></span>
         <span className={styles.label}>{label}</span>
@@ -43,12 +44,18 @@ export default function ToolActivityItem({ activity, active }: { activity: ToolA
         </span>
         <svg className={styles.chevron} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="m6 4 4 4-4 4" /></svg>
       </summary>
-      <div className={styles.detailsBlock} id={detailsId}>
-        <div className={styles.detailsHeading}>{message.toolName || "tool"}</div>
-        {input && <><div className={styles.detailsLabel}>参数</div><pre className={styles.detailsContent}>{input}</pre></>}
-        <div className={styles.detailsLabel}>{failed ? "错误输出" : "输出"}</div>
-        <pre className={`${styles.detailsContent} ${failed ? styles.errorOutput : ""}`}>{output}</pre>
+      <div className={styles.detailsBlock} id={detailsId} hidden={!expanded}>
+        {expanded && <>
+          <div className={styles.detailsHeading}>{message.toolName || "tool"}</div>
+          {input && <><div className={styles.detailsLabel}>参数</div><pre className={styles.detailsContent}>{input}</pre></>}
+          <div className={styles.detailsLabel}>{failed ? "错误输出" : "输出"}</div>
+          <pre className={`${styles.detailsContent} ${failed ? styles.errorOutput : ""}`}>{output}</pre>
+        </>}
       </div>
     </details>
   );
-}
+}, (previous, next) =>
+  previous.active === next.active &&
+  previous.activity.message === next.activity.message &&
+  previous.activity.result === next.activity.result,
+);

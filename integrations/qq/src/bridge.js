@@ -33,9 +33,20 @@ export function privateText(packet, ownerQQ, selfQQ) {
     .replace(/&#91;/g, '[').replace(/&#93;/g, ']').replace(/&#44;/g, ',').replace(/&amp;/g, '&').trim();
 }
 
+function remember(ids, seen, id, limit) {
+  ids.push(id);
+  seen.add(id);
+  while (ids.length > limit) seen.delete(ids.shift());
+}
+
 export class PrivateBridge {
   constructor({ config, store, pepsi, onebot, log = console.log, onFatal = () => {} }) {
     Object.assign(this, { config, store, pepsi, onebot, log, onFatal });
+    this.state.recentIds = [...new Set(this.state.recentIds.slice(-2048))];
+    this.state.agentNotices = [...new Set(this.state.agentNotices ?? [])];
+    this.recentIds = new Set(this.state.recentIds);
+    this.noticeIds = new Set(this.state.agentNotices);
+    this.sendDelayAbort = new AbortController();
     this.selfQQ = null;
     this.busy = false;
     this.paused = false;
@@ -47,6 +58,7 @@ export class PrivateBridge {
     this.flushing = null;
     this.pumping = null;
     this.turnOutput = false;
+    this.overflowWarningPending = false;
     this.awaitingReply = false;
     this.pepsi.on('notification', (packet) => {
       try { this.backendEvent(packet); } catch { this.fail('保存回复失败，桥接已停止。请检查 state 目录和磁盘空间。'); }
@@ -73,9 +85,9 @@ export class PrivateBridge {
     return result;
   }
 
-  say(text, noticeId) {
-    if (!text) return;
-    if (noticeId && this.state.agentNotices?.includes(noticeId)) return;
+  // With save disabled, the caller must commit before yielding or flushing.
+  say(text, noticeId, { save = true } = {}) {
+    if (!text || (noticeId && this.noticeIds.has(noticeId))) return false;
     const plain = truncateText(mdToPlain(this.redact(text)), 40000);
     const chunks = splitForQQ(plain, this.config.limits.messageChars);
     if (String(text).length > 40000) chunks.push('回复过长，以上仅显示前 40000 字符。完整内容请查看 pepsicode 会话历史。');
@@ -83,13 +95,26 @@ export class PrivateBridge {
       // Keep the authoritative response in pepsicode history, signal loss explicitly.
       this.state.outputOverflow = true;
       this.paused = true;
-      this.store.save();
-      this.log('待发送队列已满，已暂停新任务。完整回复保留在 pepsicode 会话历史。');
-      return;
+      this.overflowWarningPending = true;
+      if (save) this.saveQueuedState();
+      return true;
     }
     this.state.outbox.push(...chunks.map((content) => ({ id: randomUUID().slice(0, 8), text: content, status: 'pending' })));
-    if (noticeId) this.state.agentNotices = [...(this.state.agentNotices ?? []), noticeId].slice(-512);
+    if (noticeId) remember(this.state.agentNotices, this.noticeIds, noticeId, 512);
+    if (save) this.saveAndFlush();
+    return true;
+  }
+
+  saveQueuedState() {
     this.store.save();
+    if (this.overflowWarningPending) {
+      this.overflowWarningPending = false;
+      this.log('待发送队列已满，已暂停新任务。完整回复保留在 pepsicode 会话历史。');
+    }
+  }
+
+  saveAndFlush() {
+    this.saveQueuedState();
     void this.flush();
   }
 
@@ -125,7 +150,17 @@ export class PrivateBridge {
         this.gatewayReady = false;
       }
       this.store.save();
-      if (this.gatewayReady) await delay(this.config.limits.sendDelayMs);
+      if (!this.gatewayReady) {
+        // A timed-out action can leave the transport open. Close it to wake
+        // the reconnect loop only after the uncertain outcome is persisted.
+        await this.onebot.close();
+        break;
+      }
+      if (!this.stopping) await delay(this.config.limits.sendDelayMs, undefined, {
+        signal: this.sendDelayAbort.signal,
+      }).catch((error) => {
+        if (error.name !== 'AbortError') throw error;
+      });
     }
     if (this.state.outputOverflow && this.state.outbox.length < this.config.limits.outboxSize - 1 && this.gatewayReady) {
       this.state.outputOverflow = false;
@@ -155,9 +190,10 @@ export class PrivateBridge {
     await this.pepsi.request('permissions/set', { mode: this.config.accessMode });
     this.backendReady = true;
     await this.fetchServiceNotifications();
-    if (this.mock) this.say('当前运行的是离线演示模型，还不能正常 AI 聊天。请先在 pepsicode 配置模型，关闭 mock 模式后重启桥接。');
+    let changed = false;
+    if (this.mock) changed = this.say('当前运行的是离线演示模型，还不能正常 AI 聊天。请先在 pepsicode 配置模型，关闭 mock 模式后重启桥接。', undefined, { save: false });
     const uncertain = this.state.outbox.filter((item) => item.status === 'uncertain').length;
-    if (uncertain) this.say(`上次有 ${uncertain} 条消息发送结果未知，不会自动重发。发 /outbox 可以核对。`);
+    if (uncertain) changed = this.say(`上次有 ${uncertain} 条消息发送结果未知，不会自动重发。发 /outbox 可以核对。`, undefined, { save: false }) || changed;
     if (resumeChatQueue) {
       this.awaitingReply = false;
     } else if (this.state.inFlight || this.state.inbox.length) {
@@ -166,27 +202,29 @@ export class PrivateBridge {
         this.state.lastInterrupted = this.state.inFlight;
         this.state.inFlight = null;
       }
-      this.store.save();
-      this.say(`上次连接中断或退出，正在运行的消息不会自动重跑。还有 ${this.state.inbox.length} 条未开始的消息，/continue 可继续；/stop 可清空。`);
+      this.say(`上次连接中断或退出，正在运行的消息不会自动重跑。还有 ${this.state.inbox.length} 条未开始的消息，/continue 可继续；/stop 可清空。`, undefined, { save: false });
+      changed = true;
     }
+    if (changed) this.saveAndFlush();
   }
 
   // Reconnect catch-up for M3 service notifications: fetch what accumulated
   // while the bridge was offline and surface each entry once (deduped by id).
   // Failures are ignored so an older kernel without the API still works.
   async fetchServiceNotifications() {
+    let result;
     try {
-      const result = await this.pepsi.request('notifications/fetch', { cursor: this.state.notificationCursor ?? 0 });
-      const items = Array.isArray(result.notifications) ? result.notifications : [];
-      this.state.notificationCursor = typeof result.cursor === 'number' ? result.cursor : this.state.notificationCursor ?? 0;
-      this.store.save();
-      for (const item of items) {
-        if (!item || typeof item.id !== 'string') continue;
-        this.say(`${item.title}${item.body ? `\n${truncateText(String(item.body), 600)}` : ''}`, `svc:${item.id}`);
-      }
+      result = await this.pepsi.request('notifications/fetch', { cursor: this.state.notificationCursor ?? 0 });
     } catch {
-      // Older kernel without notifications/fetch: nothing to catch up on.
+      return; // Older kernel without notifications/fetch.
     }
+    const items = Array.isArray(result?.notifications) ? result.notifications : [];
+    this.state.notificationCursor = typeof result?.cursor === 'number' ? result.cursor : this.state.notificationCursor ?? 0;
+    for (const item of items) {
+      if (!item || typeof item.id !== 'string') continue;
+      this.say(`${item.title}${item.body ? `\n${truncateText(String(item.body), 600)}` : ''}`, `svc:${item.id}`, { save: false });
+    }
+    this.saveAndFlush();
   }
 
   async newSession() {
@@ -210,11 +248,11 @@ export class PrivateBridge {
     this.selfQQ = id;
     this.state.botQQ = id;
     this.gatewayReady = true;
-    this.store.save();
     if (!this.state.introduced) {
       this.state.introduced = true;
-      this.say('嗨，我是 Pepsi，已经连接好啦。直接发文字就能跟我聊天，需要时我也能帮你处理本地项目。发 /help 看用法。');
+      this.say('嗨，我是 Pepsi，已经连接好啦。直接发文字就能跟我聊天，需要时我也能帮你处理本地项目。发 /help 看用法。', undefined, { save: false });
     }
+    this.saveQueuedState();
     await this.flush();
     void this.pump();
   }
@@ -227,18 +265,17 @@ export class PrivateBridge {
     if (!['string', 'number'].includes(typeof messageId)
         || (typeof messageId === 'number' && !Number.isSafeInteger(messageId))) return;
     const id = `${this.selfQQ}:${String(messageId)}`;
-    if (this.state.recentIds.includes(id)) return;
+    if (this.recentIds.has(id)) return;
     // Persist admission and dedupe before any model request or command side effect.
-    this.state.recentIds.push(id);
-    this.state.recentIds = this.state.recentIds.slice(-2048);
+    remember(this.state.recentIds, this.recentIds, id, 2048);
     if (!text) {
-      this.store.save();
-      this.say('这条消息我暂时读不了，现在只支持文字私聊。可以把图片或语音里的内容打字告诉我。');
+      this.say('这条消息我暂时读不了，现在只支持文字私聊。可以把图片或语音里的内容打字告诉我。', undefined, { save: false });
+      this.saveAndFlush();
       return;
     }
     if (text.length > this.config.limits.inputChars) {
-      this.store.save();
-      this.say(`消息有点长，请分成每条不超过 ${this.config.limits.inputChars} 字符再发。`);
+      this.say(`消息有点长，请分成每条不超过 ${this.config.limits.inputChars} 字符再发。`, undefined, { save: false });
+      this.saveAndFlush();
       return;
     }
     if (text.startsWith('/')) {
@@ -247,14 +284,14 @@ export class PrivateBridge {
       return;
     }
     if (!this.backendReady) {
-      this.store.save();
-      this.say('Pepsi 服务暂时不可用，请重启桥接后再试。');
+      this.say('Pepsi 服务暂时不可用，请重启桥接后再试。', undefined, { save: false });
+      this.saveAndFlush();
       return;
     }
     if (this.state.inbox.length >= this.config.limits.queueSize
         || this.state.outbox.length > this.config.limits.outboxSize - 30) {
-      this.store.save();
-      this.say('我这里排队的消息有点多，这条还没有接下。稍等一会儿再发给我吧。');
+      this.say('我这里排队的消息有点多，这条还没有接下。稍等一会儿再发给我吧。', undefined, { save: false });
+      this.saveAndFlush();
       return;
     }
     if (this.awaitingReply) {
@@ -265,10 +302,14 @@ export class PrivateBridge {
     } else {
       this.state.inbox.push({ id, text });
     }
-    this.store.save();
-    if (this.busy || this.paused) this.say(this.paused
-      ? '队列已暂停，消息已保存。发 /continue 继续，或 /stop 清空。'
-      : `收到，我忙完手头这条就回复你，前面还有 ${this.state.inbox.length - 1} 条。`);
+    if (this.busy || this.paused) {
+      this.say(this.paused
+        ? '队列已暂停，消息已保存。发 /continue 继续，或 /stop 清空。'
+        : `收到，我忙完手头这条就回复你，前面还有 ${this.state.inbox.length - 1} 条。`, undefined, { save: false });
+      this.saveAndFlush();
+    } else {
+      this.store.save();
+    }
     void this.pump();
   }
 
@@ -317,8 +358,8 @@ export class PrivateBridge {
       if (!item) return this.say('没有这个结果未知的消息编号。发 /outbox 查看。');
       if (command === '/resend') item.status = 'pending';
       else this.state.outbox = this.state.outbox.filter((entry) => entry !== item);
-      this.store.save();
-      this.say(command === '/resend' ? '已按你的要求安排重发，可能与上一次重复。' : '已丢弃这条待核对消息。');
+      this.say(command === '/resend' ? '已按你的要求安排重发，可能与上一次重复。' : '已丢弃这条待核对消息。', undefined, { save: false });
+      this.saveAndFlush();
       return;
     }
     if (command === '/stop') {
@@ -326,8 +367,10 @@ export class PrivateBridge {
       this.awaitingReply = false;
       this.state.inbox = [];
       this.approvals.clear();
-      this.store.save();
-      if (this.busy && this.backendReady) await this.pepsi.request('turn/cancel');
+      if (this.busy && this.backendReady) {
+        this.store.save();
+        await this.pepsi.request('turn/cancel');
+      }
       this.say('已清空排队消息，并请求停止当前任务。已经完成的操作不会撤销。发 /continue 或等停止后发 /new 继续。');
       return;
     }
@@ -374,8 +417,8 @@ export class PrivateBridge {
       const generation = String(data.generation ?? '');
       if (generation && generation !== this.state.serviceGeneration) {
         this.state.serviceGeneration = generation;
-        this.store.save();
-        if (this.backendReady) this.say(`已切换到常驻服务，代次 ${generation.slice(0, 8)}。断开连接不会停止已授权的任务。`);
+        if (this.backendReady) this.say(`已切换到常驻服务，代次 ${generation.slice(0, 8)}。断开连接不会停止已授权的任务。`, undefined, { save: false });
+        this.saveAndFlush();
       }
       return;
     }
@@ -407,18 +450,20 @@ export class PrivateBridge {
 
   agentNotices(view) {
     if (!view || view.session_id !== this.state.sessionId) return;
+    let changed = false;
     for (const row of view.records) {
       if (row.historical) continue;
       for (const question of row.questions) {
-        if (question.actionable) this.say(
+        if (question.actionable) changed = this.say(
           `${row.name} ${question.required ? '必答问题' : '可选问题'}：${truncateText(question.question, 450)}\n/answer ${question.id} 回复内容`,
-          question.id,
-        );
+          question.id, { save: false },
+        ) || changed;
       }
       if (row.ended_at && !row.stale && row.status !== 'awaiting_user') {
-        this.say(`${row.name} · ${row.stage}\n${truncateText(row.report?.summary || row.result_summary || row.end_reason || row.task, 450)}`, `${row.trace_id}:ended`);
+        changed = this.say(`${row.name} · ${row.stage}\n${truncateText(row.report?.summary || row.result_summary || row.end_reason || row.task, 450)}`, `${row.trace_id}:ended`, { save: false }) || changed;
       }
     }
+    if (changed) this.saveAndFlush();
   }
 
   pump() {
@@ -442,15 +487,15 @@ export class PrivateBridge {
       try {
         const { text, answerTo } = this.state.inFlight;
         const result = await this.pepsi.request('turn/run', { input: text, ...(answerTo ? { answer_to: answerTo } : {}) }, { timeoutMs: 0 });
-        if (!this.turnOutput) this.say(result.last_message || '这次没有生成回复，可以换个说法再发给我。');
+        if (!this.turnOutput) this.say(result.last_message || '这次没有生成回复，可以换个说法再发给我。', undefined, { save: false });
         this.state.inFlight = null;
-        this.store.save();
+        this.saveAndFlush();
       } catch {
         this.paused = true;
         this.state.lastInterrupted = this.state.inFlight;
         this.state.inFlight = null;
-        this.store.save();
-        this.say('这次处理未能确认完成，不会自动重跑。请先检查 /status，再决定是否重新发送。排队消息可用 /continue 继续。');
+        this.say('这次处理未能确认完成，不会自动重跑。请先检查 /status，再决定是否重新发送。排队消息可用 /continue 继续。', undefined, { save: false });
+        this.saveAndFlush();
       } finally {
         this.busy = false;
         this.approvals.clear();
@@ -467,9 +512,15 @@ export class PrivateBridge {
 
   async close() {
     this.stopping = true;
+    this.sendDelayAbort.abort();
     if (this.busy && this.pepsi.connected) {
       await this.pepsi.request('turn/cancel', {}, { timeoutMs: 2000 }).catch(() => {});
-      await Promise.race([this.pumping, delay(4000)]);
+      const timeout = new AbortController();
+      try {
+        await Promise.race([this.pumping, delay(4000, undefined, { signal: timeout.signal })]);
+      } finally {
+        timeout.abort();
+      }
     }
     await this.pepsi.close();
     await this.onebot.close();

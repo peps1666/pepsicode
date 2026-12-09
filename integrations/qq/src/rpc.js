@@ -53,9 +53,18 @@ export class RpcClient extends EventEmitter {
     });
     try {
       await new Promise((resolve, reject) => {
-        socket.once('open', resolve);
-        socket.once('error', () => reject(new Error(`${this.protocol} 无法连接，请检查地址、令牌和服务状态`)));
-        socket.once('close', () => reject(new Error(`${this.protocol} 连接关闭`)));
+        const finish = (settle, value) => {
+          socket.off('open', opened);
+          socket.off('error', failed);
+          socket.off('close', closed);
+          settle(value);
+        };
+        const opened = () => finish(resolve);
+        const failed = () => finish(reject, new Error(`${this.protocol} 无法连接，请检查地址、令牌和服务状态`));
+        const closed = () => finish(reject, new Error(`${this.protocol} 连接关闭`));
+        socket.once('open', opened);
+        socket.once('error', failed);
+        socket.once('close', closed);
       });
       let alive = true;
       socket.on('pong', () => { alive = true; });

@@ -5,24 +5,28 @@ import SessionList from "./sidebar/SessionList";
 import DetailsPanel from "./panels/DetailsPanel";
 import ServiceBanner from "./components/ServiceBanner";
 import { useConnectionStore } from "./stores/connection";
-import { useShallow } from "zustand/react/shallow";
 import { useSessionStore, type InputMode } from "./stores/session";
 
 export default function App() {
-  const { connect, status, error } = useConnectionStore();
-  const { initialize } = useSessionStore(useShallow((state) => ({ initialize: state.initialize })));
+  const connect = useConnectionStore(state => state.connect);
+  const status = useConnectionStore(state => state.status);
+  const error = useConnectionStore(state => state.error);
+  const initialize = useSessionStore(state => state.initialize);
 
   useEffect(() => {
+    let active = true;
     async function init() {
       try {
         const { port, token } = await window.pepsiAPI.getServerConnection();
+        if (!active) return;
         await connect(port, token);
-        await initialize();
+        if (active) await initialize();
       } catch (e) {
         console.error("Initialization failed:", e);
       }
     }
-    init();
+    void init();
+    return () => { active = false; };
   }, [connect, initialize]);
 
   const handleSend = useCallback((input: string, mode?: InputMode) => {

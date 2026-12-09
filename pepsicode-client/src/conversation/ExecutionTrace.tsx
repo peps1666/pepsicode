@@ -1,3 +1,4 @@
+import { findLastIndex } from "../stores/sessionTransforms";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useSessionStore, type AgentSnapshot, type ChatMessage, type TaskReport, type VerificationReport } from "../stores/session";
 import { buildTrajectory, formatDuration, traceStatusLabels, type TraceRow } from "./trajectory";
@@ -83,19 +84,20 @@ export default function ExecutionTrace({ messages, running, verification, taskRe
   const [query, setQuery] = useState("");
   const [errorsOnly, setErrorsOnly] = useState(false);
   const [limit, setLimit] = useState(200);
-  const [selectedId, setSelectedId] = useState<string | null>(() => [...rows].reverse().find(row => row.status === "failed" || row.status === "blocked")?.id || rows[rows.length - 1]?.id || null);
-  const selected = rows.find(row => row.id === selectedId);
+  const [selectedId, setSelectedId] = useState<string | null>(() => rows[findLastIndex(rows, row => row.status === "failed" || row.status === "blocked")]?.id || rows[rows.length - 1]?.id || null);
+  const selected = useMemo(() => rows.find(row => row.id === selectedId), [rows, selectedId]);
   const ledger = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
-  const task = taskReport !== undefined ? taskReport : [...messages].reverse().find(message => message.task)?.task;
-  const latestUser = [...messages].reverse().find(message => message.role === "user");
+  const task = useMemo(() => taskReport !== undefined ? taskReport : messages[findLastIndex(messages, message => message.task)]?.task, [messages, taskReport]);
+  const latestUser = useMemo(() => messages[findLastIndex(messages, message => message.role === "user")], [messages]);
   const validAcceptance = task ? hasCurrentAcceptance(task) : false;
-  const failures = rows.filter(row => row.status === "failed" || row.status === "blocked").length;
+  const failures = useMemo(() => rows.filter(row => row.status === "failed" || row.status === "blocked").length, [rows]);
+  const toolCount = useMemo(() => rows.filter(row => row.kind === "tool").length, [rows]);
   const needle = query.trim().toLocaleLowerCase();
-  const filtered = rows.filter(row => (!errorsOnly || ["failed", "blocked", "retry", "cancelled"].includes(row.status)) &&
-    (!needle || [row.label, row.summary, row.output, row.callId].filter(Boolean).join(" ").toLocaleLowerCase().includes(needle)));
-  const visible = filtered.slice(-limit);
-  const indices = new Map(rows.map((row, index) => [row.id, index + 1]));
+  const filtered = useMemo(() => rows.filter(row => (!errorsOnly || ["failed", "blocked", "retry", "cancelled"].includes(row.status)) &&
+    (!needle || [row.label, row.summary, row.output, row.callId].filter(Boolean).join(" ").toLocaleLowerCase().includes(needle))), [rows, errorsOnly, needle]);
+  const visible = useMemo(() => filtered.slice(-limit), [filtered, limit]);
+  const indices = useMemo(() => new Map(rows.map((row, index) => [row.id, index + 1])), [rows]);
   useEffect(() => {
     if (follow.current && ledger.current) ledger.current.scrollTop = ledger.current.scrollHeight;
   }, [rows.length]);
@@ -116,7 +118,7 @@ export default function ExecutionTrace({ messages, running, verification, taskRe
       if (row) setSelectedId(row.id);
     }} />
     <div className={styles.toolbar}>
-      <div><strong>执行轨迹</strong><span>{rows.filter(row => row.kind === "tool").length} 次工具调用{failures > 0 ? ` · ${failures} 条异常` : ""}</span></div>
+      <div><strong>执行轨迹</strong><span>{toolCount} 次工具调用{failures > 0 ? ` · ${failures} 条异常` : ""}</span></div>
       <div className={styles.filters}>
         <input aria-label="搜索执行轨迹" placeholder="搜索工具、文件或错误…" value={query} onChange={event => { setQuery(event.target.value); setLimit(200); }} />
         <button type="button" aria-pressed={errorsOnly} onClick={() => { setErrorsOnly(value => !value); setLimit(200); }}>仅看异常</button>

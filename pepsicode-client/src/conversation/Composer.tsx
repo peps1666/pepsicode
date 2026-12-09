@@ -1,6 +1,6 @@
-import { useState, useRef, useCallback, useEffect, type KeyboardEvent } from "react";
-import styles from "./Composer.module.css";
 import { useShallow } from "zustand/react/shallow";
+import { memo, useState, useRef, useCallback, useEffect, type KeyboardEvent } from "react";
+import styles from "./Composer.module.css";
 import { useSessionStore, type InputMode } from "../stores/session";
 import { commandDraft, matchingCommands, type SlashCommandInfo } from "./commandCompletion";
 import Icon from "../components/Icon";
@@ -25,10 +25,19 @@ interface ComposerProps {
   onOpenSettings: () => void;
 }
 
-export default function Composer({ onSend, disabled, running, onOpenSettings }: ComposerProps) {
+const INPUT_MODES = [{ value: "steer", label: "补充当前任务" }, { value: "follow_up", label: "完成后执行" }];
+
+export default memo(function Composer({ onSend, disabled, running, onOpenSettings }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const permissionsRef = useRef<HTMLDetailsElement>(null);
-  const { accessMode, permissionUpdating, updatePermissions, setWorkspaceDefaultPermissions, cacheHitPercentage, latestUsage, contextData, pendingInputs, draft: input, setDraft: setInput, removeQueuedInput, cancelTurn, isStopping } = useSessionStore(useShallow((state) => ({ accessMode: state.accessMode, permissionUpdating: state.permissionUpdating, updatePermissions: state.updatePermissions, setWorkspaceDefaultPermissions: state.setWorkspaceDefaultPermissions, cacheHitPercentage: state.cacheHitPercentage, latestUsage: state.latestUsage, contextData: state.contextData, pendingInputs: state.pendingInputs, draft: state.draft, setDraft: state.setDraft, removeQueuedInput: state.removeQueuedInput, cancelTurn: state.cancelTurn, isStopping: state.isStopping })));
+  const { accessMode, permissionUpdating, updatePermissions, setWorkspaceDefaultPermissions, cacheHitPercentage, latestUsage, contextData, pendingInputs, draft: input, setDraft: setInput, removeQueuedInput, cancelTurn, isStopping, commands, refreshCommands, commandDiagnostics, commandError, cwd, model, models, reasoningEffort, isMock } = useSessionStore(useShallow(state => ({
+    accessMode: state.accessMode, permissionUpdating: state.permissionUpdating, updatePermissions: state.updatePermissions, setWorkspaceDefaultPermissions: state.setWorkspaceDefaultPermissions,
+    cacheHitPercentage: state.cacheHitPercentage, latestUsage: state.latestUsage, contextData: state.contextData, pendingInputs: state.pendingInputs,
+    draft: state.draft, setDraft: state.setDraft, removeQueuedInput: state.removeQueuedInput, cancelTurn: state.cancelTurn,
+    isStopping: state.isStopping, commands: state.commands, refreshCommands: state.refreshCommands, commandDiagnostics: state.commandDiagnostics,
+    commandError: state.commandError, cwd: state.cwd, model: state.model, models: state.models,
+    reasoningEffort: state.reasoningEffort, isMock: state.isMock,
+  })));
   const [inputMode, setInputMode] = useState<InputMode>("steer");
   const [submitting, setSubmitting] = useState(false);
   const [sendError, setSendError] = useState("");
@@ -37,8 +46,6 @@ export default function Composer({ onSend, disabled, running, onOpenSettings }: 
   const [permissionError, setPermissionError] = useState("");
   const [permissionNotice, setPermissionNotice] = useState("");
   const [permissionsOpen, setPermissionsOpen] = useState(false);
-  const { commands, refreshCommands, commandDiagnostics, commandError, cwd } = useSessionStore(useShallow((state) => ({ commands: state.commands, refreshCommands: state.refreshCommands, commandDiagnostics: state.commandDiagnostics, commandError: state.commandError, cwd: state.cwd })));
-  const { model, models, reasoningEffort, isMock } = useSessionStore(useShallow((state) => ({ model: state.model, models: state.models, reasoningEffort: state.reasoningEffort, isMock: state.isMock })));
   const modelName = models.find((item) => item.id === model)?.name || model;
   const [selectedCommand, setSelectedCommand] = useState(0);
   const [commandMenuOpen, setCommandMenuOpen] = useState(true);
@@ -217,7 +224,7 @@ export default function Composer({ onSend, disabled, running, onOpenSettings }: 
           </details>
           {running && (
             <Select compact label="输入执行时机" value={inputMode} onChange={value => setInputMode(value as InputMode)}
-              options={[{ value: "steer", label: "补充当前任务" }, { value: "follow_up", label: "完成后执行" }]} />
+              options={INPUT_MODES} />
           )}
           {running && <button type="button" className={styles.stopButton} disabled={isStopping}
             aria-label={isStopping ? "正在停止" : "停止任务"}
@@ -251,4 +258,4 @@ export default function Composer({ onSend, disabled, running, onOpenSettings }: 
       {permissionNotice && <div className={styles.modeHint} role="status">{permissionNotice}</div>}
     </div>
   );
-}
+});

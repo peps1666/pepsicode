@@ -11,7 +11,7 @@ interface HookInfo {
 }
 
 export default function HooksPanel() {
-  const { ws } = useConnectionStore();
+  const ws = useConnectionStore(state => state.ws);
   const [hooks, setHooks] = useState<HookInfo[]>([]);
   const [loading, setLoading] = useState(true);
 

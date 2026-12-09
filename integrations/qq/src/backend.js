@@ -23,18 +23,25 @@ export async function startBackend(config, { signal } = {}) {
   try {
     const url = await new Promise((resolve, reject) => {
       let output = '';
-      const timer = setTimeout(() => reject(new Error('Python 服务启动超时，请检查 Python 环境和 pepsicode 安装')), 30000);
+      const timer = setTimeout(() => finish(reject, new Error('Python 服务启动超时，请检查 Python 环境和 pepsicode 安装')), 30000);
       const abort = () => finish(reject, new Error('Python 服务启动已取消'));
-      const finish = (fn, value) => { clearTimeout(timer); signal?.removeEventListener('abort', abort); fn(value); };
+      const finish = (fn, value) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        child.stdout.off('data', onData);
+        child.stdout.resume();
+        fn(value);
+      };
+      const onData = (chunk) => {
+        output = (output + chunk.toString()).slice(-8192);
+        const match = output.match(/pepsicode server listening on (ws:\/\/127\.0\.0\.1:\d+)/);
+        if (match) finish(resolve, match[1]);
+      };
       signal?.addEventListener('abort', abort, { once: true });
       if (signal?.aborted) return abort();
       child.once('error', () => finish(reject, new Error('无法启动 Python，请检查 backend.python')));
       child.once('exit', () => finish(reject, new Error('Python 服务已退出；请运行 python -m pepsicode.server 检查安装')));
-      child.stdout.on('data', (chunk) => {
-        output = (output + chunk.toString()).slice(-8192);
-        const match = output.match(/pepsicode server listening on (ws:\/\/127\.0\.0\.1:\d+)/);
-        if (match) finish(resolve, match[1]);
-      });
+      child.stdout.on('data', onData);
     });
     return { url, token, stop, child };
   } catch (error) {

@@ -21,6 +21,13 @@ if (process.env.PEPSI_CODE_DESKTOP_DATA_DIR) {
   app.setPath("userData", dataDir);
 }
 
+const buildIdentity = buildInformation({
+  packaged: app.isPackaged,
+  resourcesPath: process.resourcesPath,
+  projectRoot: path.resolve(__dirname, "..", ".."),
+  version: app.getVersion(),
+});
+
 let mainWindow: BrowserWindow | null = null;
 let serverProcess: ChildProcess | null = null;
 let serverPort = 0;
@@ -92,9 +99,7 @@ async function start(): Promise<void> {
   backendLog.on("error", (error) => console.error("Unable to write backend log:", error.message));
   try {
     const projectRoot = path.resolve(__dirname, "..", "..");
-    const identity = buildInformation({ packaged: app.isPackaged, resourcesPath: process.resourcesPath,
-      projectRoot, version: app.getVersion() });
-    backendLog.write(`Build: ${JSON.stringify(identity)}\n`);
+    backendLog.write(`Build: ${JSON.stringify(buildIdentity)}\n`);
     const workspace = process.env.PEPSI_CODE_WORKSPACE ||
       (app.isPackaged ? path.join(app.getPath("documents"), "Pepsicode Projects") : projectRoot);
     mkdirSync(workspace, { recursive: true });
@@ -188,7 +193,5 @@ ipcMain.handle("select-folder", async () => {
 ipcMain.handle("show-about", async (event) => {
   if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame ||
       !trustedRenderer(event.senderFrame.url, rendererURL())) throw new Error("Untrusted about request");
-  const identity = buildInformation({ packaged: app.isPackaged, resourcesPath: process.resourcesPath,
-    projectRoot: path.resolve(__dirname, "..", ".."), version: app.getVersion() });
-  await dialog.showMessageBox(mainWindow, { type: "info", title: "关于 Pepsicode", message: "Pepsicode", detail: describeBuild(identity) });
+  await dialog.showMessageBox(mainWindow, { type: "info", title: "关于 Pepsicode", message: "Pepsicode", detail: describeBuild(buildIdentity) });
 });
