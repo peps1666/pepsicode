@@ -43,6 +43,18 @@ def run_git(context: ToolContext, cwd, *arguments, allowed=(0,), timeout=60):
     return result
 
 
+def checkout_head(context, checkout):
+    branch = run_git(context, checkout, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
+    head = run_git(context, checkout, "rev-parse", "--verify", "HEAD").stdout.strip()
+    return branch, head
+
+
+def _inspect_baseline(context, repo):
+    result = run_git(context, repo, "rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}", allowed=(0, 128))
+    lines = result.stdout.splitlines()
+    return result, Path(lines[0]).resolve() if lines else None
+
+
 class WorktreeBaselineError(ValueError):
     """The opened workspace cannot supply a baseline for isolated Workers."""
 
@@ -51,19 +63,16 @@ def has_worktree_baseline(context: ToolContext, workspace: str) -> bool:
     """Return True when ``workspace`` is a Git repository root with a committed HEAD."""
     repo = Path(workspace).resolve()
     try:
-        result = run_git(context, repo, "rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}", allowed=(0, 128))
+        result, root = _inspect_baseline(context, repo)
     except (FileNotFoundError, OSError):
         return False
-    lines = result.stdout.splitlines()
-    return result.returncode == 0 and bool(lines) and Path(lines[0]).resolve() == repo
+    return result.returncode == 0 and root == repo
 
 
 def check_worktree_baseline(context: ToolContext, workspace: str) -> None:
     repo = Path(workspace).resolve()
-    result = run_git(context, repo, "rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}", allowed=(0, 128))
-    lines = result.stdout.splitlines()
-    if lines:
-        root = Path(lines[0]).resolve()
+    result, root = _inspect_baseline(context, repo)
+    if root is not None:
         if root != repo:
             hint = "该仓库还需要一个有效的 HEAD 提交。" if result.returncode else ""
             raise WorktreeBaselineError(

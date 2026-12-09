@@ -14,17 +14,11 @@ from pathlib import Path
 
 from pepsicode.core.task_control import edit_control
 from pepsicode.orchestration.environment import directory_digest, is_directory_environment, snapshot_directory_files
-from pepsicode.orchestration.git_ops import run_git
+from pepsicode.orchestration.git_ops import checkout_head, run_git
+from pepsicode.orchestration.store import require_active_task
 from pepsicode.tooling import ToolContext
 
 _MAX_CHANGED_FILES = 32
-
-
-def _task(session):
-    task = session.task_control.get("task") or {}
-    if task.get("status") != "active" or not isinstance(task.get("id"), str) or type(task.get("revision")) is not int:
-        raise ValueError("No active parent task for candidate recording")
-    return task
 
 
 def _ready_attempt(session, work_id, task):
@@ -52,8 +46,7 @@ def _ready_attempt(session, work_id, task):
 
 
 def _head_info(context, checkout):
-    branch = run_git(context, checkout, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
-    head = run_git(context, checkout, "rev-parse", "--verify", "HEAD").stdout.strip()
+    branch, head = checkout_head(context, checkout)
     dirty = run_git(context, checkout, "status", "--porcelain").stdout.strip()
     return branch, head, dirty
 
@@ -76,7 +69,7 @@ def record_candidate(session, scope, work_id):
     scheduling boundaries (see ``run_pending``), the same single-writer rule
     the M1 store and M2 preparation follow.
     """
-    task = _task(session)
+    task = require_active_task(session, "candidate recording")
     latest, environment = _ready_attempt(session, work_id, task)
     repo = Path(session.workspace).resolve()
     if scope is None or scope.permissions is None:
