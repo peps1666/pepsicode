@@ -303,20 +303,23 @@ def render_tool_activity(entry: TranscriptEntry, cols: int) -> list[str]:
     return lines
 
 
+def _render_user_card(body: str, width: int, body_width: int, *, indent: str = "") -> list[str]:
+    """Render the accent stripe and background shared by both transcript views."""
+    stripe = f"{indent}{BRAND_LIME}▎{RESET}"
+    edge = paint_row(stripe, width, USER_BG)
+    rows = [edge]
+    for raw in (body or "").splitlines() or [""]:
+        for part in wrap_text(raw, body_width).split("\n"):
+            rows.append(paint_row(f"{stripe}  {part}", width, USER_BG) if part else edge)
+    rows.append(edge)
+    return rows
+
+
 def _render_user_entry(entry: TranscriptEntry) -> str:
-    """A user turn reads as a raised card with a lime accent stripe."""
     cols, _ = _cached_terminal_size()
-    # The panel indents two more columns and pads to its inner width, so stop
-    # the card short of the edge.
+    # The panel indents two more columns and pads to its inner width.
     width = max(8, cols - 6)
-    body_width = max(2, width - 6)
-    rows = [paint_row(f"  {BRAND_LIME}▎{RESET}", width, USER_BG)]
-    for raw in (entry.body or "").splitlines() or [""]:
-        for part in wrap_text(raw, body_width).split("\n") or [""]:
-            line = f"  {BRAND_LIME}▎{RESET}  {part}" if part else f"  {BRAND_LIME}▎{RESET}"
-            rows.append(paint_row(line, width, USER_BG))
-    rows.append(paint_row(f"  {BRAND_LIME}▎{RESET}", width, USER_BG))
-    return "\n".join(rows)
+    return "\n".join(_render_user_card(entry.body, width, max(2, width - 6), indent="  "))
 
 
 def _render_transcript_entry(entry: TranscriptEntry) -> str:
