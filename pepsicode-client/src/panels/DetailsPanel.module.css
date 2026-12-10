@@ -9,16 +9,27 @@
   height: 62px;
   align-items: center;
   display: flex;
+  gap: 2px;
   border-bottom: 1px solid var(--dsw-alias-border-l1);
-  padding: 0 12px;
+  padding: 0 8px;
   flex-shrink: 0;
+}
+
+.tabs {
+  display: flex;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 3px 2px;
 }
 
 .tab {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 6px 9px;
+  flex: none;
+  gap: 4px;
+  padding: 6px 4px;
   white-space: nowrap;
   border-radius: 6px;
   font-size: 12px;
@@ -30,11 +41,26 @@
 
 .count {
   border-radius: 10px;
-  padding: 0 5px;
+  padding: 0 4px;
   background: var(--dsw-alias-state-success-tertiary);
   color: var(--dsw-alias-state-success-primary);
   font-size: 10px;
 }
+
+.close {
+  flex: none;
+  margin-inline-start: auto;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.close:hover { background: var(--dsw-alias-interactive-bg-hover); }
 
 .tab:hover {
   color: var(--dsw-alias-label-secondary);

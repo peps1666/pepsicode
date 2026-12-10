@@ -28,24 +28,28 @@ function AgentCards({ canReply, running, onSelectCall, onInspectSubagent }: {
     {error && <p role="alert">{error}</p>}
     {view.records.map(agent => <details key={agent.trace_id} className={styles.agentCard}>
       <summary>
-        <strong>{agent.name}</strong> · {formatAgentStage(agent)}
-        {agent.historical && " · 历史分支"} · {formatDuration(agent.elapsed_seconds * 1000)}
-        {onInspectSubagent && <button type="button" onClick={event => {
-          event.preventDefault();
-          event.stopPropagation();
-          onInspectSubagent(agent.trace_id);
-        }}>侧边查看</button>}
+        <span className={styles.agentHeading}>
+          <span><strong>{agent.name}</strong> · {formatAgentStage(agent)}
+            {agent.historical && " · 历史分支"} · {formatDuration(agent.elapsed_seconds * 1000)}</span>
+          {onInspectSubagent && <button type="button" onClick={event => {
+            event.preventDefault();
+            event.stopPropagation();
+            onInspectSubagent(agent.trace_id);
+          }}>侧边查看</button>}
+        </span>
         <small>{agent.task}</small>
         {agent.activities.map(activity => <small key={activity.id}>{activity.summary}</small>)}
       </summary>
       <small>执行 {agent.trace_id} · 负责人 {agent.parent_id || "当前会话"}</small>
-      {running && agent.can_stop && <button type="button" onClick={() => {
-        void stopWorker(agent.trace_id).catch(error => setError(String(error)));
-      }}>停止 Worker</button>}
-      {view === live && <button type="button" onClick={() => {
-        void fetchAgents(0, agent.trace_id).then(setPage).catch(error => setError(String(error)));
-      }}>查看完整记录</button>}
-      {agent.parent_call_id && <button type="button" onClick={() => onSelectCall(agent.parent_call_id!)}>查看发起步骤</button>}
+      {((running && agent.can_stop) || view === live || agent.parent_call_id) && <div className={styles.agentActions}>
+        {running && agent.can_stop && <button type="button" onClick={() => {
+          void stopWorker(agent.trace_id).catch(error => setError(String(error)));
+        }}>停止 Worker</button>}
+        {view === live && <button type="button" onClick={() => {
+          void fetchAgents(0, agent.trace_id).then(setPage).catch(error => setError(String(error)));
+        }}>查看完整记录</button>}
+        {agent.parent_call_id && <button type="button" onClick={() => onSelectCall(agent.parent_call_id!)}>查看发起步骤</button>}
+      </div>}
       {agent.report && <p>最近报告{agent.stale ? "（旧版本）" : ""} · {agent.report.summary}</p>}
       {agent.result_summary && agent.result_summary !== agent.report?.summary && <p>{agent.result_summary}</p>}
       {agent.end_reason && <p>{agent.end_reason}</p>}
@@ -68,10 +72,12 @@ function AgentCards({ canReply, running, onSelectCall, onInspectSubagent }: {
         <pre>{tool.output}</pre>
       </details>)}
     </details>)}
-    {view !== live && <button type="button" onClick={() => setPage(null)}>回到最新执行</button>}
-    {view.next_offset !== null && <button type="button" onClick={() => {
-      void fetchAgents(view.next_offset!).then(setPage).catch(error => setError(String(error)));
-    }}>查看更早的执行</button>}
+    {(view !== live || view.next_offset !== null) && <div className={styles.agentActions}>
+      {view !== live && <button type="button" onClick={() => setPage(null)}>回到最新执行</button>}
+      {view.next_offset !== null && <button type="button" onClick={() => {
+        void fetchAgents(view.next_offset!).then(setPage).catch(error => setError(String(error)));
+      }}>查看更早的执行</button>}
+    </div>}
   </section>;
 }
 

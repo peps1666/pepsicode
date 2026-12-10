@@ -55,6 +55,7 @@ function SubagentList({ live, pages, onLoadPage, onResetPages, onSelectTrace }: 
   const groups: Record<AgentGroup, AgentStatus[]> = { waiting: [], running: [], attention: [], completed: [] };
   for (const agent of agents) groups[groupFor(agent)].push(agent);
   const activeCount = live?.active_count ?? groups.waiting.length + groups.running.length;
+  const now = useAgentClock(activeCount > 0);
   const lastPage = pages.at(-1);
   const nextOffset = lastPage ? lastPage.next_offset : live?.next_offset ?? null;
 
@@ -97,6 +98,10 @@ function SubagentList({ live, pages, onLoadPage, onResetPages, onSelectTrace }: 
           className={`${styles.card} ${id === "waiting" ? styles.waitingCard : ""}`}
           onClick={() => onSelectTrace(agent.trace_id)}>
           <span className={styles.cardHeading}><strong>{agent.name}</strong><Status agent={agent} /></span>
+          <small className={styles.cardMeta}>
+            {[agent.agent_type, formatAgentElapsed(agent, now), `${agent.tool_call_count ?? 0} 工具`,
+              `${tokenFormat.format((agent.input_tokens ?? 0) + (agent.output_tokens ?? 0))} Token`].filter(Boolean).join(" · ")}
+          </small>
           {preview && <span className={styles.clamp} title={preview}>{preview}</span>}
         </button>;
       })}
@@ -257,19 +262,25 @@ function SubagentDetails({ traceId, live, onBack, onLocateCall }: {
   </section>;
 }
 
-export default function SubagentsPanel({ selectedTraceId, onSelectTrace, onLocateCall }: {
+interface SubagentsPanelProps {
   selectedTraceId: string | null;
   onSelectTrace: (traceId: string | null) => void;
   onLocateCall?: (callId: string) => void;
-}) {
-  const snapshot = useSessionStore(state => state.agents);
+}
+
+export default function SubagentsPanel(props: SubagentsPanelProps) {
   const sessionId = useSessionStore(state => state.sessionId);
+  return <SessionSubagents key={sessionId} {...props} sessionId={sessionId} />;
+}
+
+function SessionSubagents({ selectedTraceId, onSelectTrace, onLocateCall, sessionId }: SubagentsPanelProps & { sessionId: string | null }) {
+  const snapshot = useSessionStore(state => state.agents);
   const [pages, setPages] = useState<AgentSnapshot[]>([]);
   const live = snapshot?.session_id === sessionId ? snapshot : null;
   return selectedTraceId
-    ? <SubagentDetails key={`${sessionId}:${selectedTraceId}`} traceId={selectedTraceId} live={live}
+    ? <SubagentDetails key={selectedTraceId} traceId={selectedTraceId} live={live}
       onBack={() => onSelectTrace(null)} onLocateCall={onLocateCall} />
-    : <SubagentList key={sessionId} live={live} pages={pages.filter(page => page.session_id === sessionId)}
+    : <SubagentList live={live} pages={pages}
       onSelectTrace={onSelectTrace} onResetPages={() => setPages([])}
-      onLoadPage={page => setPages(current => [...current.filter(item => item.session_id === page.session_id), page])} />;
+      onLoadPage={page => setPages(current => [...current, page])} />;
 }

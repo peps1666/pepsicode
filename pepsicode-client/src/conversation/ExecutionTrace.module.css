@@ -57,12 +57,51 @@
 }
 
 .agentCard {
-  margin-block: 6px;
+  margin-block: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  font-size: 12px;
   overflow-wrap: anywhere;
+}
+
+.agentCard summary { cursor: pointer; }
+.agentHeading, .agentActions, .agentCard form {
+  align-items: center;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+}
+.agentHeading { display: inline-flex; max-width: 100%; vertical-align: middle; }
+.agentActions, .agentCard form { display: flex; margin-block: 6px; }
+.agentCards button {
+  padding: 3px 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 6px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.agentCards button:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  border-color: var(--dsw-alias-border-l3);
+  color: var(--dsw-alias-label-primary);
+}
+.agentCards button:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
+}
+.agentCard form input {
+  min-width: 0;
+  padding: 3px 7px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 6px;
 }
 
 .agentCard small {
   display: block;
+  margin-top: 3px;
+  color: var(--dsw-alias-label-secondary);
 }
 
 .agentCard pre {

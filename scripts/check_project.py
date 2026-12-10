@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import json
 import re
@@ -10,7 +11,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 
-def check(root):
+def check(root, *, tag=None):
     root = Path(root)
     version = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     module = ast.parse((root / "pepsicode/version.py").read_text(encoding="utf-8"))
@@ -23,6 +24,8 @@ def check(root):
     lock = json.loads((root / "pepsicode-client/package-lock.json").read_text(encoding="utf-8"))
     if {version, runtime, package["version"], lock["version"], lock["packages"][""]["version"]} != {version}:
         raise ValueError("Python, runtime, desktop and lockfile versions differ")
+    if tag is not None and tag != f"v{version}":
+        raise ValueError(f"Release tag {tag!r} does not match v{version}")
     if "${version}" not in package["build"]["artifactName"]:
         raise ValueError("Desktop artifactName must contain its package version")
     readme = (root / "README.md").read_text(encoding="utf-8")
@@ -39,4 +42,6 @@ def check(root):
 
 
 if __name__ == "__main__":
-    check(Path(__file__).resolve().parents[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tag", help="Require this release tag to match the project version")
+    check(Path(__file__).resolve().parents[1], tag=parser.parse_args().tag)

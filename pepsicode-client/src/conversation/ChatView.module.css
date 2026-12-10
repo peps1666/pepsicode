@@ -1,6 +1,7 @@
 .container {
   display: flex;
   flex-direction: column;
+  container-type: inline-size;
   height: 100%;
   min-height: 0;
   overflow: hidden;
@@ -92,16 +93,19 @@
 .agentPill {
   display: inline-flex;
   align-items: center;
+  flex: none;
   gap: 5px;
   padding: 4px 8px;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 12px;
   color: var(--dsw-alias-label-secondary);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .agentPill:hover { background: var(--dsw-alias-interactive-bg-hover); }
-.agentPill > span {
+.agentDot {
+  flex: none;
   width: 6px;
   height: 6px;
   border-radius: 50%;
@@ -245,7 +249,7 @@
   font-size: 12px;
 }
 
-@media (max-width: 700px) {
+@container (max-width: 700px) {
   .header {
     padding: 0 12px;
     gap: 8px;
@@ -262,6 +266,11 @@
   .branchButton span {
     display: none;
   }
+  .agentPill { padding-inline: 6px; }
+  .agentRunningLabel { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+
+@media (max-width: 700px) {
   .suggestions {
     gap: 8px;
     margin-top: 28px;

@@ -1,6 +1,6 @@
 .panel {
   display: grid;
-  gap: 12px;
+  gap: 16px;
   color: var(--dsw-alias-label-primary);
   font-size: 12px;
   line-height: 1.55;
@@ -15,18 +15,24 @@
 .overview, .cardHeading { justify-content: space-between; }
 .overview small, .muted { color: var(--dsw-alias-label-tertiary); }
 .overview strong { font-size: 14px; }
+.cardMeta {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
 .card {
   display: grid;
   gap: 5px;
   min-width: 0;
-  padding: 10px;
+  padding: 9px 10px;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 8px;
   color: var(--dsw-alias-label-primary);
   font: inherit;
   text-align: left;
 }
-.card:hover, .actions button:hover, .back:hover, .reply button:hover {
+.card:hover, .actions button:hover:not(:disabled), .back:hover, .reply button:hover:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-hover);
 }
 .clamp, .card > .question {
@@ -46,23 +52,34 @@
   font-size: 11px;
   font-weight: 500;
 }
-.dot { width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
-.status.running { color: var(--dsw-alias-label-secondary); }
-.status.waiting { color: var(--dsw-alias-state-warn-label); }
+.dot { flex: none; width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
+.status.running {
+  color: var(--dsw-alias-state-success-primary);
+  background: var(--dsw-alias-state-success-tertiary);
+}
+.status.running .dot { animation: runningPulse 2s ease-in-out infinite; }
+.status.waiting {
+  color: var(--dsw-alias-state-warn-label);
+  background: var(--dsw-alias-state-warn-tertiary);
+}
 .status.attention { color: var(--dsw-alias-state-error-primary); }
-.group { display: grid; gap: 6px; }
+.status.completed { color: var(--dsw-alias-label-secondary); }
+@keyframes runningPulse { 50% { opacity: .5; } }
+@media (prefers-reduced-motion: reduce) { .status.running .dot { animation: none; } }
+.group { display: grid; gap: 8px; }
 .groupHeading {
   display: flex;
   align-items: baseline;
   gap: 6px;
-  margin: 0;
+  margin: 0 0 2px;
   font-size: 12px;
   font-weight: 600;
 }
 .groupHeading span { color: var(--dsw-alias-label-secondary); font-weight: 400; }
 .waitingCard { border-inline-start: 2px solid var(--dsw-alias-state-warn-primary); }
 .card:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
-.detailHeading h2 { margin: 0; font-size: 16px; }
+.detailHeading { display: grid; gap: 4px; }
+.detailHeading h2 { margin: 0; font-size: 16px; line-height: 1.35; }
 .back, .actions button, .reply button {
   justify-self: start;
   padding: 4px 8px;
@@ -75,32 +92,35 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   margin: 0;
-  gap: 6px;
+  gap: 8px;
 }
 .metrics div {
-  padding: 7px 8px;
+  padding: 8px 10px;
   border-radius: 6px;
   background: var(--dsw-alias-bg-overlay);
 }
 .metrics dt, .section small { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
 .metrics dd { margin: 0; font-size: 13px; font-variant-numeric: tabular-nums; }
-.section { display: grid; gap: 6px; padding-top: 10px; border-top: 1px solid var(--dsw-alias-border-l2); }
+.section { display: grid; gap: 8px; padding-top: 12px; border-top: 1px solid var(--dsw-alias-border-l2); }
 .section h3 { margin: 0; font-size: 12px; font-weight: 600; }
 .panel p { margin: 0; }
 .body { white-space: pre-wrap; user-select: text; }
 .liveActivity {
-  padding: 6px 8px;
+  display: grid;
+  gap: 3px;
+  padding: 8px 10px;
   border-left: 2px solid var(--dsw-alias-state-success-primary);
   border-radius: 4px;
   background: var(--dsw-alias-bg-overlay);
 }
 .tool {
-  padding: 6px 8px;
+  padding: 8px 10px;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 6px;
 }
 .section summary { cursor: pointer; }
-.tool summary small { display: block; margin-left: 12px; }
+.tool summary small { display: block; margin: 2px 0 0 12px; }
+.tool summary:hover { color: var(--dsw-alias-state-business-primary); }
 .panel pre {
   max-height: 180px;
   margin: 4px 0 0;

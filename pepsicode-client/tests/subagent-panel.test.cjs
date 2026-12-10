@@ -18,7 +18,7 @@ function load(file) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
   }).outputText;
   new Function("require", "exports", code)(id => {
-    if (id.endsWith(".css")) return { default: {} };
+    if (id.endsWith(".css")) return { default: new Proxy({}, { get: (_, key) => key }) };
     return id.startsWith(".") ? load(path.resolve(path.dirname(filename), id)) : localRequire(id);
   }, exports);
   return exports;
@@ -75,6 +75,8 @@ test("dispatch card follows live Agent status and keeps the raw tool disclosure"
   assert.match(renderText(renderer), /运行中/);
   assert.match(renderText(renderer), /Reading header/);
   assert.match(renderText(renderer), /检查布局/);
+  assert.match(renderer.root.findByType("details").props.className, /\bsubagent\b/);
+  assert.equal(button(renderer, "侧边查看").props.className, "inspect");
   act(() => button(renderer, "侧边查看").props.onClick({
     stopPropagation: () => actions.push("stop propagation"), preventDefault: () => actions.push("prevent"),
   }));
@@ -123,7 +125,7 @@ test("inspector loads complete details and refreshes them after live changes", a
   try {
     act(() => { renderer = create(React.createElement(SubagentsPanel, props)); });
     assert.match(renderer.root.findAllByType("small")[0].children.join(""), /1 执行中/);
-    assert.doesNotMatch(renderText(renderer), /1,290/);
+    assert.match(renderText(renderer), /explore · \d+\.\d s · 2 工具 · 1,290 Token/);
     await act(async () => renderer.root.findByType("button").props.onClick());
     assert.deepEqual(fetched, [[0, "trace-alpha"]]);
     assert.match(renderText(renderer), /当前实时活动/);
@@ -170,6 +172,9 @@ test("inspector groups attention first, keeps failures distinct, and moves live 
     const groups = () => renderer.root.findAllByType("section").slice(1);
     assert.deepEqual(groups().map(section => section.props["aria-label"]),
       ["等你确认", "正在跑", "异常与中断", "已完成"]);
+    assert.deepEqual(groups().map(section => section.findAllByType("span")
+      .find(item => item.props.className?.startsWith("status ")).props.className),
+      ["status waiting", "status running", "status attention", "status completed"]);
     assert.equal(groups()[0].findAllByType("button").length, 2);
     assert.equal(groups()[2].findAllByType("button").length, 2);
     assert.match(renderText(renderer), /是否继续？/);
@@ -187,9 +192,70 @@ test("inspector groups attention first, keeps failures distinct, and moves live 
   }
 });
 
+test("active card elapsed time ticks without a new snapshot", t => {
+  const before = useSessionStore.getState();
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now });
+  let renderer;
+  const frozen = { ...agent, trace_id: "completed", name: "Done", stage: "completed", ended_at: now / 1000 };
+  useSessionStore.setState({
+    sessionId: "session-a", agents: snapshot(1, [{ ...agent, started_at: now / 1000 - 10 }, frozen]),
+  });
+  try {
+    act(() => { renderer = create(React.createElement(SubagentsPanel, {
+      selectedTraceId: null, onSelectTrace() {},
+    })); });
+    const metadata = () => renderer.root.findAllByType("small").filter(item => item.props.className === "cardMeta")
+      .map(item => item.children.join(""));
+    assert.deepEqual(metadata(), ["explore · 10.0 s · 2 工具 · 1,290 Token", "explore · 10.0 s · 2 工具 · 1,290 Token"]);
+    act(() => t.mock.timers.tick(1_000));
+    assert.deepEqual(metadata(), ["explore · 11.0 s · 2 工具 · 1,290 Token", "explore · 10.0 s · 2 工具 · 1,290 Token"]);
+  } finally {
+    if (renderer) act(() => renderer.unmount());
+    useSessionStore.setState(before);
+  }
+});
+
+test("list pagination disables controls, deduplicates live records, and resets on session change", async () => {
+  const before = useSessionStore.getState();
+  const offsets = [];
+  const live = { ...snapshot(1, [agent]), next_offset: 1 };
+  const archived = { ...agent, name: "Older execution", trace_id: "older", stage: "completed", ended_at: 20 };
+  let renderer;
+  let finish;
+  useSessionStore.setState({
+    sessionId: "session-a", agents: live,
+    fetchAgents: offset => {
+      offsets.push(offset);
+      return new Promise(resolve => { finish = resolve; });
+    },
+  });
+  try {
+    act(() => { renderer = create(React.createElement(SubagentsPanel, {
+      selectedTraceId: null, onSelectTrace() {},
+    })); });
+    act(() => button(renderer, "加载更早的执行").props.onClick());
+    assert.equal(button(renderer, "加载更早的执行").props.disabled, true);
+    await act(async () => finish({ ...snapshot(1, [{ ...agent, name: "Stale duplicate" }, archived]), next_offset: 3 }));
+    assert.match(renderText(renderer), /Older execution/);
+    assert.doesNotMatch(renderText(renderer), /Stale duplicate/);
+    act(() => button(renderer, "加载更早的执行").props.onClick());
+    assert.equal(button(renderer, "回到最新").props.disabled, true);
+    act(() => useSessionStore.setState({ sessionId: "session-b", agents: null }));
+    await act(async () => finish(snapshot(2, [archived])));
+    assert.match(renderText(renderer), /当前会话还没有子 Agent 执行记录/);
+    assert.equal(button(renderer, "回到最新"), undefined);
+    assert.deepEqual(offsets, [1, 3]);
+  } finally {
+    if (renderer) act(() => renderer.unmount());
+    useSessionStore.setState(before);
+  }
+});
+
 test("details tabs accept external navigation and agent badge uses the latest snapshot", () => {
   const stateBefore = useSessionStore.getState();
   const switched = [];
+  let closed = 0;
   let renderer;
   useSessionStore.setState({ sessionId: "session-a", agents: snapshot(1, [agent]) });
   try {
@@ -197,11 +263,16 @@ test("details tabs accept external navigation and agent badge uses the latest sn
     act(() => { renderer = create(React.createElement(DetailsPanel, props)); });
     assert.equal(button(renderer, "子 Agent").props["aria-pressed"], true);
     assert.match(renderText(renderer), /1 个执行中/);
+    assert.equal(button(renderer, "×"), undefined);
     act(() => button(renderer, "用量").props.onClick());
     assert.deepEqual(switched, ["cost"]);
-    act(() => renderer.update(React.createElement(DetailsPanel, { ...props, activeTab: "cost" })));
+    act(() => renderer.update(React.createElement(DetailsPanel, { ...props, activeTab: "cost", onClose: () => closed++ })));
     assert.equal(button(renderer, "用量").props["aria-pressed"], true);
     assert.doesNotMatch(renderText(renderer), /子 Agent 列表/);
+    const close = button(renderer, "×");
+    assert.equal(close.props["aria-label"], "收起详情侧边栏");
+    act(() => close.props.onClick());
+    assert.equal(closed, 1);
   } finally {
     if (renderer) act(() => renderer.unmount());
     useSessionStore.setState(stateBefore);

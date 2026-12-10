@@ -8,7 +8,8 @@ from pepsicode.agents.status import STEP_LIMIT_MESSAGE, format_trace_view, obser
 from pepsicode.agents.trace import Activity, AgentReport, TraceManager
 from pepsicode.core import session as sessions
 from pepsicode.tui import app
-from pepsicode.tui.chrome import string_display_width, strip_ansi
+from pepsicode.tui.agent_panel import render_agent_panel
+from pepsicode.tui.chrome import SUBTLE, TEXT_FAINT, render_divider, string_display_width, strip_ansi
 from pepsicode.tui.input_parser import MouseEvent, WheelEvent, parse_input_chunk
 from pepsicode.tui.types import TranscriptEntry
 
@@ -38,6 +39,113 @@ def add_worker(manager, name="Explore"):
     node = manager.create(agent_type="explore", name=name, task="只读调查。\n调查主题：前端状态展示")
     manager.activity(node.trace_id, "read", Activity("read", "tool", "读取 src/client/provider.tsx"))
     return node
+
+
+@pytest.fixture
+def panel_view():
+    manager = TraceManager()
+    first = add_worker(manager, "First")
+    second = add_worker(manager, "Second")
+    view = trace_view(manager, {})
+    by_id = {row["trace_id"]: row for row in view["records"]}
+    view["records"] = [by_id[first.trace_id], by_id[second.trace_id]]
+    return view
+
+
+@pytest.mark.parametrize("height", [10, 11, 12, 24])
+def test_list_only_inserts_card_dividers_when_a_full_header_and_content_fit(panel_view, height):
+    width = 44
+    lines, actions = render_agent_panel(panel_view, width, height)
+    first, second = (row["trace_id"] for row in panel_view["records"])
+    cards = {action[1] for action in actions.values() if action[0] == "detail"}
+    assert cards == ({first} if height <= 11 else {first, second})
+    if height <= 11:
+        assert actions[height - 1] == ("page", 1)
+        _, next_actions = render_agent_panel(panel_view, width, height, actions[height - 1][1])
+        assert ("detail", second) in next_actions.values()
+    for index in [index for index, line in enumerate(lines) if line == render_divider(width)][1:]:
+        assert actions[index - 1] == ("detail", first)
+        assert actions[index + 1] == ("detail", second)
+    assert lines.count(render_divider(width)) == len(cards)  # Header divider plus the gaps between cards.
+    assert lines[height - 2] == "" or actions[height - 2][0] == "detail"
+
+
+def test_detail_separates_sections_and_indents_tool_context(panel_view):
+    row = panel_view["records"][0]
+    row.update(
+        acceptance={"passed": 1, "total": 2},
+        activities=[
+            {"tool": "read_file", "summary": "Read docs", "input_preview": "README.md"},
+            {"summary": "Review changes"},
+        ],
+        questions=[{"actionable": True, "question": "Proceed?", "id": "q1"}],
+        recent_tools=[
+            {
+                "status": "completed",
+                "summary": "Read config",
+                "duration_ms": 5,
+                "input_preview": "config",
+                "output": "OK",
+            },
+            {"status": "cancelled", "summary": "Search logs", "duration_ms": 2, "input_preview": "", "output": ""},
+        ],
+        report={"summary": "Checked docs"},
+        result_summary="Reviewed config",
+        end_reason="Finished",
+    )
+    width, height = 44, 48
+    lines, actions = render_agent_panel(
+        panel_view, width, height, selected_trace_id=row["trace_id"], detail_view=panel_view
+    )
+    assert lines[4] == lines[-3] == render_divider(width)
+    assert actions == {0: ("back", None)}
+    plain = list(map(strip_ansi, lines))
+    sections = (
+        "父任务验收",
+        "当前实时活动",
+        "待回复问题",
+        "任务目标",
+        "最近工具调用",
+        "最新报告",
+        "结果摘要",
+        "结束原因",
+    )
+    assert plain[5] == sections[0]
+    for heading in sections:
+        index = plain.index(heading)
+        assert plain[index + 1].startswith("  ")
+        if index > 5:
+            assert lines[index - 1] == ""
+    assert lines[plain.index("    README.md")].startswith(f"    {SUBTLE}")
+    assert lines[plain.index("    OK")].startswith(f"    {TEXT_FAINT}")
+    assert lines[plain.index("  ▸ Review changes") - 1] == ""
+    assert lines[plain.index("  · Search logs · cancelled · 2ms") - 1] == ""
+
+
+@pytest.mark.parametrize("width,height", [(1, 6), (8, 7), (14, 11), (18, 12), (36, 18), (44, 30)])
+def test_panel_dimensions_and_detail_scroll_actions(panel_view, width, height):
+    row = panel_view["records"][0]
+    row["task"] = "\n".join(f"检查较长的任务内容 {number}" for number in range(40))
+    for detail in (False, True):
+        for scroll in (0, 3, 1000):
+            lines, actions = render_agent_panel(
+                panel_view,
+                width,
+                height,
+                selected_trace_id=row["trace_id"] if detail else None,
+                detail_view=panel_view,
+                detail_scroll=scroll,
+            )
+            assert len(lines) == height
+            assert all(string_display_width(line) <= width for line in lines)
+            assert all(0 <= index < height for index in actions)
+            if detail:
+                assert actions[0] == ("back", None)
+                if scroll < 1000:
+                    assert actions[height - 1] == ("scroll", 3)
+                if scroll:
+                    assert actions[height - 2][0] == "scroll"
+                    assert actions[height - 2][1] < 0
 
 
 def test_trace_projection_does_not_wait_for_session_disk_lock(terminal):
@@ -145,13 +253,16 @@ def test_side_panel_wheel_scrolls_details_without_moving_transcript(terminal, mo
     app._render_stream_screen(args, state)
     before = state.transcript_scroll_offset
     assert before == 4
+    assert "Task line 0" in strip_ansi("\n".join(frames[-1]))
     [event] = parse_input_chunk(f"\x1b[<65;{state.agent_panel_start_col + 1};{state.transcript_top_row + 1}M").events
     assert isinstance(event, WheelEvent)
     assert (event.x, event.y) == (state.agent_panel_start_col, state.transcript_top_row)
     assert app._handle_normal_mode_wheel(args, state, event, lambda: app._render_stream_screen(args, state))
     assert state.agent_panel_detail_scroll == 3
     assert state.transcript_scroll_offset == before
-    assert "Task line 8" in strip_ansi("\n".join(frames[-1]))
+    frame = strip_ansi("\n".join(frames[-1]))
+    assert "Task line 0" not in frame
+    assert "Task line 2" in frame
 
 
 def test_status_and_sidebar_share_trace_projection(terminal, monkeypatch):

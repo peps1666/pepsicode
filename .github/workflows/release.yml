@@ -1,0 +1,99 @@
+name: Windows Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag (for example, v2.1.0)
+        required: true
+        type: string
+      draft:
+        description: Save as a draft release
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release-${{ inputs.tag || github.ref_name }}
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', env.RELEASE_TAG) }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Verify release tag and project versions
+        shell: pwsh
+        run: python scripts/check_project.py --tag "$env:RELEASE_TAG"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: pepsicode-client/package-lock.json
+      - name: Install desktop dependencies
+        working-directory: pepsicode-client
+        run: npm ci
+      - name: Build Windows x64 ZIP
+        working-directory: pepsicode-client
+        run: npm run release:zip
+      - name: Verify tagged build and extracted backend
+        shell: pwsh
+        run: |
+          $identity = Get-Content -Raw -LiteralPath build/build-info.json | ConvertFrom-Json
+          $commit = git rev-parse HEAD
+          if ($identity.channel -ne 'tagged' -or $identity.dirty -ne $false -or $identity.git_sha -ne $commit) {
+            throw "The packaged build must identify the clean, tagged checkout."
+          }
+          $version = $env:RELEASE_TAG.Substring(1)
+          $archive = "pepsicode-client/release/Pepsicode-$version-win-x64.zip"
+          & .\build\desktop-venv\Scripts\python.exe scripts/smoke_desktop_zip.py $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify desktop and backend lifecycle
+        working-directory: pepsicode-client
+        run: npm run release:smoke
+      - name: Locate release assets and notes
+        id: release
+        shell: pwsh
+        run: |
+          $version = $env:RELEASE_TAG.Substring(1)
+          $archive = "pepsicode-client/release/Pepsicode-$version-win-x64.zip"
+          foreach ($asset in @($archive, "$archive.sha256")) {
+            if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing release asset: $asset" }
+          }
+          "archive=$archive" >> $env:GITHUB_OUTPUT
+          $notes = "docs/releases/$env:RELEASE_TAG.md"
+          if (Test-Path -LiteralPath $notes -PathType Leaf) {
+            "notes=$notes" >> $env:GITHUB_OUTPUT
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pepsicode-${{ env.RELEASE_TAG }}-Windows-x64
+          path: |
+            ${{ steps.release.outputs.archive }}
+            ${{ steps.release.outputs.archive }}.sha256
+          if-no-files-found: error
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
+          body_path: ${{ steps.release.outputs.notes }}
+          generate_release_notes: ${{ steps.release.outputs.notes == '' }}
+          fail_on_unmatched_files: true
+          files: |
+            ${{ steps.release.outputs.archive }}
+            ${{ steps.release.outputs.archive }}.sha256

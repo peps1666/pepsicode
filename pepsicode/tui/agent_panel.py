@@ -123,43 +123,49 @@ def render_agent_panel(
         if persistence_error and len(lines) < height - 1:
             lines.append(f"{YELLOW}保存失败：{display_text(persistence_error)}{RESET}")
         for row in records[offset:]:
-            available = height - 1 - len(lines)
-            if available < 1:
+            available = height - 1 - len(lines) - bool(shown)
+            if available < (3 if shown else 1):
                 break
-            title = f"{row['name']} · {row['trace_id'][:8]}"
+            if shown:
+                lines.append(render_divider(width))
             color, icon = _agent_status_badge(row)
             tokens = row["input_tokens"] + row["output_tokens"]
             token_summary = f"{tokens / 1000:.1f}k" if tokens >= 1000 else str(tokens)
             block = [
-                f"{color}{icon}{RESET} {BRIGHT_WHITE}{BOLD}{display_text(title)}{RESET}",
+                f"{color}{icon}{RESET} {BRIGHT_WHITE}{BOLD}{display_text(row['name'])}{RESET}"
+                f" {TEXT_FAINT}· {row['trace_id'][:8]}{RESET}",
                 f"  {color}{stage_label(row)}{RESET} {TEXT_FAINT}·{RESET} "
                 f"{SUBTLE}{round(row['elapsed_seconds'])}秒 · {row['tool_call_count']} 工具 · {token_summary} tok{RESET}"
                 + (f" {TEXT_FAINT}· 历史{RESET}" if row["historical"] else ""),
-                *[
-                    f"  {TEXT}{line}{RESET}"
-                    for line in wrap_text(assignment_summary(row["task"]), max(4, width - 2)).splitlines()[:2]
-                ],
             ]
+            task_lines = [
+                f"  {TEXT}{line}{RESET}"
+                for line in wrap_text(assignment_summary(row["task"]), max(1, width - 2)).splitlines()[:2]
+            ]
+            dynamic = []
             questions = [q for q in row["questions"] if q["actionable"]]
             if questions:
-                block.append(f"  {YELLOW}待回复：{display_text(questions[0]['question'])}{RESET}")
-            if row["activities"]:
-                block.append(f"  {SUBTLE}当前：{display_text(row['activities'][-1]['summary'])}{RESET}")
+                dynamic.append(f"  {YELLOW}待回复：{display_text(questions[0]['question'])}{RESET}")
+            if row["end_reason"] and row["stage"] not in {"completed", "budget_exhausted"}:
+                dynamic.append(f"  {YELLOW}原因：{display_text(row['end_reason'])}{RESET}")
+            if row["activities"] and is_agent_active(row):
+                dynamic.append(f"  {SUBTLE}当前：{display_text(row['activities'][-1]['summary'])}{RESET}")
             summary = report_summary(row)
             if summary:
-                block.append(f"  {TEXT}报告：{summary}{RESET}")
-            elif row["end_reason"] and row["stage"] not in {"completed", "budget_exhausted"}:
-                block.append(f"  {YELLOW}原因：{display_text(row['end_reason'])}{RESET}")
+                dynamic.append(f"  {TEXT}报告：{summary}{RESET}")
             proof = row["acceptance"]
             if proof["total"]:
-                block.append(f"  {SUBTLE}父任务验收 {proof['passed']}/{proof['total']}{RESET}")
+                dynamic.append(f"  {SUBTLE}父任务验收 {proof['passed']}/{proof['total']}{RESET}")
+            budget = min(5, available)
+            if available > 3:
+                budget = min(budget, available - 1)
+            body_slots = max(0, budget - len(block))
+            task_slots = min(2, max(0, body_slots - bool(dynamic)))
+            block.extend(task_lines[:task_slots])
+            block.extend(dynamic[: min(2, body_slots - min(task_slots, len(task_lines)))])
             for line in block[:available]:
                 actions[len(lines)] = ("detail", row["trace_id"])
                 lines.append(line)
-            if len(lines) < height - 2:
-                lines.append(render_divider(width))
-            else:
-                lines.append("")
             shown += 1
 
     lines = lines[: max(0, height - 1)]
@@ -185,55 +191,73 @@ def _render_agent_detail(row: dict, width: int, height: int, scroll: int) -> tup
     ]
     body: list[str] = []
 
-    def append_text(text: str) -> None:
+    def append_text(text: str, *, indent: int = 2, style: str = TEXT) -> None:
         clean = "".join(char for char in text if char.isprintable() or char in "\n\t").expandtabs(4)
-        body.extend(wrap_text(clean, max(1, width)).split("\n"))
+        body.extend(
+            f"{' ' * indent}{style}{line}{RESET}" for line in wrap_text(clean, max(1, width - indent)).split("\n")
+        )
+
+    def append_section(title: str, *paragraphs: str, style: str = BOLD) -> None:
+        if body:
+            body.append("")
+        body.append(f"{style}{title}{RESET}")
+        for paragraph in paragraphs:
+            append_text(paragraph)
 
     proof = row["acceptance"]
     if proof["total"]:
-        append_text(f"父任务验收 {proof['passed']}/{proof['total']}")
+        append_section("父任务验收", f"{proof['passed']}/{proof['total']} 条通过")
     if row["activities"]:
-        body.append(f"{BOLD}当前实时活动{RESET}")
-        for activity in row["activities"]:
+        append_section("当前实时活动")
+        for index, activity in enumerate(row["activities"]):
+            if index:
+                body.append("")
             tool = activity.get("tool")
-            append_text(f"{tool} · {activity['summary']}" if tool else activity["summary"])
+            summary = f"{tool} · {activity['summary']}" if tool else activity["summary"]
+            append_text(f"▸ {summary}")
             if activity.get("input_preview"):
-                append_text(activity["input_preview"])
-    for question in row["questions"]:
-        if question["actionable"]:
-            body.append(f"{YELLOW}待回复问题{RESET}")
+                append_text(activity["input_preview"], indent=4, style=SUBTLE)
+    questions = [question for question in row["questions"] if question["actionable"]]
+    if questions:
+        append_section("待回复问题", style=YELLOW)
+        for question in questions:
             append_text(question["question"])
-            append_text(f"/answer {question['id']} <内容>")
-    body.append(f"{BOLD}任务目标{RESET}")
-    append_text(row["task"])
+            append_text(f"/answer {question['id']} <内容>", style=SUBTLE)
+    append_section("任务目标", row["task"])
     if row["recent_tools"]:
-        body.append(f"{BOLD}最近工具调用{RESET}")
-        for tool in row["recent_tools"]:
+        append_section("最近工具调用")
+        for index, tool in enumerate(row["recent_tools"]):
+            if index:
+                body.append("")
             mark = "✓" if tool["status"] == "completed" else "·" if tool["status"] == "cancelled" else "✖"
             append_text(f"{mark} {tool['summary']} · {tool['status']} · {tool['duration_ms']}ms")
             if tool["input_preview"]:
-                append_text(tool["input_preview"])
+                append_text(tool["input_preview"], indent=4, style=SUBTLE)
             if tool["output"]:
-                append_text(display_text(tool["output"], 180))
+                append_text(display_text(tool["output"], 180), indent=4, style=TEXT_FAINT)
     summary = (row["report"] or {}).get("summary")
     if summary:
-        body.append(f"{BOLD}最新报告{RESET}")
-        append_text(summary)
+        append_section("最新报告", summary)
     if row["result_summary"] and row["result_summary"] != summary:
-        body.append(f"{BOLD}结果摘要{RESET}")
-        append_text(row["result_summary"])
+        append_section("结果摘要", row["result_summary"])
     if row["end_reason"]:
-        append_text(f"结束原因：{row['end_reason']}")
+        append_section("结束原因", row["end_reason"])
 
     actions: dict = {0: ("back", None)}
-    visible = max(1, height - len(lines) - 2)
     # Keep at least one content row on short terminals.
     if height == 6:
         lines.pop()
+    divided = height >= 12
+    if divided:
+        lines.append(render_divider(width))
+    body_end = height - 2 - divided
+    visible = body_end - len(lines)
     last = max(0, len(body) - visible)
     start = min(max(0, scroll), last)
     lines.extend(body[start : start + visible])
-    lines += [""] * (height - 2 - len(lines))
+    lines += [""] * (body_end - len(lines))
+    if divided:
+        lines.append(render_divider(width))
     lines.append(f"{ACCENT}↑ 上滚{RESET}" if start else f"{SUBTLE}滚轮浏览 · 点击 ‹ 返回{RESET}")
     lines.append(
         (f"{ACCENT}↓ 下滚{RESET} · " if start < last else "")

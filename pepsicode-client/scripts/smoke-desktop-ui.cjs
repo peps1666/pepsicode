@@ -268,7 +268,14 @@ async function main() {
     assert.equal(modelRequests, 8, "Continuing must not silently replay prior tool calls");
     await until(() => evaluate("!document.querySelector('button[aria-label=\"停止任务\"]')"), "Continue turn did not settle");
     await evaluate("document.querySelector('#chat-tab').click()");
+    // The fixture writes a harmless file inside the workspace, which Auto mode permits.
+    await evaluate("document.querySelector('summary[aria-label=\"权限模式\"]').click()");
+    const askMode = `Array.from(document.querySelectorAll('[aria-label="选择权限模式"] button')).find(button => button.textContent.startsWith('每次询问'))`;
+    await until(() => evaluate(`!!(${askMode}) && !(${askMode}).disabled`), "Ask mode option did not become available");
+    await evaluate(`(${askMode}).click()`);
+    await until(() => evaluate("document.querySelector('summary[aria-label=\"权限模式\"][aria-disabled=\"false\"]')?.textContent.includes('每次询问')"), "Ask mode was not activated");
     await setValue("#task-composer", "Test inline command approval", "HTMLTextAreaElement");
+    await until(() => evaluate("!!document.querySelector('button[aria-label=\"发送\"]:not(:disabled)')"), "Approval test send remained disabled");
     await evaluate("document.querySelector('button[aria-label=\"发送\"]').click()");
     await until(() => evaluate("!!document.querySelector('section[aria-label=\"操作权限确认\"]')"), "Inline permission card did not appear");
     assert.equal(fs.existsSync(path.join(workspace, "permission-result.txt")), false, "Command ran before approval");
@@ -280,6 +287,7 @@ async function main() {
     await until(() => evaluate("document.body.innerText.includes('LOCAL_PERMISSION_DENIED') && !document.querySelector('button[aria-label=\"停止任务\"]')"), "Deny did not resume the model");
     assert.equal(fs.existsSync(path.join(workspace, "permission-result.txt")),false,"Denied command was executed");
     await setValue("#task-composer", "Test approving the command once", "HTMLTextAreaElement");
+    await until(() => evaluate("!!document.querySelector('button[aria-label=\"发送\"]:not(:disabled)')"), "Second approval test send remained disabled");
     await evaluate("document.querySelector('button[aria-label=\"发送\"]').click()");
     await until(() => evaluate("!!document.querySelector('section[aria-label=\"操作权限确认\"]')"), "Second permission request did not appear");
     await evaluate("Array.from(document.querySelectorAll('section[aria-label=\"操作权限确认\"] button')).find(b=>b.innerText==='仅允许这一次').click()");

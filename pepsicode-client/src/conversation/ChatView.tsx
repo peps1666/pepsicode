@@ -123,9 +123,11 @@ export default function ChatView({ onSend, frameControls, onInspectSubagent, foc
           {planMode && <span className={styles.planBadge}>计划模式</span>}
         </div>
         <div className={styles.headerRight}>
-          <button className={styles.branchButton} type="button" onClick={() => setTreeOpen(!treeOpen)} disabled={branchUpdating || !sessionId} aria-expanded={treeOpen}><Icon name="branch" size={15} /><span>对话分支</span></button>
-          {agents.length > 0 && onInspectSubagent && <button type="button" className={styles.agentPill} onClick={() => onInspectSubagent()} aria-controls="session-details">
-            {liveCount > 0 ? <><span aria-hidden="true" />子 Agent · {liveCount} 执行中</> : `子 Agent (${agents.length})`}
+          <button className={styles.branchButton} type="button" aria-label="对话分支" onClick={() => setTreeOpen(!treeOpen)} disabled={branchUpdating || !sessionId} aria-expanded={treeOpen}><Icon name="branch" size={15} /><span>对话分支</span></button>
+          {agents.length > 0 && onInspectSubagent && <button type="button" className={styles.agentPill} onClick={() => onInspectSubagent()} aria-controls="session-details" aria-expanded={!frameControls.detailsCollapsed}>
+            {liveCount > 0 ? <><span className={styles.agentDot} aria-hidden="true" />
+              <span>子 Agent · {liveCount}<span className={styles.agentRunningLabel}> 执行中</span></span>
+            </> : `子 Agent (${agents.length})`}
           </button>}
           <button className={styles.iconButton} type="button" onClick={frameControls.toggleDetails} title={frameControls.detailsCollapsed ? "展开会话详情" : "收起会话详情"} aria-label={frameControls.detailsCollapsed ? "展开会话详情" : "收起会话详情"} aria-expanded={!frameControls.detailsCollapsed} aria-controls="session-details"><Icon name="panel" /></button>
         </div>

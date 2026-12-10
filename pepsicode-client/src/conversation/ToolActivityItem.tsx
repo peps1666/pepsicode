@@ -37,6 +37,7 @@ export default memo(function ToolActivityItem({ activity, active, linkedAgent, o
   const result = activity.result || (message.role === "tool_result" ? message : undefined);
   const failed = Boolean(result?.isError);
   const running = !result && active;
+  const subagent = isSubagentToolName(message.toolName);
   const status = linkedAgent ? formatAgentStage(linkedAgent) : failed ? "失败" : result ? "完成" : running ? "运行中" : "已停止";
   const currentActivity = linkedAgent?.activities.at(-1)?.summary;
   const { label, target } = describeTool(message);
@@ -44,7 +45,7 @@ export default memo(function ToolActivityItem({ activity, active, linkedAgent, o
   const output = result ? result.content || "没有返回输出。" : running ? "等待结果…" : "没有收到结果。";
 
   return (
-    <details className={`${styles.activity} ${failed ? styles.failed : ""}`} open={failed || undefined} onToggle={event => setExpanded(event.currentTarget.open)}>
+    <details className={`${styles.activity} ${subagent ? styles.subagent : ""} ${failed ? styles.failed : ""}`} open={failed || undefined} onToggle={event => setExpanded(event.currentTarget.open)}>
       <summary className={styles.activityHeader} aria-controls={detailsId}>
         <span className={styles.activityIcon}><ToolIcon name={message.toolName || ""} /></span>
         <span className={styles.label}>{label}</span>
@@ -56,7 +57,7 @@ export default memo(function ToolActivityItem({ activity, active, linkedAgent, o
           {running || agentActive ? <span className={styles.spinner} aria-hidden="true" /> : result && !linkedAgent ? <span aria-hidden="true">{failed ? "!" : "✓"}</span> : null}
           {status}{linkedAgent && <small className={styles.agentMetrics}> · {linkedAgent.tool_call_count ?? 0} 工具 · {formatAgentElapsed(linkedAgent, now)}</small>}
         </span>
-        {isSubagentToolName(message.toolName) && onInspectSubagent && <button type="button" className={styles.inspect} onClick={event => {
+        {subagent && onInspectSubagent && <button type="button" className={styles.inspect} onClick={event => {
           event.stopPropagation();
           event.preventDefault();
           onInspectSubagent(linkedAgent?.trace_id ?? extractTraceIdFromToolResult(result?.content));

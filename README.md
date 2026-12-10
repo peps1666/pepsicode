@@ -9,7 +9,7 @@
 
 **PepsiCode 是本地编程代理。** 在终端、桌面或 QQ 私聊中描述任务，它可以在项目里读代码、改文件、运行检查，并根据失败输出继续修复。
 
-[![Version](https://img.shields.io/badge/version-2.0.7-orange.svg)](docs/development/release-candidate.md)
+[![Version](https://img.shields.io/badge/version-2.1.0-orange.svg)](docs/development/release-candidate.md)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)

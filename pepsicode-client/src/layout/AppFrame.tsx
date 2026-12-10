@@ -4,7 +4,7 @@ import styles from "./AppFrame.module.css";
 interface AppFrameProps {
   sidebar: ReactNode;
   center: (controls: FrameControls) => ReactNode;
-  details: (open: boolean, closeOverlay: () => void) => ReactNode;
+  details: (open: boolean, closeOverlay: () => void, closeDetails: () => void) => ReactNode;
 }
 
 export interface FrameControls {
@@ -117,7 +117,7 @@ export default function AppFrame({ sidebar, center, details }: AppFrameProps) {
         <div className={styles.dragHandle} onMouseDown={handleMouseDown("details")} />
       )}
       <aside id="session-details" aria-label="会话详情" aria-hidden={detailsCollapsed} {...(detailsCollapsed ? { inert: "" } : {})} className={`${styles.details} ${narrow ? styles.overlayDetails : ""}`} style={detailsStyle}>
-        {details(!detailsCollapsed, () => { if (narrow) closeDetails(); })}
+        {details(!detailsCollapsed, () => { if (narrow) closeDetails(); }, closeDetails)}
       </aside>
     </div>
   );

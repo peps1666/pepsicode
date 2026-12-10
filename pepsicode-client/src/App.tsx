@@ -72,7 +72,7 @@ export default function App() {
             setActiveTab("agents");
             selectAgent(traceId);
           }} />}
-        details={(open, closeOverlay) => <DetailsPanel visible={open} activeTab={activeTab} onTabChange={setActiveTab}
+        details={(open, closeOverlay, closeDetails) => <DetailsPanel visible={open} activeTab={activeTab} onTabChange={setActiveTab} onClose={closeDetails}
           selectedTraceId={agentSelection?.sessionId === sessionId ? agentSelection?.traceId ?? null : null}
           onSelectTrace={selectAgent} onLocateCall={callId => {
             setCallSelection({ sessionId, callId });

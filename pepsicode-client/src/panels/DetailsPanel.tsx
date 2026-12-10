@@ -16,12 +16,13 @@ const TABS: Array<{ id: DetailsTab; label: string }> = [
   { id: "hooks", label: "Hooks" },
 ];
 
-export default function DetailsPanel({ activeTab, onTabChange, selectedTraceId, onSelectTrace, onLocateCall, visible = true }: {
+export default function DetailsPanel({ activeTab, onTabChange, selectedTraceId, onSelectTrace, onLocateCall, onClose, visible = true }: {
   activeTab?: DetailsTab;
   onTabChange?: (tab: DetailsTab) => void;
   selectedTraceId?: string | null;
   onSelectTrace?: (traceId: string | null) => void;
   onLocateCall?: (callId: string) => void;
+  onClose?: () => void;
   visible?: boolean;
 }) {
   const [tab, setTab] = useState<DetailsTab>("cost");
@@ -34,19 +35,23 @@ export default function DetailsPanel({ activeTab, onTabChange, selectedTraceId, 
 
   return (
     <div className={styles.container}>
-      <div className={styles.tabBar} aria-label="会话详情">
-        {TABS.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            aria-pressed={currentTab === tab.id}
-            className={`${styles.tab} ${currentTab === tab.id ? styles.active : ""}`}
-            onClick={() => (onTabChange ?? setTab)(tab.id)}
-          >
-            {tab.label}
-            {tab.id === "agents" && activeCount > 0 && <span className={styles.count} aria-label={`${activeCount} 个执行中`}>{activeCount}</span>}
-          </button>
-        ))}
+      <div className={styles.tabBar}>
+        <div className={styles.tabs} role="group" aria-label="会话详情">
+          {TABS.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              aria-pressed={currentTab === tab.id}
+              className={`${styles.tab} ${currentTab === tab.id ? styles.active : ""}`}
+              onClick={() => (onTabChange ?? setTab)(tab.id)}
+            >
+              {tab.label}
+              {tab.id === "agents" && activeCount > 0 && <span className={styles.count} aria-label={`${activeCount} 个执行中`}>{activeCount}</span>}
+            </button>
+          ))}
+        </div>
+        {onClose && <button type="button" className={styles.close} aria-label="收起详情侧边栏"
+          title="收起详情侧边栏" onClick={onClose}>×</button>}
       </div>
       <div className={styles.content}>
         {currentTab === "agents" && visible && <SubagentsPanel key={sessionId} selectedTraceId={selectedTraceId === undefined ? traceId : selectedTraceId}

@@ -1,4 +1,8 @@
 .activity { min-width: 0; border-radius: 8px; }
+.subagent {
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-inline-start: 2px solid var(--dsw-alias-border-l3);
+}
 .activityHeader {
   display: flex;
   align-items: center;
@@ -47,10 +51,16 @@
   padding: 2px 7px;
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: 6px;
+  background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-secondary);
   font-size: 11px;
 }
-.inspect:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.inspect:hover {
+  border-color: var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+.inspect:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; }
 .failed .status, .failed .status > span { color: var(--dsw-alias-state-error-primary); }
 .chevron { width: 13px; height: 13px; flex-shrink: 0; color: var(--dsw-alias-label-tertiary); transition: transform .15s ease; }
 .activity[open] > summary .chevron { transform: rotate(90deg); }
