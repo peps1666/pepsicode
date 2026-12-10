@@ -11,8 +11,28 @@ import styles from "./SubagentsPanel.module.css";
 const NO_AGENTS: AgentStatus[] = [];
 const tokenFormat = new Intl.NumberFormat("zh-CN");
 
+const GROUPS = [
+  { id: "waiting", label: "等你确认" },
+  { id: "running", label: "正在跑" },
+  { id: "attention", label: "异常与中断" },
+  { id: "completed", label: "已完成" },
+] as const;
+
+type AgentGroup = (typeof GROUPS)[number]["id"];
+
+function groupFor(agent: AgentStatus): AgentGroup {
+  if (["failed", "reported_failed", "reported_blocked", "blocked", "timed_out", "cancelled",
+    "reported_dropped", "budget_exhausted", "recovery_pending", "stale_result", "unknown"].includes(agent.stage)) {
+    return "attention";
+  }
+  if (isAgentActive(agent) && (agent.stage === "waiting_approval" || agent.stage === "waiting_user"
+    || agent.questions.some(question => question.actionable))) return "waiting";
+  if (["completed", "verified", "pending_verification"].includes(agent.stage)) return "completed";
+  return isAgentActive(agent) ? "running" : "attention";
+}
+
 function Status({ agent }: { agent: AgentStatus }) {
-  return <span className={`${styles.status} ${isAgentActive(agent) ? styles.active : ""}`}>
+  return <span className={`${styles.status} ${styles[groupFor(agent)]}`}>
     <span className={styles.dot} aria-hidden="true" />{formatAgentStage(agent)}
   </span>;
 }
@@ -31,9 +51,10 @@ function SubagentList({ live, pages, onLoadPage, onResetPages, onSelectTrace }: 
   for (const page of pages) {
     for (const agent of page.records) if (!records.has(agent.trace_id)) records.set(agent.trace_id, agent);
   }
-  const agents = [...records.values()].sort((a, b) => Number(isAgentActive(b)) - Number(isAgentActive(a)));
-  const activeCount = live?.active_count ?? agents.filter(isAgentActive).length;
-  const now = useAgentClock(activeCount > 0);
+  const agents = [...records.values()];
+  const groups: Record<AgentGroup, AgentStatus[]> = { waiting: [], running: [], attention: [], completed: [] };
+  for (const agent of agents) groups[groupFor(agent)].push(agent);
+  const activeCount = live?.active_count ?? groups.waiting.length + groups.running.length;
   const lastPage = pages.at(-1);
   const nextOffset = lastPage ? lastPage.next_offset : live?.next_offset ?? null;
 
@@ -59,21 +80,27 @@ function SubagentList({ live, pages, onLoadPage, onResetPages, onSelectTrace }: 
     {live?.persistence_error && <p role="alert" className={styles.error}>追踪状态保存失败：{live.persistence_error}</p>}
     {error && <p role="alert" className={styles.error}>{error}</p>}
     {agents.length === 0 && <p className={styles.muted}>当前会话还没有子 Agent 执行记录。</p>}
-    {agents.map(agent => {
-      const activity = agent.activities.at(-1);
-      const question = agent.questions.find(item => item.actionable);
-      const report = agent.report?.summary || agent.result_summary;
-      const task = summarizeAgentAssignment(agent.task);
-      return <button type="button" key={agent.trace_id} className={styles.card} onClick={() => onSelectTrace(agent.trace_id)}>
-        <span className={styles.cardHeading}><strong>{agent.name}</strong><Status agent={agent} /></span>
-        <span className={styles.muted}>{agent.agent_type && `${agent.agent_type} · `}{formatAgentElapsed(agent, now)}</span>
-        {task && <span className={styles.clamp}>{task}</span>}
-        {activity && <span className={styles.clamp} title={activity.summary}>当前 · {activity.summary}</span>}
-        <span className={styles.muted}>{agent.tool_call_count ?? 0} 工具 · {tokenFormat.format((agent.input_tokens ?? 0) + (agent.output_tokens ?? 0))} Token</span>
-        {question && <span className={styles.question}>待回复 · {question.question}</span>}
-        {report && <span className={styles.clamp}>最近报告 · {report}</span>}
-      </button>;
-    })}
+    {GROUPS.map(({ id, label }) => groups[id].length > 0 && <section
+      key={id} className={styles.group} aria-label={label}>
+      <h3 className={styles.groupHeading}>{label}<span>{groups[id].length}</span></h3>
+      {groups[id].map(agent => {
+        const activity = agent.activities.at(-1);
+        const question = agent.questions.find(item => item.actionable);
+        const report = agent.report?.summary || agent.result_summary;
+        const task = summarizeAgentAssignment(agent.task);
+        const preview = id === "waiting"
+          ? question?.question || activity?.summary || task
+          : id === "attention" ? agent.end_reason || report || task
+          : id === "completed" ? report || task
+          : activity?.summary || task;
+        return <button type="button" key={agent.trace_id}
+          className={`${styles.card} ${id === "waiting" ? styles.waitingCard : ""}`}
+          onClick={() => onSelectTrace(agent.trace_id)}>
+          <span className={styles.cardHeading}><strong>{agent.name}</strong><Status agent={agent} /></span>
+          {preview && <span className={styles.clamp} title={preview}>{preview}</span>}
+        </button>;
+      })}
+    </section>)}
     {(pages.length > 0 || nextOffset !== null) && <div className={styles.actions}>
       {nextOffset !== null && <button type="button" disabled={paging} onClick={() => void loadEarlier()}>加载更早的执行</button>}
       {pages.length > 0 && <button type="button" disabled={paging} onClick={onResetPages}>回到最新</button>}
@@ -173,6 +200,19 @@ function SubagentDetails({ traceId, live, onBack, onLocateCall }: {
         <div className={styles.cardHeading}><h2>{agent.name}</h2><Status agent={agent} /></div>
         <small className={styles.muted} title={agent.trace_id}>{agent.agent_type && `${agent.agent_type} · `}{agent.trace_id.slice(0, 8)}</small>
       </header>
+      {groupFor(agent) === "waiting" && agent.stage === "waiting_approval" && <p className={styles.question}>
+        此执行正在等待审批，请在主对话中处理。
+      </p>}
+      {agent.questions.some(question => question.actionable) && <section className={styles.section}>
+        <h3>待回复问题</h3>
+        {agent.questions.filter(question => question.actionable).map(question => <div key={question.id} className={styles.question}>
+          <p>{question.question}</p>
+          {canRun && (!running || agent.can_reply_running) && <form className={styles.reply} onSubmit={event => reply(event, question.id)}>
+            <input name="reply" aria-label="回复子 Agent" required disabled={busyAction !== null} />
+            <button type="submit" disabled={busyAction !== null}>回复</button>
+          </form>}
+        </div>)}
+      </section>}
       <dl className={styles.metrics}>
         <div><dt>耗时</dt><dd>{formatAgentElapsed(agent, now)}</dd></div>
         <div><dt>工具调用</dt><dd>{agent.tool_call_count ?? 0}</dd></div>
@@ -190,16 +230,6 @@ function SubagentDetails({ traceId, live, onBack, onLocateCall }: {
           <small>{activity.kind === "approval" ? "审批" : activity.kind === "model" ? "模型" : activity.tool ?? activity.kind}</small>
           <p>{activity.summary}</p>
           {activity.input_preview && <pre>{activity.input_preview}</pre>}
-        </div>)}
-      </section>}
-      {agent.questions.some(question => question.actionable) && <section className={styles.section}>
-        <h3>待回复问题</h3>
-        {agent.questions.filter(question => question.actionable).map(question => <div key={question.id} className={styles.question}>
-          <p>{question.question}</p>
-          {canRun && (!running || agent.can_reply_running) && <form className={styles.reply} onSubmit={event => reply(event, question.id)}>
-            <input name="reply" aria-label="回复子 Agent" required disabled={busyAction !== null} />
-            <button type="submit" disabled={busyAction !== null}>回复</button>
-          </form>}
         </div>)}
       </section>}
       {agent.task && <section className={styles.section}>

@@ -123,10 +123,11 @@ test("inspector loads complete details and refreshes them after live changes", a
   try {
     act(() => { renderer = create(React.createElement(SubagentsPanel, props)); });
     assert.match(renderer.root.findAllByType("small")[0].children.join(""), /1 执行中/);
-    assert.match(renderText(renderer), /1,290/);
+    assert.doesNotMatch(renderText(renderer), /1,290/);
     await act(async () => renderer.root.findByType("button").props.onClick());
     assert.deepEqual(fetched, [[0, "trace-alpha"]]);
     assert.match(renderText(renderer), /当前实时活动/);
+    assert.match(renderText(renderer), /1,234/);
     assert.match(renderText(renderer), /full preview/);
     assert.match(renderText(renderer), /最近工具调用/);
     assert.match(renderText(renderer), /Found DetailsPanel.tsx/);
@@ -143,6 +144,46 @@ test("inspector loads complete details and refreshes them after live changes", a
   } finally {
     if (renderer) act(() => renderer.unmount());
     useSessionStore.setState(stateBefore);
+  }
+});
+
+test("inspector groups attention first, keeps failures distinct, and moves live records", () => {
+  const before = useSessionStore.getState();
+  let renderer;
+  const selected = [];
+  const record = (name, stage, patch = {}) => ({ ...agent, trace_id: name, name, stage, ...patch });
+  const done = record("Done", "completed", { ended_at: 10, historical: true });
+  const failed = record("Failed", "failed", { ended_at: 10, end_reason: "工具失败" });
+  const waiting = record("Waiting", "waiting_approval");
+  const running = record("Running", "running");
+  const question = record("Question", "running", {
+    questions: [{ id: "q", actionable: true, question: "是否继续？" }],
+  });
+  const old = record("Stale", "recovery_pending", {
+    questions: [{ id: "old", actionable: true, question: "历史问题" }],
+  });
+  useSessionStore.setState({ sessionId: "session-a", agents: snapshot(1, [done, failed, running, waiting, question, old]) });
+  try {
+    act(() => { renderer = create(React.createElement(SubagentsPanel, {
+      selectedTraceId: null, onSelectTrace: id => selected.push(id),
+    })); });
+    const groups = () => renderer.root.findAllByType("section").slice(1);
+    assert.deepEqual(groups().map(section => section.props["aria-label"]),
+      ["等你确认", "正在跑", "异常与中断", "已完成"]);
+    assert.equal(groups()[0].findAllByType("button").length, 2);
+    assert.equal(groups()[2].findAllByType("button").length, 2);
+    assert.match(renderText(renderer), /是否继续？/);
+    assert.match(renderText(renderer), /工具失败/);
+    assert.doesNotMatch(renderText(renderer), /历史问题/);
+    act(() => groups()[0].findAllByType("button")[0].props.onClick());
+    assert.deepEqual(selected, ["Waiting"]);
+    act(() => useSessionStore.setState({ agents: snapshot(2, [done, failed, running,
+      { ...waiting, stage: "running" }, { ...question, questions: [] }]) }));
+    assert.deepEqual(groups().map(section => section.props["aria-label"]), ["正在跑", "异常与中断", "已完成"]);
+    assert.equal(groups()[0].findAllByType("button").length, 3);
+  } finally {
+    if (renderer) act(() => renderer.unmount());
+    useSessionStore.setState(before);
   }
 });
 
