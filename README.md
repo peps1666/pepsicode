@@ -5,8 +5,6 @@
   <img src="assets/logo.gif" width="560" height="178" alt="pepsicode：荧光绿 P>_ 标识与闪烁光标">
 </picture>
 
-# pepsicode
-
 **PepsiCode 是本地编程代理。** 在终端、桌面或 QQ 私聊中描述任务，它可以在项目里读代码、改文件、运行检查，并根据失败输出继续修复。
 
 [![Version](https://img.shields.io/badge/version-2.1.0-orange.svg)](docs/development/release-candidate.md)
