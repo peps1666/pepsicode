@@ -73,7 +73,7 @@ export default function SessionList() {
   return (
     <div className={styles.container}>
       <div className={styles.header}>
-        <span className={styles.brand}><BrandLogo size={27} /><span>pepsicode</span></span>
+        <span className={styles.brand}><BrandLogo size={26} /><span>pepsicode</span></span>
         <span className={styles.localBadge}>本地</span>
       </div>
       <button type="button" className={styles.newBtn} onClick={() => handleNew()} disabled={busy}>
@@ -128,7 +128,7 @@ export default function SessionList() {
         {!projects.length && <div className={styles.empty}>添加一个项目，开始新的对话。</div>}
       </div>
       <div className={styles.footer}>
-        <span className={styles.avatar}><BrandLogo size={24} /></span>
+        <span className={styles.avatar}><BrandLogo size={28} /></span>
         <span>本地工作空间<small title={cwd}>{cwd ? shortenPath(cwd) : "选择一个项目开始"}</small></span>
         <span className={styles.statusDot} title="已连接本地服务" />
       </div>

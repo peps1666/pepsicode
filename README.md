@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/logo.png">
-  <img src="assets/logo.gif" width="560" height="178" alt="pepsicode：荧光绿像素终端、浮动气泡与闪烁光标">
+  <img src="assets/logo.gif" width="560" height="178" alt="pepsicode：荧光绿 P>_ 标识与闪烁光标">
 </picture>
 
 # pepsicode
@@ -25,12 +25,12 @@
 <table>
   <tr>
     <td align="center" valign="top">
-      <a href="assets/tui.png"><img src="assets/tui.png" width="458" height="240" alt="pepsicode 终端界面"></a>
+      <a href="assets/tui.png"><img src="assets/tui.png" width="450" height="240" alt="pepsicode 终端界面"></a>
       <br>
       <sub><b>终端 TUI</b></sub>
     </td>
     <td align="center" valign="top">
-      <a href="assets/desktop-client.png"><img src="assets/desktop-client.png" width="386" height="240" alt="pepsicode 桌面客户端"></a>
+      <a href="assets/desktop-client.png"><img src="assets/desktop-client.png" width="374" height="240" alt="pepsicode 桌面客户端"></a>
       <br>
       <sub><b>桌面客户端</b></sub>
     </td>

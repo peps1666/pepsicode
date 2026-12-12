@@ -1,102 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="280" viewBox="0 0 880 280" role="img" aria-labelledby="logo-title">
-<title id="logo-title">PepsiCode pixel terminal</title>
+<title id="logo-title">PepsiCode</title>
 <style>
-.bubble { animation: fizz 3.2s ease-in-out infinite; }
-.b1 { animation-delay: -.4s; } .b2 { animation-delay: -.8s; }
-.cursor { animation: blink 1.6s steps(1) infinite; }
-@keyframes fizz { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-.65px); } }
-@keyframes blink { 0%,75% { opacity: 1; } 76%,100% { opacity: 0; } }
-@media (prefers-reduced-motion: reduce) { .bubble,.cursor { animation: none; } }
+.cursor { animation: blink 1.4s ease-in-out infinite; }
+.chevron { animation: nudge 2.8s ease-in-out infinite; }
+@keyframes blink { 0%,45%,100% { opacity: 1; } 55%,85% { opacity: 0.08; } }
+@keyframes nudge { 0%,18%,42%,100% { transform: translateX(0); } 28% { transform: translateX(3px); } }
+@media (prefers-reduced-motion: reduce) { .cursor, .chevron { animation: none; } }
 </style>
-<rect width="880" height="280" rx="24" fill="#12141A"/><g transform="translate(100 30) scale(12)"><g shape-rendering="crispEdges">
-<rect x="2" y="5" width="1" height="1" fill="#C8F560"/>
-<rect x="3" y="5" width="1" height="1" fill="#C8F560"/>
-<rect x="4" y="5" width="1" height="1" fill="#C8F560"/>
-<rect x="5" y="5" width="1" height="1" fill="#C8F560"/>
-<rect x="6" y="5" width="1" height="1" fill="#C8F560"/>
-<rect x="7" y="5" width="1" height="1" fill="#C8F560"/>
-<rect x="8" y="5" width="1" height="1" fill="#C8F560"/>
-<rect x="9" y="5" width="1" height="1" fill="#C8F560"/>
-<rect x="10" y="5" width="1" height="1" fill="#C8F560"/>
-<rect x="11" y="5" width="1" height="1" fill="#C8F560"/>
-<rect x="1" y="6" width="1" height="1" fill="#C8F560"/>
-<rect x="2" y="6" width="1" height="1" fill="#C8F560"/>
-<rect x="3" y="6" width="1" height="1" fill="#C8F560"/>
-<rect x="4" y="6" width="1" height="1" fill="#C8F560"/>
-<rect x="5" y="6" width="1" height="1" fill="#C8F560"/>
-<rect x="6" y="6" width="1" height="1" fill="#C8F560"/>
-<rect x="7" y="6" width="1" height="1" fill="#C8F560"/>
-<rect x="8" y="6" width="1" height="1" fill="#C8F560"/>
-<rect x="9" y="6" width="1" height="1" fill="#C8F560"/>
-<rect x="10" y="6" width="1" height="1" fill="#C8F560"/>
-<rect x="11" y="6" width="1" height="1" fill="#C8F560"/>
-<rect x="12" y="6" width="1" height="1" fill="#C8F560"/>
-<rect x="0" y="7" width="1" height="1" fill="#C8F560"/>
-<rect x="1" y="7" width="1" height="1" fill="#C8F560"/>
-<rect x="12" y="7" width="1" height="1" fill="#C8F560"/>
-<rect x="13" y="7" width="1" height="1" fill="#C8F560"/>
-<rect x="0" y="8" width="1" height="1" fill="#C8F560"/>
-<rect x="1" y="8" width="1" height="1" fill="#C8F560"/>
-<rect x="3" y="8" width="1" height="1" fill="#C8F560"/>
-<rect x="12" y="8" width="1" height="1" fill="#C8F560"/>
-<rect x="13" y="8" width="1" height="1" fill="#C8F560"/>
-<rect x="0" y="9" width="1" height="1" fill="#C8F560"/>
-<rect x="1" y="9" width="1" height="1" fill="#C8F560"/>
-<rect x="4" y="9" width="1" height="1" fill="#C8F560"/>
-<rect x="12" y="9" width="1" height="1" fill="#C8F560"/>
-<rect x="13" y="9" width="1" height="1" fill="#C8F560"/>
-<rect x="0" y="10" width="1" height="1" fill="#C8F560"/>
-<rect x="1" y="10" width="1" height="1" fill="#C8F560"/>
-<rect x="3" y="10" width="1" height="1" fill="#C8F560"/>
-<rect class="cursor" x="7" y="10" width="1" height="1" fill="#C8F560"/>
-<rect class="cursor" x="8" y="10" width="1" height="1" fill="#C8F560"/>
-<rect class="cursor" x="9" y="10" width="1" height="1" fill="#C8F560"/>
-<rect x="12" y="10" width="1" height="1" fill="#C8F560"/>
-<rect x="13" y="10" width="1" height="1" fill="#C8F560"/>
-<rect x="0" y="11" width="1" height="1" fill="#C8F560"/>
-<rect x="1" y="11" width="1" height="1" fill="#C8F560"/>
-<rect x="12" y="11" width="1" height="1" fill="#C8F560"/>
-<rect x="13" y="11" width="1" height="1" fill="#C8F560"/>
-<rect x="0" y="12" width="1" height="1" fill="#C8F560"/>
-<rect x="1" y="12" width="1" height="1" fill="#C8F560"/>
-<rect x="12" y="12" width="1" height="1" fill="#C8F560"/>
-<rect x="13" y="12" width="1" height="1" fill="#C8F560"/>
-<rect x="0" y="13" width="1" height="1" fill="#C8F560"/>
-<rect x="1" y="13" width="1" height="1" fill="#C8F560"/>
-<rect x="12" y="13" width="1" height="1" fill="#C8F560"/>
-<rect x="13" y="13" width="1" height="1" fill="#C8F560"/>
-<rect x="1" y="14" width="1" height="1" fill="#C8F560"/>
-<rect x="2" y="14" width="1" height="1" fill="#C8F560"/>
-<rect x="3" y="14" width="1" height="1" fill="#C8F560"/>
-<rect x="4" y="14" width="1" height="1" fill="#C8F560"/>
-<rect x="5" y="14" width="1" height="1" fill="#C8F560"/>
-<rect x="6" y="14" width="1" height="1" fill="#C8F560"/>
-<rect x="7" y="14" width="1" height="1" fill="#C8F560"/>
-<rect x="8" y="14" width="1" height="1" fill="#C8F560"/>
-<rect x="9" y="14" width="1" height="1" fill="#C8F560"/>
-<rect x="10" y="14" width="1" height="1" fill="#C8F560"/>
-<rect x="11" y="14" width="1" height="1" fill="#C8F560"/>
-<rect x="12" y="14" width="1" height="1" fill="#C8F560"/>
-<rect x="2" y="15" width="1" height="1" fill="#C8F560"/>
-<rect x="3" y="15" width="1" height="1" fill="#C8F560"/>
-<rect x="4" y="15" width="1" height="1" fill="#C8F560"/>
-<rect x="5" y="15" width="1" height="1" fill="#C8F560"/>
-<rect x="6" y="15" width="1" height="1" fill="#C8F560"/>
-<rect x="7" y="15" width="1" height="1" fill="#C8F560"/>
-<rect x="8" y="15" width="1" height="1" fill="#C8F560"/>
-<rect x="9" y="15" width="1" height="1" fill="#C8F560"/>
-<rect x="10" y="15" width="1" height="1" fill="#C8F560"/>
-<rect x="11" y="15" width="1" height="1" fill="#C8F560"/>
-<rect x="3" y="16" width="1" height="1" fill="#C8F560"/>
-<rect x="4" y="16" width="1" height="1" fill="#C8F560"/>
-<rect x="9" y="16" width="1" height="1" fill="#C8F560"/>
-<rect x="10" y="16" width="1" height="1" fill="#C8F560"/>
-<rect x="3" y="17" width="1" height="1" fill="#C8F560"/>
-<rect x="4" y="17" width="1" height="1" fill="#C8F560"/>
-<rect x="9" y="17" width="1" height="1" fill="#C8F560"/>
-<rect x="10" y="17" width="1" height="1" fill="#C8F560"/>
+<defs><filter id="badge-shadow" x="-15%" y="-10%" width="130%" height="135%"><feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#0D1616" flood-opacity="0.14"/></filter></defs>
+<rect width="880" height="280" fill="#FFFFFF"/>
+<rect x="114" y="68" width="144" height="144" rx="32" fill="#0D1616" filter="url(#badge-shadow)"/>
+<g transform="translate(146 95) scale(0.708)">
+<path d="M 5 0 L 71.5 0 A 45.5 45.5 0 0 1 71.5 91 L 34 91 L 34 122 A 5 5 0 0 1 29 127 L 5 127 A 5 5 0 0 1 0 122 L 0 5 A 5 5 0 0 1 5 0 Z" fill="#C2F865"/>
+<polygon class="chevron" points="44,15.5 74.5,45.5 44,75.5 32,63.5 50,45.5 32,27.5" fill="#0D1616"/>
+<rect class="cursor" x="50" y="106" width="62" height="21" rx="3.5" fill="#C2F865"/>
 </g>
-<circle class="bubble b0" cx="8.6" cy="1.4" r="0.42" fill="none" stroke="#C8F560" stroke-width=".28"/>
-<circle class="bubble b1" cx="10.5" cy="3.0" r="0.85" fill="none" stroke="#C8F560" stroke-width=".28"/>
-<circle class="bubble b2" cx="12.6" cy="1.1" r="0.6" fill="none" stroke="#C8F560" stroke-width=".28"/></g><text x="330" y="177" font-family="Consolas,DejaVu Sans Mono,monospace" font-weight="700" font-size="66" fill="#F4F6F8">pepsi<tspan fill="#C8F560">code</tspan></text>
+<text x="294" y="168" font-family="'Plus Jakarta Sans','Century Gothic','Segoe UI','DejaVu Sans',sans-serif" font-weight="700" font-size="90" letter-spacing="-1.5" fill="#111316">pepsicode</text>
 </svg>

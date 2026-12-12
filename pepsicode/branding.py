@@ -1,52 +1,47 @@
-"""Pixel geometry traced from the supplied PepsiCode identity.
+"""Geometry and palette traced from the supplied PepsiCode identity.
 
 Shared by the terminal mark and the optional asset export script. No image
-libraries are required at runtime. Each cell is one square logo pixel.
+libraries are required at runtime. Each cell in ``PIXELS`` is one square pixel
+from the ``01 TERMINAL`` mark.
 """
 
-INK = "#12141A"
-LIME = "#C8F560"
-PAPER = "#F4F6F8"
+INK = "#0D1616"
+INK_TEXT = "#111316"
+LIME = "#C2F865"
+PAPER = "#FFFFFF"
+
+# Exact 16x16 pixel mark traced from the ``01 TERMINAL`` panel of
+# ``assets/brand-reference.png``; ``_`` marks the blinking prompt underscore.
 PIXELS = (
-    "              ",
-    "              ",
-    "              ",
-    "              ",
-    "              ",
-    "  ##########  ",
-    " ############ ",
-    "##          ##",
-    "## #        ##",
-    "##  #       ##",
-    "## #   ___  ##",
-    "##          ##",
-    "##          ##",
-    "##          ##",
-    " ############ ",
-    "  ##########  ",
-    "   ##    ##   ",
-    "   ##    ##   ",
+    "############    ",
+    "##############  ",
+    "####  ######### ",
+    "###    #########",
+    "####    ########",
+    "#####    #######",
+    "#####    #######",
+    "####    ########",
+    "###    #########",
+    "####  ######### ",
+    "##############  ",
+    "############    ",
+    "#####           ",
+    "#####           ",
+    "#####  ________ ",
+    "#####  ________ ",
 )
-BUBBLES = ((8.6, 1.4, 0.42), (10.5, 3.0, 0.85), (12.6, 1.1, 0.60))
 
 
 def terminal_mark() -> list[str]:
-    """Small terminal variant: ten columns and five rows including bubbles."""
-    # Hand-fit the prompt and feet at terminal resolution rather than dropping
-    # source pixels, which would erase the one-pixel details during scaling.
+    """Terminal half-block mark: seven columns and three rows (matching wordmark height)."""
     pixels = (
-        " ######## ",
-        "#        #",
-        "#  #     #",
-        "#   # _  #",
-        "#  #     #",
-        "#        #",
-        " ######## ",
-        "  ##  ##  ",
+        "#####  ",
+        "## ####",
+        "### ###",
+        "## ### ",
+        "##     ",
+        "## ____",
     )
     grid = [[cell != " " for cell in row] for row in pixels]
     blocks = {(False, False): " ", (True, False): "▀", (False, True): "▄", (True, True): "█"}
-    return [
-        "     ° o °",
-        *("".join(blocks[top, bottom] for top, bottom in zip(grid[y], grid[y + 1])) for y in range(0, len(grid), 2)),
-    ]
+    return ["".join(blocks[top, bottom] for top, bottom in zip(grid[y], grid[y + 1])) for y in range(0, len(grid), 2)]

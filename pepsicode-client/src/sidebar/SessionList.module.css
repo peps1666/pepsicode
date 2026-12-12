@@ -17,13 +17,12 @@
 }
 
 .brand {
-  font-family: Consolas, "DejaVu Sans Mono", monospace;
   display: flex;
   align-items: center;
   gap: 9px;
   font-size: 17px;
-  font-weight: 650;
-  letter-spacing: 0;
+  font-weight: 700;
+  letter-spacing: -.4px;
 }
 
 .localBadge {
@@ -264,11 +263,10 @@
   display: grid;
   place-items: center;
   flex-shrink: 0;
-  width: 30px;
-  height: 30px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 9px;
-  background: #fff;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  overflow: hidden;
 }
 
 .statusDot {
