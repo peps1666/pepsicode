@@ -10,7 +10,6 @@ from itertools import groupby
 from pathlib import Path
 
 from pepsicode.agents.status import SUBAGENT_TOOLS, extract_trace_id, is_agent_active
-from pepsicode.branding import terminal_mark
 from pepsicode.core.session import SessionMetadata
 from pepsicode.llm.assistant_text import parse_assistant_text
 from pepsicode.llm.model_settings import model_display_name
@@ -153,20 +152,17 @@ _HOME_WORDMARK: tuple[tuple[str, str], ...] = (
 def _render_home_brand(
     cols: int, rows: int, model: str = "", effort: str = "", folder: str = "", cwd: str = ""
 ) -> list[str]:
-    """Render the PepsiCode logo mark and ASCII wordmark hero above session metadata."""
+    """Render the PepsiCode ASCII wordmark hero above session metadata."""
     if rows >= 16 and cols >= 54:
         dir_text = (
             _style_path(cwd, max(12, cols - 10), leaf_color=CYAN)
             if cwd
             else (f"{CYAN}{folder}{RESET}" if folder else "")
         )
-        wordmark_lines = [
+        hero = [
             f"{BRIGHT_WHITE}{BOLD}{left}{RESET}  {BRAND_LIME}{BOLD}{right}{RESET}" for left, right in _HOME_WORDMARK
         ]
-        subtitle = f"{SUBTLE}{DISPLAY_VERSION} · 本地终端编程代理{RESET}"
-        mark = terminal_mark()
-        hero = [f"{BRAND_LIME}{left}{RESET}   {right}" for left, right in zip(mark, wordmark_lines)]
-        hero.append(subtitle)
+        hero.append(f"{SUBTLE}{DISPLAY_VERSION} · 本地终端编程代理{RESET}")
         hero.append("")
         hero.append(
             (f"{TEXT_FAINT}模型{RESET}  {TEXT}{model}{RESET}" + (f"  {SUBTLE}· {effort}{RESET}" if effort else ""))

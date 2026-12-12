@@ -110,7 +110,7 @@ def test_home_hero_is_side_by_side_and_composer_animates_spinner(monkeypatch, ca
     app._render_home_screen(args, state, 100, 26)
     home_plain = strip_ansi("\n".join(state.frame_renderer._content))
     for mark_row in app.terminal_mark():
-        assert mark_row.rstrip() in home_plain
+        assert mark_row.rstrip() not in home_plain
     assert "█▀▀█ █▀▀ █▀▀█ █▀▀ ▀█▀  █▀▀ █▀▀█ █▀▀▄ █▀▀" in home_plain
     assert "█▄▄█ █▀▀ █▄▄█ ▀▀█  █   █   █  █ █  █ █▀▀" in home_plain
     assert "▀    ▀▀▀ ▀    ▀▀▀ ▀▀▀  ▀▀▀ ▀▀▀▀ ▀▀▀  ▀▀▀" in home_plain
