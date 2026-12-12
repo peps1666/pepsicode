@@ -87,7 +87,7 @@ jobs:
             ${{ steps.release.outputs.archive }}
             ${{ steps.release.outputs.archive }}.sha256
           if-no-files-found: error
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
