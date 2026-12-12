@@ -109,7 +109,10 @@ def test_home_hero_is_side_by_side_and_composer_animates_spinner(monkeypatch, ca
     state = app.ScreenState()
     app._render_home_screen(args, state, 100, 26)
     home_plain = strip_ansi("\n".join(state.frame_renderer._content))
-    assert "pepsicode" in home_plain
+    assert "█▀▀█ █▀▀ █▀▀█ █▀▀ ▀█▀  █▀▀ █▀▀█ █▀▀▄ █▀▀" in home_plain
+    assert "█▄▄█ █▀▀ █▄▄█ ▀▀█  █   █   █  █ █  █ █▀▀" in home_plain
+    assert "▀    ▀▀▀ ▀    ▀▀▀ ▀▀▀  ▀▀▀ ▀▀▀▀ ▀▀▀  ▀▀▀" in home_plain
+    assert "° o °" not in home_plain
     assert "模型" in home_plain and "deepseek-v4-pro" in home_plain
     assert "目录" in home_plain and "pepsicode" in home_plain
     assert "╭" in home_plain and "╰" in home_plain

@@ -10,7 +10,6 @@ from itertools import groupby
 from pathlib import Path
 
 from pepsicode.agents.status import SUBAGENT_TOOLS, extract_trace_id, is_agent_active
-from pepsicode.branding import terminal_mark
 from pepsicode.core.session import SessionMetadata
 from pepsicode.llm.assistant_text import parse_assistant_text
 from pepsicode.llm.model_settings import model_display_name
@@ -143,35 +142,35 @@ def _style_path(raw_path: str, max_width: int, leaf_color: str = TEXT) -> str:
     return f"{leaf_color}{display_path}{RESET}"
 
 
+_HOME_WORDMARK: tuple[tuple[str, str], ...] = (
+    ("█▀▀█ █▀▀ █▀▀█ █▀▀ ▀█▀", "█▀▀ █▀▀█ █▀▀▄ █▀▀"),
+    ("█▄▄█ █▀▀ █▄▄█ ▀▀█  █ ", "█   █  █ █  █ █▀▀"),
+    ("▀    ▀▀▀ ▀    ▀▀▀ ▀▀▀", "▀▀▀ ▀▀▀▀ ▀▀▀  ▀▀▀"),
+)
+
+
 def _render_home_brand(
     cols: int, rows: int, model: str = "", effort: str = "", folder: str = "", cwd: str = ""
 ) -> list[str]:
-    """Render a side-by-side PepsiCode hero aligned with the pixel terminal identity."""
+    """Render the PepsiCode ASCII wordmark hero above session metadata."""
     if rows >= 16 and cols >= 54:
-        mark = terminal_mark()
         dir_text = (
-            _style_path(cwd, max(12, cols - 20), leaf_color=CYAN)
+            _style_path(cwd, max(12, cols - 10), leaf_color=CYAN)
             if cwd
             else (f"{CYAN}{folder}{RESET}" if folder else "")
         )
-        right: list[str] = [
-            f"{BRIGHT_WHITE}{BOLD}pepsi{BRAND_LIME}code{RESET}  {SUBTLE}{DISPLAY_VERSION}{RESET}",
-            f"{SUBTLE}本地终端编程代理{RESET}",
-            "",
+        hero = [
+            f"{BRIGHT_WHITE}{BOLD}{left}{RESET}  {BRAND_LIME}{BOLD}{right}{RESET}" for left, right in _HOME_WORDMARK
+        ]
+        hero.append(f"{SUBTLE}{DISPLAY_VERSION} · 本地终端编程代理{RESET}")
+        hero.append("")
+        hero.append(
             (f"{TEXT_FAINT}模型{RESET}  {TEXT}{model}{RESET}" + (f"  {SUBTLE}· {effort}{RESET}" if effort else ""))
             if model
-            else f"{TEXT_FAINT}终端编程搭档{RESET}",
-            f"{TEXT_FAINT}目录{RESET}  {dir_text}" if dir_text else "",
-        ]
-        hero: list[str] = []
-        for idx, mark_row in enumerate(mark):
-            mark_color = BRAND_LIME_DIM if idx == 0 else BRAND_LIME
-            styled_mark = f"{mark_color}{mark_row}{RESET}"
-            right_line = right[idx] if idx < len(right) else ""
-            if right_line:
-                hero.append(f"{styled_mark}   {right_line}")
-            else:
-                hero.append(styled_mark)
+            else f"{TEXT_FAINT}终端编程搭档{RESET}"
+        )
+        if dir_text:
+            hero.append(f"{TEXT_FAINT}目录{RESET}  {dir_text}")
         return hero
 
     lines = [f"{BRIGHT_WHITE}{BOLD}pepsi{BRAND_LIME}code{RESET}  {SUBTLE}{DISPLAY_VERSION}{RESET}"]
