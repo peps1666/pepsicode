@@ -1,9 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="assets/logo.png">
-  <img src="assets/logo.gif" width="560" height="178" alt="pepsicode：荧光绿 P>_ 标识与闪烁光标">
-</picture>
+<img src="assets/logo.svg" width="560" height="150" alt="pepsicode：荧光绿 P>_ 标识">
 
 **PepsiCode 是本地编程代理。** 在终端、桌面或 QQ 私聊中描述任务，它可以在项目里读代码、改文件、运行检查，并根据失败输出继续修复。
 

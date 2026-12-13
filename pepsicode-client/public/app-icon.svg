@@ -1,10 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="logo-title">
 <title id="logo-title">PepsiCode</title>
-
-<rect width="512" height="512" rx="112" fill="#0D1616"/>
-<g transform="translate(114 96) scale(2.52)">
-<path d="M 5 0 L 71.5 0 A 45.5 45.5 0 0 1 71.5 91 L 34 91 L 34 122 A 5 5 0 0 1 29 127 L 5 127 A 5 5 0 0 1 0 122 L 0 5 A 5 5 0 0 1 5 0 Z" fill="#C2F865"/>
-<polygon points="44,15.5 74.5,45.5 44,75.5 32,63.5 50,45.5 32,27.5" fill="#0D1616"/>
-<rect x="50" y="106" width="62" height="21" rx="3.5" fill="#C2F865"/>
+<rect width="512" height="512" rx="116" fill="#12161A"/>
+<g transform="translate(108.94 93.46) scale(2.58)">
+<path d="M 5.5 0 L 69 0 A 45 45 0 0 1 69 90 L 34 90 L 34 120.5 A 5.5 5.5 0 0 1 28.5 126 L 5.5 126 A 5.5 5.5 0 0 1 0 120.5 L 0 5.5 A 5.5 5.5 0 0 1 5.5 0 Z" fill="#B6F830"/>
+<polygon points="42,14 74,45 42,76 30,64 49,45 30,26" fill="#12161A"/>
+<rect x="50" y="107" width="62" height="19" rx="4.5" fill="#B6F830"/>
 </g>
 </svg>

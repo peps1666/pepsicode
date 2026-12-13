@@ -1,19 +1,53 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="280" viewBox="0 0 880 280" role="img" aria-labelledby="logo-title">
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="220" viewBox="0 0 820 220" role="img" aria-labelledby="logo-title">
 <title id="logo-title">PepsiCode</title>
 <style>
-.cursor { animation: blink 1.4s ease-in-out infinite; }
-.chevron { animation: nudge 2.8s ease-in-out infinite; }
-@keyframes blink { 0%,45%,100% { opacity: 1; } 55%,85% { opacity: 0.08; } }
-@keyframes nudge { 0%,18%,42%,100% { transform: translateX(0); } 28% { transform: translateX(3px); } }
-@media (prefers-reduced-motion: reduce) { .cursor, .chevron { animation: none; } }
+.wordmark { fill: #111316; }
+@media (prefers-color-scheme: dark) {
+  .wordmark { fill: #FFFFFF; }
+}
+
+.mark-p {
+  transform-box: fill-box;
+  transform-origin: 20% 100%;
+  animation: p-jump 4s cubic-bezier(0.25, 0.8, 0.3, 1) infinite;
+}
+.mark-chevron {
+  animation: chevron-push 4s ease-in-out infinite;
+}
+.mark-underscore {
+  transform-box: fill-box;
+  transform-origin: 50% 50%;
+  animation: underscore-bounce 4s ease-out infinite;
+}
+@keyframes p-jump {
+  0%, 100% { transform: translate(0, 0) scale(1, 1); }
+  4% { transform: translate(0, 2.5px) scale(1.04, 0.94); }
+  11% { transform: translate(0, -10px) scale(0.97, 1.03); }
+  18% { transform: translate(0, 1.5px) scale(1.02, 0.97); }
+  23% { transform: translate(0, 0) scale(1, 1); }
+}
+@keyframes chevron-push {
+  0%, 8%, 24%, 100% { transform: translateX(0); }
+  13% { transform: translateX(6px); }
+  20% { transform: translateX(-1px); }
+}
+@keyframes underscore-bounce {
+  0%, 17%, 26%, 100% { transform: translateY(0) scaleY(1); }
+  18% { transform: translateY(3.5px) scaleY(0.85); }
+  22% { transform: translateY(-2.5px) scaleY(1.05); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mark-p, .mark-chevron, .mark-underscore { animation: none; }
+}
 </style>
-<defs><filter id="badge-shadow" x="-15%" y="-10%" width="130%" height="135%"><feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#0D1616" flood-opacity="0.14"/></filter></defs>
-<rect width="880" height="280" fill="#FFFFFF"/>
-<rect x="114" y="68" width="144" height="144" rx="32" fill="#0D1616" filter="url(#badge-shadow)"/>
-<g transform="translate(146 95) scale(0.708)">
-<path d="M 5 0 L 71.5 0 A 45.5 45.5 0 0 1 71.5 91 L 34 91 L 34 122 A 5 5 0 0 1 29 127 L 5 127 A 5 5 0 0 1 0 122 L 0 5 A 5 5 0 0 1 5 0 Z" fill="#C2F865"/>
-<polygon class="chevron" points="44,15.5 74.5,45.5 44,75.5 32,63.5 50,45.5 32,27.5" fill="#0D1616"/>
-<rect class="cursor" x="50" y="106" width="62" height="21" rx="3.5" fill="#C2F865"/>
+<defs><filter id="badge-shadow" x="-15%" y="-10%" width="130%" height="135%"><feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#0A0D10" flood-opacity="0.22"/></filter></defs>
+<rect x="48" y="34" width="152" height="152" rx="34" fill="#12161A" stroke="#262C34" stroke-width="2" filter="url(#badge-shadow)"/>
+<g transform="translate(80.68 62.12) scale(0.76)">
+<g class="mark-p">
+  <path d="M 5.5 0 L 69 0 A 45 45 0 0 1 69 90 L 34 90 L 34 120.5 A 5.5 5.5 0 0 1 28.5 126 L 5.5 126 A 5.5 5.5 0 0 1 0 120.5 L 0 5.5 A 5.5 5.5 0 0 1 5.5 0 Z" fill="#B6F830"/>
+  <polygon class="mark-chevron" points="42,14 74,45 42,76 30,64 49,45 30,26" fill="#12161A"/>
 </g>
-<text x="294" y="168" font-family="'Plus Jakarta Sans','Century Gothic','Segoe UI','DejaVu Sans',sans-serif" font-weight="700" font-size="90" letter-spacing="-1.5" fill="#111316">pepsicode</text>
+<rect class="mark-underscore" x="50" y="107" width="62" height="19" rx="4.5" fill="#B6F830"/>
+</g>
+<text class="wordmark" x="236" y="143" font-family="'Inter','SF Pro Display','Plus Jakarta Sans','Segoe UI','Helvetica Neue',Arial,sans-serif" font-weight="800" font-size="104" letter-spacing="-4">pepsicode</text>
 </svg>

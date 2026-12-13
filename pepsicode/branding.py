@@ -1,13 +1,12 @@
-"""Geometry and palette traced from the supplied PepsiCode identity.
+"""Geometry and palette for the PepsiCode brand identity.
 
 Shared by the terminal mark and the optional asset export script. No image
-libraries are required at runtime. Each cell in ``PIXELS`` is one square pixel
-from the ``01 TERMINAL`` mark.
+libraries are required at runtime.
 """
 
-INK = "#0D1616"
+INK = "#12161A"
 INK_TEXT = "#111316"
-LIME = "#C2F865"
+LIME = "#B6F830"
 PAPER = "#FFFFFF"
 
 # Exact 16x16 pixel mark traced from the ``01 TERMINAL`` panel of
