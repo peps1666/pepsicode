@@ -130,6 +130,8 @@ class AcpApprovalBackend(ApprovalBackend):
     disconnects, timeouts, invalid responses, and cancellations never grant access.
     """
 
+    include_edit_diff_texts = True
+
     def __init__(
         self,
         transport: StdioJsonRpcTransport,
@@ -178,14 +180,31 @@ class AcpApprovalBackend(ApprovalBackend):
         tool_ctx = current_tool_context()
         tool_call_id = str(getattr(tool_ctx, "tool_use_id", "") or "").strip() or f"perm_{uuid.uuid4().hex[:12]}"
 
+        raw_metadata = {k: v for k, v in req.metadata.items() if k not in {"old_text", "new_text"}}
         tool_call_payload: dict[str, Any] = {
             "toolCallId": tool_call_id,
             "title": req.summary or f"Approve {req.kind.value}",
             "kind": _APPROVAL_KIND_TO_ACP_TOOL_KIND.get(req.kind, "other"),
             "status": "pending",
-            "rawInput": dict(req.metadata) if req.metadata else {"scope": req.scope, "details": list(req.details)},
+            "rawInput": raw_metadata if raw_metadata else {"scope": req.scope, "details": list(req.details)},
         }
-        if req.details:
+        target_path = req.metadata.get("target")
+        if isinstance(target_path, str) and target_path:
+            tool_call_payload["locations"] = [{"path": target_path}]
+        if (
+            req.kind == ApprovalKind.EDIT
+            and isinstance(target_path, str)
+            and isinstance(req.metadata.get("new_text"), str)
+        ):
+            tool_call_payload["content"] = [
+                {
+                    "type": "diff",
+                    "path": target_path,
+                    "oldText": req.metadata.get("old_text"),
+                    "newText": req.metadata["new_text"],
+                }
+            ]
+        elif req.details:
             tool_call_payload["content"] = [
                 {
                     "type": "content",

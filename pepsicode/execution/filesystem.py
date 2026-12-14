@@ -259,15 +259,21 @@ class FileSystemService:
         if original == content:
             return target
 
+        old_text: str | None = None
+        new_text: str | None = None
         try:
-            preview = build_unified_diff(str(target), (original or b"").decode("utf-8"), content.decode("utf-8"))
+            old_text = original.decode("utf-8") if original is not None else None
+            new_text = content.decode("utf-8")
+            preview = build_unified_diff(str(target), old_text or "", new_text)
         except UnicodeDecodeError:
+            old_text = None
+            new_text = None
             preview = (
                 f"Replace binary content: {len(original or b'')} -> {len(content)} bytes; SHA256 {version(content)}"
             )
         permission_mode = getattr(context.permissions, "mode", None)
         if context.permissions is not None:
-            outcome = context.permissions.check_edit(str(target), preview)
+            outcome = context.permissions.check_edit(str(target), preview, old_text=old_text, new_text=new_text)
             if outcome.is_denied or outcome.is_unavailable:
                 raise PermissionError(outcome.denial_message(scope=str(target)))
         with self._exclusive(target, context):
@@ -331,14 +337,20 @@ class FileSystemService:
 
         target = resolve()
         original = self.snapshot(context, target, intent="write", for_edit=True)
+        old_text: str | None = None
+        new_text: str | None = None
         try:
-            preview = f"Delete file\n{build_unified_diff(str(target), original.text, '')}"
+            old_text = original.text
+            new_text = ""
+            preview = f"Delete file\n{build_unified_diff(str(target), old_text, '')}"
         except UnicodeDecodeError:
+            old_text = None
+            new_text = None
             preview = f"Delete binary file: {len(original.content)} bytes; SHA256 {original.version}"
         permissions = context.permissions
         mode = getattr(permissions, "mode", None)
         if permissions:
-            outcome = permissions.check_edit(str(target), preview)
+            outcome = permissions.check_edit(str(target), preview, old_text=old_text, new_text=new_text)
             if not outcome.is_allowed:
                 raise PermissionError(outcome.denial_message(scope=str(target)))
         with self._exclusive(target, context):

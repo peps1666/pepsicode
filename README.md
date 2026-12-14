@@ -66,7 +66,7 @@ pepsicode
 
 ### 接入 IDE（ACP）
 
-PepsiCode 内置 **Agent Client Protocol（ACP v1）** `stdio` 服务端，可直接接入 **OpenIDEA**、**IntelliJ IDEA 2026.1+（AI Chat，含 PyCharm / WebStorm / GoLand 等 JetBrains IDE）**、**Zed** 等支持 ACP 的编辑器，支持流式正文与思考过程、工具状态更新、模式切换（`ask` / `auto` / `plan` / `full_access`）、取消中断及 IDE 原生权限审批：
+PepsiCode 内置 **Agent Client Protocol（ACP v1）** `stdio` 服务端，可直接接入 **OpenIDEA**、**IntelliJ IDEA 2026.1+（AI Chat，含 PyCharm / WebStorm / GoLand 等 JetBrains IDE）**、**Zed** 等支持 ACP 的编辑器，支持斜杠命令补全与执行（含 `/resume` 与项目自定义 Markdown 命令）、流式正文与思考过程、原生 Diff 卡片、Todo 实时计划面板、自动验证反馈、历史会话浏览与恢复（`session/list` + `session/load`）、模式/模型/思考强度下拉切换、IDE `mcpServers` 透传（stdio / Streamable HTTP）、图片输入、取消中断及 IDE 原生权限审批：
 
 ```json
 {
@@ -91,7 +91,7 @@ QQ 通道接受指定好友的文字私聊，可处理本地项目并在聊天�
 | 能力 | 说明 | 详情 |
 | --- | --- | --- |
 | 双前端 | 终端全屏 TUI + Electron 桌面客户端，共享代理内核与权限 | [桌面客户端](docs/guides/desktop.md) |
-| IDE 接入（ACP） | ACP v1 `stdio` 服务端（`pepsicode --acp`），可接入 OpenIDEA、IntelliJ IDEA 2026.1+、Zed 等 IDE，支持流式输出、模式切换与原生权限审批 | [IDE 接入（ACP）](docs/guides/getting-started.md#ide-接入acp) |
+| IDE 接入（ACP） | ACP v1 `stdio` 服务端（`pepsicode --acp`），可接入 OpenIDEA、IntelliJ IDEA 2026.1+、Zed 等 IDE，支持 `/` 命令、原生 Diff、计划面板、会话恢复、模型/思考档位切换、IDE MCP 与图片输入 | [IDE 接入（ACP）](docs/guides/getting-started.md#ide-接入acp) |
 | 代码理解与修改 | LSP 导航、跨文件重命名、diff 先行的编辑工具族、搜索与文件树 | [功能与工作流](docs/guides/features.md#代码理解与修改) |
 | 自动验证闭环 | 发现 tests / lint / build，失败回送模型修复，报告可追溯 | [质量闭环](docs/guides/features.md#质量闭环) |
 | 权限与 Plan | 按会话选择审批模式。需要先审方案时进入 Plan，只读调查并写入计划文件 | [权限与安全](docs/guides/permissions.md) |

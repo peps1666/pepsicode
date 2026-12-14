@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import queue
@@ -16,6 +17,7 @@ from typing import Any
 import pytest
 
 from pepsicode.acp.approval import AcpApprovalBackend, _parse_permission_response
+from pepsicode.acp.mcp_bridge import merge_client_mcp_runtime, parse_acp_mcp_servers
 from pepsicode.acp.server import ACP_PROTOCOL_VERSION, AcpServer
 from pepsicode.acp.transport import INVALID_PARAMS, METHOD_NOT_FOUND, PARSE_ERROR, StdioJsonRpcTransport
 from pepsicode.approval import ApprovalDecision, ApprovalKind, ApprovalRequest
@@ -93,20 +95,36 @@ class _ScriptedStreamModel:
 class _AcpHarness:
     """In-process ACP server harness connected to in-memory stdio queues."""
 
-    def __init__(self, cwd: Path, model: Any) -> None:
+    def __init__(
+        self,
+        cwd: Path,
+        model: Any,
+        *,
+        verified_runner: Any = None,
+        runtime_config: dict[str, Any] | None = None,
+        make_tools: Any = None,
+    ) -> None:
         self.reader = _QueueTextReader()
         self.writer = _QueueTextWriter()
-        factories = RuntimeFactories(
-            load_config=lambda _cwd: None,
-            refresh_catalog=lambda _runtime: None,
-            make_mock_model=lambda: model,
-        )
+        factory_kwargs: dict[str, Any] = {
+            "load_config": (lambda _cwd: dict(runtime_config)) if runtime_config is not None else (lambda _cwd: None),
+            "refresh_catalog": lambda _runtime: None,
+            "make_mock_model": lambda: model,
+            "make_model": lambda _runtime, _tools: model,
+        }
+        if make_tools is not None:
+            factory_kwargs["make_tools"] = make_tools
+        factories = RuntimeFactories(**factory_kwargs)
+        extra: dict[str, Any] = {}
+        if verified_runner is not None:
+            extra["verified_runner"] = verified_runner
         self.server = AcpServer(
             self.reader,  # type: ignore[arg-type]
             self.writer,  # type: ignore[arg-type]
             default_cwd=str(cwd),
             factories=factories,
             approval_timeout_seconds=10.0,
+            **extra,
         )
         self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self._thread.start()
@@ -161,6 +179,10 @@ def test_initialize_and_jsonrpc_error_handling(tmp_path: Path) -> None:
         result = resp["result"]
         assert result["protocolVersion"] == ACP_PROTOCOL_VERSION
         assert result["agentInfo"]["name"] == "pepsicode"
+        assert result["agentCapabilities"]["loadSession"] is True
+        assert result["agentCapabilities"]["sessionCapabilities"]["list"] == {}
+        assert result["agentCapabilities"]["mcpCapabilities"]["http"] is True
+        assert result["agentCapabilities"]["promptCapabilities"]["image"] is True
         assert result["agentCapabilities"]["promptCapabilities"]["embeddedContext"] is True
 
         # Unknown method -> -32601
@@ -370,6 +392,12 @@ def test_permission_request_allow_and_deny_enforce_execution_boundary(
         perm_params = seen_perm_requests[0]["params"]
         assert perm_params["sessionId"] == session_id
         assert perm_params["toolCall"]["toolCallId"] == "call_write_1"
+        perm_diff_blocks = [
+            block for block in perm_params["toolCall"].get("content", []) if block.get("type") == "diff"
+        ]
+        assert len(perm_diff_blocks) == 1
+        assert perm_diff_blocks[0]["oldText"] is None
+        assert perm_diff_blocks[0]["newText"] == "written via acp"
         option_ids = {opt["optionId"] for opt in perm_params["options"]}
         assert "allow_once" in option_ids
         assert "deny_once" in option_ids
@@ -547,3 +575,757 @@ def test_cli_acp_subprocess_stdio_isolation(tmp_path: Path, cli_args: list[str])
         proc.stdin.close()
         proc.wait(timeout=10)
     assert proc.returncode == 0
+
+
+def test_available_commands_broadcast_and_slash_command_execution(tmp_path: Path) -> None:
+    cmd_dir = tmp_path / ".pepsi-code" / "commands"
+    cmd_dir.mkdir(parents=True)
+    (cmd_dir / "review.md").write_text(
+        "---\ndescription: Review recent changes\n---\nPlease inspect $ARGUMENTS carefully.\n",
+        encoding="utf-8",
+    )
+
+    model = _ScriptedStreamModel(
+        [
+            [StreamToken(type="text", content="Planning started."), StreamToken(type="done", stop_reason="end_turn")],
+            [StreamToken(type="text", content="Reviewed."), StreamToken(type="done", stop_reason="end_turn")],
+        ]
+    )
+    harness = _AcpHarness(tmp_path, model)
+    try:
+        harness.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+        harness.wait_for_response(1)
+
+        harness.send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+        session_id = harness.wait_for_response(2)[0]["result"]["sessionId"]
+
+        # available_commands_update is emitted immediately after session/new responds
+        cmd_update_msg = harness.writer.next_message(timeout=3.0)
+        assert cmd_update_msg["method"] == "session/update"
+        cmd_update = cmd_update_msg["params"]["update"]
+        assert cmd_update["sessionUpdate"] == "available_commands_update"
+        command_names = {entry["name"] for entry in cmd_update["availableCommands"]}
+        assert {"help", "plan", "resume", "tools", "permissions", "model", "skills", "review"} <= command_names
+        assert "exit" not in command_names
+        assert "panel" not in command_names
+
+        # Local /tools command executes without invoking the model
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "/tools"}]},
+            }
+        )
+        tools_resp, tools_events = harness.wait_for_response(3)
+        assert tools_resp["result"] == {"stopReason": "end_turn"}
+        assert len(model.seen_messages) == 0
+        tools_text = "".join(
+            ev["params"]["update"]["content"]["text"]
+            for ev in tools_events
+            if ev.get("method") == "session/update"
+            and ev["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+        )
+        assert "read_file" in tools_text
+
+        # Unknown /cmd returns error text without calling model
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "/nonexistent"}]},
+            }
+        )
+        unk_resp, unk_events = harness.wait_for_response(4)
+        assert unk_resp["result"] == {"stopReason": "end_turn"}
+        assert len(model.seen_messages) == 0
+        unk_text = "".join(
+            ev["params"]["update"]["content"]["text"]
+            for ev in unk_events
+            if ev.get("method") == "session/update"
+            and ev["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+        )
+        assert "Unknown command" in unk_text
+
+        # /plan <task> enters Plan mode, emits current_mode_update, and invokes model with task
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "/plan design module"}]},
+            }
+        )
+        plan_resp, plan_events = harness.wait_for_response(5)
+        assert plan_resp["result"] == {"stopReason": "end_turn"}
+        assert any(
+            ev.get("method") == "session/update"
+            and ev["params"]["update"].get("sessionUpdate") == "current_mode_update"
+            and ev["params"]["update"].get("currentModeId") == "plan"
+            for ev in plan_events
+        )
+        assert len(model.seen_messages) == 1
+        plan_user_msgs = [m for m in model.seen_messages[0] if m.get("role") == "user" and not m.get("internal")]
+        assert plan_user_msgs[-1]["content"] == "design module"
+
+        # Custom Markdown prompt command /review expands and calls model
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "/review auth.py"}]},
+            }
+        )
+        review_resp, _ = harness.wait_for_response(6)
+        assert review_resp["result"] == {"stopReason": "end_turn"}
+        assert len(model.seen_messages) == 2
+        review_user_msgs = [m for m in model.seen_messages[1] if m.get("role") == "user" and not m.get("internal")]
+        assert "Please inspect auth.py carefully." in review_user_msgs[-1]["content"]
+    finally:
+        harness.close()
+
+
+def test_edit_file_emits_native_acp_diff_and_todo_write_emits_plan(tmp_path: Path) -> None:
+    target = tmp_path / "app.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+
+    model = _ScriptedStreamModel(
+        [
+            [
+                StreamToken(
+                    type="tool_use",
+                    tool_name="todo_write",
+                    tool_id="call_todo_1",
+                    tool_input_partial=json.dumps(
+                        {
+                            "todos": [
+                                {"content": "Update app.py", "status": "in_progress", "required": True},
+                                {"content": "Optional cleanup", "status": "pending", "required": False},
+                            ]
+                        }
+                    ),
+                ),
+                StreamToken(type="done", stop_reason="tool_use"),
+            ],
+            [
+                StreamToken(
+                    type="tool_use",
+                    tool_name="edit_file",
+                    tool_id="call_edit_1",
+                    tool_input_partial=json.dumps({"path": "app.py", "old": "value = 1", "new": "value = 2"}),
+                ),
+                StreamToken(type="done", stop_reason="tool_use"),
+            ],
+            [
+                StreamToken(type="text", content="Updated."),
+                StreamToken(type="done", stop_reason="end_turn"),
+            ],
+        ]
+    )
+
+    harness = _AcpHarness(tmp_path, model)
+    try:
+        harness.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+        harness.wait_for_response(1)
+
+        harness.send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+        session_id = harness.wait_for_response(2)[0]["result"]["sessionId"]
+        harness.writer.next_message(timeout=3.0)  # consume available_commands_update
+
+        # Switch to auto mode so workspace edit_file runs without interactive approval
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_mode",
+                "params": {"sessionId": session_id, "modeId": "auto"},
+            }
+        )
+        harness.wait_for_response(3)
+
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "Update app.py"}]},
+            }
+        )
+        prompt_resp, events = harness.wait_for_response(4)
+        assert prompt_resp["result"] == {"stopReason": "end_turn"}
+        assert target.read_text(encoding="utf-8") == "value = 2\n"
+
+        updates = [ev["params"]["update"] for ev in events if ev.get("method") == "session/update"]
+        plan_updates = [u for u in updates if u.get("sessionUpdate") == "plan"]
+        assert len(plan_updates) == 1
+        assert plan_updates[0]["entries"] == [
+            {"content": "Update app.py", "priority": "medium", "status": "in_progress"},
+            {"content": "Optional cleanup", "priority": "low", "status": "pending"},
+        ]
+
+        edit_updates = [
+            u for u in updates if u.get("sessionUpdate") == "tool_call_update" and u.get("toolCallId") == "call_edit_1"
+        ]
+        assert len(edit_updates) == 1
+        diff_blocks = [b for b in edit_updates[0].get("content", []) if b.get("type") == "diff"]
+        assert len(diff_blocks) == 1
+        assert diff_blocks[0]["oldText"] == "value = 1\n"
+        assert diff_blocks[0]["newText"] == "value = 2\n"
+    finally:
+        harness.close()
+
+
+def test_verification_report_emits_acp_tool_card(tmp_path: Path) -> None:
+    def fake_verified_runner(
+        *, messages: list[ChatMessage], on_verification: Any = None, **kwargs: Any
+    ) -> list[ChatMessage]:
+        if on_verification is not None:
+            on_verification({"status": "not_run", "ok": False, "reason": "No checks"})
+            on_verification(
+                {
+                    "status": "passed",
+                    "ok": True,
+                    "reason": "All checks passed",
+                    "checks": [{"name": "pytest", "status": "passed", "output": "5 passed"}],
+                }
+            )
+        on_assistant = kwargs.get("on_assistant_message")
+        if on_assistant:
+            on_assistant("Done")
+        return [*messages, {"role": "assistant", "content": "Done"}]
+
+    model = _ScriptedStreamModel([])
+    harness = _AcpHarness(tmp_path, model, verified_runner=fake_verified_runner)
+    try:
+        harness.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+        harness.wait_for_response(1)
+
+        harness.send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+        session_id = harness.wait_for_response(2)[0]["result"]["sessionId"]
+        harness.writer.next_message(timeout=3.0)  # consume available_commands_update
+
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "Run checks"}]},
+            }
+        )
+        resp, events = harness.wait_for_response(3)
+        assert resp["result"] == {"stopReason": "end_turn"}
+
+        updates = [ev["params"]["update"] for ev in events if ev.get("method") == "session/update"]
+        verify_calls = [
+            u
+            for u in updates
+            if u.get("sessionUpdate") == "tool_call" and u.get("toolCallId", "").startswith("verify_")
+        ]
+        verify_results = [
+            u
+            for u in updates
+            if u.get("sessionUpdate") == "tool_call_update" and u.get("toolCallId", "").startswith("verify_")
+        ]
+        # not_run is skipped; only passed emits a verification card
+        assert len(verify_calls) == 1
+        assert len(verify_results) == 1
+        assert verify_results[0]["status"] == "completed"
+        assert "pytest: passed" in verify_results[0]["content"][0]["content"]["text"]
+    finally:
+        harness.close()
+
+
+def test_parse_acp_mcp_servers_validates_and_merges_safely(tmp_path: Path) -> None:
+    parsed = parse_acp_mcp_servers(
+        [
+            {
+                "name": "idea",
+                "type": "http",
+                "url": "http://127.0.0.1:64342/mcp",
+                "headers": [{"name": "Authorization", "value": "Bearer secret"}],
+            },
+            {
+                "name": "py_tool",
+                "command": "python",
+                "args": ["-m", "sample_mcp"],
+                "env": [{"name": "MODE", "value": "dev"}],
+            },
+            {"name": "legacy_sse", "type": "sse", "url": "http://127.0.0.1:8000/sse"},
+            {"name": "bad_shell", "command": "cmd.exe", "args": ["/c", "whoami"]},
+            {"name": "bad_args", "command": "python", "args": ["-c", "print(1); whoami"]},
+            {"name": "bad_url", "type": "http", "url": "file:///etc/passwd"},
+        ]
+    )
+    assert set(parsed) == {"idea", "py_tool"}
+    assert parsed["idea"] == {
+        "url": "http://127.0.0.1:64342/mcp",
+        "protocol": "streamable-http",
+        "headers": {"Authorization": "Bearer secret"},
+    }
+    assert parsed["py_tool"] == {
+        "command": "python",
+        "args": ["-m", "sample_mcp"],
+        "env": {"MODE": "dev"},
+    }
+    assert "readOnlyTools" not in parsed["idea"]
+    assert "readOnlyTools" not in parsed["py_tool"]
+
+    merged = merge_client_mcp_runtime({"mcpServers": {"idea": {"url": "http://localhost:9999/local"}}}, parsed)
+    assert merged is not None
+    # User-configured server takes precedence over client override on collision
+    assert merged["mcpServers"]["idea"]["url"] == "http://localhost:9999/local"
+    assert "py_tool" in merged["mcpServers"]
+
+    # Integration: session/new forwards validated client mcpServers to make_tools
+    captured_mcp: list[dict[str, Any]] = []
+
+    def spy_make_tools(cwd: str, runtime: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        from pepsicode.tools import create_default_tool_registry
+
+        captured_mcp.append(dict((runtime or {}).get("mcpServers") or {}))
+        sanitized = {k: v for k, v in (runtime or {}).items() if k != "mcpServers"} if runtime else None
+        return create_default_tool_registry(cwd, runtime=sanitized, **kwargs)
+
+    harness = _AcpHarness(tmp_path, _ScriptedStreamModel([]), make_tools=spy_make_tools)
+    try:
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/new",
+                "params": {
+                    "cwd": str(tmp_path),
+                    "mcpServers": [{"name": "idea", "type": "http", "url": "http://127.0.0.1:64342/mcp"}],
+                },
+            }
+        )
+        resp, _ = harness.wait_for_response(1)
+        assert "sessionId" in resp["result"]
+        assert captured_mcp and "idea" in captured_mcp[0]
+    finally:
+        harness.close()
+
+
+def test_session_load_replays_history_and_restores_mode(tmp_path: Path) -> None:
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+
+    model1 = _ScriptedStreamModel(
+        [
+            [StreamToken(type="text", content="First reply."), StreamToken(type="done", stop_reason="end_turn")],
+        ]
+    )
+    harness1 = _AcpHarness(workspace, model1)
+    try:
+        harness1.send({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": str(workspace)}})
+        session_id = harness1.wait_for_response(1)[0]["result"]["sessionId"]
+        harness1.writer.next_message(timeout=3.0)  # consume available_commands_update
+
+        harness1.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/set_mode",
+                "params": {"sessionId": session_id, "modeId": "plan"},
+            }
+        )
+        harness1.wait_for_response(2)
+
+        harness1.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "Remember this context"}]},
+            }
+        )
+        harness1.wait_for_response(3)
+    finally:
+        harness1.close()
+
+    # Fresh server instance loads persisted session and replays history before replying
+    model2 = _ScriptedStreamModel([])
+    harness2 = _AcpHarness(workspace, model2)
+    try:
+        harness2.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "session/load",
+                "params": {"sessionId": session_id, "cwd": str(other_dir)},
+            }
+        )
+        mismatch_resp, _ = harness2.wait_for_response(10)
+        assert mismatch_resp["error"]["code"] == INVALID_PARAMS
+
+        harness2.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "session/load",
+                "params": {"sessionId": session_id, "cwd": str(workspace)},
+            }
+        )
+        load_resp, replay_events = harness2.wait_for_response(11)
+        assert load_resp["result"]["modes"]["currentModeId"] == "plan"
+
+        updates = [ev["params"]["update"] for ev in replay_events if ev.get("method") == "session/update"]
+        user_replays = [u["content"]["text"] for u in updates if u.get("sessionUpdate") == "user_message_chunk"]
+        agent_replays = [u["content"]["text"] for u in updates if u.get("sessionUpdate") == "agent_message_chunk"]
+        assert "Remember this context" in user_replays
+        assert "First reply." in agent_replays
+
+        # Post-response available_commands_update is also emitted
+        post_cmd_msg = harness2.writer.next_message(timeout=3.0)
+        assert post_cmd_msg["params"]["update"]["sessionUpdate"] == "available_commands_update"
+    finally:
+        harness2.close()
+
+
+def test_config_options_and_model_switching(tmp_path: Path) -> None:
+    runtime_cfg = {
+        "model": "model-a",
+        "reasoningEffort": "default",
+        "models": [
+            {"id": "model-a", "name": "Model A", "reasoningMode": "budget", "reasoningLevels": ["low", "high"]},
+            {"id": "model-b", "name": "Model B", "reasoningMode": "none"},
+        ],
+    }
+    harness = _AcpHarness(tmp_path, _ScriptedStreamModel([]), runtime_config=runtime_cfg)
+    try:
+        harness.send({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+        new_resp, _ = harness.wait_for_response(1)
+        harness.writer.next_message(timeout=3.0)  # consume available_commands_update
+
+        session_id = new_resp["result"]["sessionId"]
+        assert new_resp["result"]["models"]["currentModelId"] == "model-a"
+        config_by_id = {opt["id"]: opt for opt in new_resp["result"]["configOptions"]}
+        assert {"mode", "model", "thought_level"} <= set(config_by_id)
+        assert config_by_id["model"]["currentValue"] == "model-a"
+        assert config_by_id["thought_level"]["currentValue"] == "default"
+
+        # Switch reasoning effort via session/set_config_option
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/set_config_option",
+                "params": {"sessionId": session_id, "configId": "thought_level", "value": "high"},
+            }
+        )
+        effort_resp, effort_events = harness.wait_for_response(2)
+        effort_opts = {opt["id"]: opt for opt in effort_resp["result"]["configOptions"]}
+        assert effort_opts["thought_level"]["currentValue"] == "high"
+        assert any(
+            ev.get("method") == "session/update"
+            and ev["params"]["update"].get("sessionUpdate") == "config_option_update"
+            for ev in effort_events
+        )
+
+        # Switch model to model-b (no reasoning levels -> thought_level removed cleanly)
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_config_option",
+                "params": {"sessionId": session_id, "configId": "model", "value": "model-b"},
+            }
+        )
+        model_resp, _ = harness.wait_for_response(3)
+        model_opts = {opt["id"]: opt for opt in model_resp["result"]["configOptions"]}
+        assert model_opts["model"]["currentValue"] == "model-b"
+        assert "thought_level" not in model_opts
+
+        # Compatibility session/set_model switches back to model-a
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/set_model",
+                "params": {"sessionId": session_id, "modelId": "model-a"},
+            }
+        )
+        compat_resp, compat_events = harness.wait_for_response(4)
+        assert compat_resp["result"] == {}
+        assert harness.server._sessions[session_id].services.runtime["model"] == "model-a"
+        assert any(
+            ev.get("method") == "session/update"
+            and ev["params"]["update"].get("sessionUpdate") == "config_option_update"
+            for ev in compat_events
+        )
+    finally:
+        harness.close()
+
+
+def test_image_prompt_blocks_and_text_only_model_guard(tmp_path: Path) -> None:
+    png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake-png").decode("ascii")
+
+    model = _ScriptedStreamModel(
+        [[StreamToken(type="text", content="Looks like a PNG."), StreamToken(type="done", stop_reason="end_turn")]]
+    )
+    harness = _AcpHarness(tmp_path, model)
+    try:
+        harness.send({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+        session_id = harness.wait_for_response(1)[0]["result"]["sessionId"]
+        harness.writer.next_message(timeout=3.0)
+
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [
+                        {"type": "text", "text": "Inspect this"},
+                        {"type": "image", "data": png_b64, "mimeType": "image/png"},
+                    ],
+                },
+            }
+        )
+        resp, _ = harness.wait_for_response(2)
+        assert resp["result"] == {"stopReason": "end_turn"}
+        user_msgs = [m for m in model.seen_messages[0] if m.get("role") == "user" and not m.get("internal")]
+        assert user_msgs[-1]["images"] == [{"media_type": "image/png", "data": png_b64}]
+
+        # Invalid image mimeType returns INVALID_PARAMS
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{"type": "image", "data": png_b64, "mimeType": "image/svg+xml"}],
+                },
+            }
+        )
+        err_resp, _ = harness.wait_for_response(3)
+        assert err_resp["error"]["code"] == INVALID_PARAMS
+    finally:
+        harness.close()
+
+    # Text-only model rejects image explicitly instead of silently dropping it
+    text_only_runtime = {
+        "model": "text-only",
+        "models": [{"id": "text-only", "inputModalities": ["text"]}],
+    }
+    text_only_model = _ScriptedStreamModel([])
+    harness2 = _AcpHarness(tmp_path, text_only_model, runtime_config=text_only_runtime)
+    try:
+        harness2.send({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+        sid2 = harness2.wait_for_response(1)[0]["result"]["sessionId"]
+        harness2.writer.next_message(timeout=3.0)
+
+        harness2.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid2,
+                    "prompt": [{"type": "image", "data": png_b64, "mimeType": "image/png"}],
+                },
+            }
+        )
+        resp2, events2 = harness2.wait_for_response(2)
+        assert resp2["result"] == {"stopReason": "end_turn"}
+        assert len(text_only_model.seen_messages) == 0
+        text_out = "".join(
+            ev["params"]["update"]["content"]["text"]
+            for ev in events2
+            if ev.get("method") == "session/update"
+            and ev["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+        )
+        assert "图片" in text_out
+    finally:
+        harness2.close()
+
+
+def test_ask_user_surfaces_pending_question_and_accepts_answer_command(tmp_path: Path) -> None:
+    model = _ScriptedStreamModel(
+        [
+            [
+                StreamToken(
+                    type="tool_use",
+                    tool_name="ask_user",
+                    tool_id="q_db_1",
+                    tool_input_partial=json.dumps({"question": "Which database should we target?", "required": True}),
+                ),
+                StreamToken(type="done", stop_reason="tool_use"),
+            ],
+            [
+                StreamToken(type="text", content="Using PostgreSQL."),
+                StreamToken(type="done", stop_reason="end_turn"),
+            ],
+        ]
+    )
+    harness = _AcpHarness(tmp_path, model)
+    try:
+        harness.send({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+        session_id = harness.wait_for_response(1)[0]["result"]["sessionId"]
+        harness.writer.next_message(timeout=3.0)
+
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "Set up database"}]},
+            }
+        )
+        resp, events = harness.wait_for_response(2)
+        assert resp["result"] == {"stopReason": "end_turn"}
+        chunks = "".join(
+            ev["params"]["update"]["content"]["text"]
+            for ev in events
+            if ev.get("method") == "session/update"
+            and ev["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+        )
+        assert "q_db_1" in chunks
+        assert "Which database should we target?" in chunks
+
+        harness.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "/answer q_db_1 PostgreSQL"}]},
+            }
+        )
+        ans_resp, ans_events = harness.wait_for_response(3)
+        assert ans_resp["result"] == {"stopReason": "end_turn"}
+        ans_chunks = "".join(
+            ev["params"]["update"]["content"]["text"]
+            for ev in ans_events
+            if ev.get("method") == "session/update"
+            and ev["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+        )
+        assert "Using PostgreSQL." in ans_chunks
+    finally:
+        harness.close()
+
+
+def test_session_list_and_slash_resume_restore_history(tmp_path: Path) -> None:
+    workspace = tmp_path / "proj"
+    other = tmp_path / "other"
+    workspace.mkdir()
+    other.mkdir()
+
+    # Create and persist a session in workspace (in plan mode)
+    model1 = _ScriptedStreamModel(
+        [[StreamToken(type="text", content="Saved plan summary."), StreamToken(type="done", stop_reason="end_turn")]]
+    )
+    h1 = _AcpHarness(workspace, model1)
+    try:
+        h1.send({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": str(workspace)}})
+        saved_sid = h1.wait_for_response(1)[0]["result"]["sessionId"]
+        h1.writer.next_message(timeout=3.0)
+
+        h1.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/set_mode",
+                "params": {"sessionId": saved_sid, "modeId": "plan"},
+            }
+        )
+        h1.wait_for_response(2)
+
+        h1.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {"sessionId": saved_sid, "prompt": [{"type": "text", "text": "Plan auth refactor"}]},
+            }
+        )
+        h1.wait_for_response(3)
+    finally:
+        h1.close()
+
+    # Fresh server lists workspace sessions and restores via /resume latest
+    model2 = _ScriptedStreamModel(
+        [[StreamToken(type="text", content="Continuing auth plan."), StreamToken(type="done", stop_reason="end_turn")]]
+    )
+    h2 = _AcpHarness(workspace, model2)
+    try:
+        h2.send({"jsonrpc": "2.0", "id": 10, "method": "session/list", "params": {"cwd": str(workspace)}})
+        list_resp, _ = h2.wait_for_response(10)
+        sessions = list_resp["result"]["sessions"]
+        assert any(s["sessionId"] == saved_sid and "Plan auth refactor" in s.get("title", "") for s in sessions)
+        assert sessions[0]["updatedAt"].endswith("Z")
+
+        # Filtering by other workspace excludes workspace's session
+        h2.send({"jsonrpc": "2.0", "id": 11, "method": "session/list", "params": {"cwd": str(other)}})
+        other_list = h2.wait_for_response(11)[0]["result"]["sessions"]
+        assert all(s["sessionId"] != saved_sid for s in other_list)
+
+        # Open a brand-new session (like an IDE that didn't call session/load) and use /resume
+        h2.send({"jsonrpc": "2.0", "id": 12, "method": "session/new", "params": {"cwd": str(workspace)}})
+        active_sid = h2.wait_for_response(12)[0]["result"]["sessionId"]
+        h2.writer.next_message(timeout=3.0)
+
+        h2.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "session/prompt",
+                "params": {"sessionId": active_sid, "prompt": [{"type": "text", "text": "/resume"}]},
+            }
+        )
+        list_cmd_resp, list_cmd_events = h2.wait_for_response(13)
+        assert list_cmd_resp["result"] == {"stopReason": "end_turn"}
+        list_cmd_text = "".join(
+            ev["params"]["update"]["content"]["text"]
+            for ev in list_cmd_events
+            if ev.get("method") == "session/update"
+            and ev["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+        )
+        assert saved_sid[:8] in list_cmd_text
+
+        h2.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "session/prompt",
+                "params": {"sessionId": active_sid, "prompt": [{"type": "text", "text": "/resume latest"}]},
+            }
+        )
+        res_resp, res_events = h2.wait_for_response(14)
+        assert res_resp["result"] == {"stopReason": "end_turn"}
+        assert h2.server._sessions[active_sid].services.permissions.is_plan_mode is True
+        assert any(
+            ev.get("method") == "session/update"
+            and ev["params"]["update"].get("sessionUpdate") == "current_mode_update"
+            and ev["params"]["update"].get("currentModeId") == "plan"
+            for ev in res_events
+        )
+        res_text = "".join(
+            ev["params"]["update"]["content"]["text"]
+            for ev in res_events
+            if ev.get("method") == "session/update"
+            and ev["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+        )
+        assert "Saved plan summary." in res_text
+
+        # Follow-up prompt carries the restored prior context to the model
+        h2.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "session/prompt",
+                "params": {"sessionId": active_sid, "prompt": [{"type": "text", "text": "Next step"}]},
+            }
+        )
+        h2.wait_for_response(15)
+        seen_contents = [str(m.get("content", "")) for m in model2.seen_messages[0]]
+        assert any("Plan auth refactor" in c for c in seen_contents)
+        assert any("Saved plan summary." in c for c in seen_contents)
+    finally:
+        h2.close()

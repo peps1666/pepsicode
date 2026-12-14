@@ -76,4 +76,9 @@ python -m pepsicode.acp
 }
 ```
 
-当前 ACP 入口支持 `initialize`、`session/new`、`session/set_mode`（`ask` / `auto` / `plan` / `full_access`）、`session/prompt`、`session/cancel`，以及流式消息/思考块、工具状态通知与权限审批（`session/request_permission`，复用内核 `execution/` 与权限边界，断连或超时按 fail-closed 拒绝）。暂不支持历史会话加载（`session/load`）、图片/音频输入块及客户端传入的 `mcpServers` 透传。
+当前 ACP 入口支持：
+- **会话与恢复**：`initialize`、`session/new`、`session/list`（按工作区列出历史会话）、`session/load`（恢复历史消息树、权限/Plan/验证与模型状态并按 ACP 规范回放记录）、`session/prompt`、`session/cancel`，以及聊天内 `/resume [latest | <session-id>]` 手动恢复。
+- **模式与配置切换**：`session/set_mode`（`ask` / `auto` / `plan` / `full_access`）、`session/set_config_option`（`mode` / `model` / `thought_level`）及兼容的 `session/set_model`。
+- **斜杠命令与自定义命令**：广播 `available_commands_update` 并拦截执行内置 `/help`、`/plan`、`/resume`、`/permissions`、`/model`、`/effort`、`/tools`、`/skills`、`/hooks`、`/agents`、`/answer` 等命令及工作区自定义 Markdown 命令。
+- **富展示与多模态**：流式消息与思考块、文件编辑原生 Diff 卡片（审批弹窗与工具结果均支持 `type: "diff"`）、Todo 实时计划进度（`plan`）、自动验证闭环反馈、`ask_user` 澄清提示以及图片输入块（`image/png`、`image/jpeg`、`image/gif`、`image/webp`）。
+- **IDE MCP 联动与安全边界**：支持接入 IDE 传入的 stdio 与 Streamable HTTP `mcpServers`（经 `pepsicode/mcp/security.py` 校验且不跳过 `PermissionManager` 审批，用户本地配置优先于同名客户端项）；所有文件/进程/外部副作用与 `session/request_permission` 保持内核执行边界及 fail-closed 语义。暂不支持旧版 `sse` MCP 传输与 `audio` 输入块。

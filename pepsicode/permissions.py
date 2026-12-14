@@ -427,7 +427,14 @@ class PermissionManager:
             )
         )
 
-    def check_edit(self, target_path: str, diff_preview: str) -> ApprovalOutcome:
+    def check_edit(
+        self,
+        target_path: str,
+        diff_preview: str,
+        *,
+        old_text: str | None = None,
+        new_text: str | None = None,
+    ) -> ApprovalOutcome:
         """Check whether an edit can be applied, returning a typed outcome."""
         normalized = _normalize_path(target_path)
 
@@ -453,6 +460,16 @@ class PermissionManager:
         if self.prompt is None and isinstance(self.approval, LocalApprovalBackend):
             return ApprovalOutcome(decision=ApprovalDecision.UNAVAILABLE)
 
+        metadata: dict[str, Any] = {"target": normalized}
+        if (
+            getattr(self.approval, "include_edit_diff_texts", False)
+            and new_text is not None
+            and len(new_text) <= 200_000
+            and (old_text is None or len(old_text) <= 200_000)
+        ):
+            metadata["old_text"] = old_text
+            metadata["new_text"] = new_text
+
         req = ApprovalRequest(
             kind=ApprovalKind.EDIT,
             summary="pepsicode wants to apply a file modification",
@@ -467,7 +484,7 @@ class PermissionManager:
                 {"key": "6", "label": "reject and send guidance to model", "decision": "deny_with_feedback"},
                 {"key": "7", "label": "always reject this file", "decision": "deny_always"},
             ],
-            metadata={"target": normalized},
+            metadata=metadata,
         )
         outcome = self._request_approval(req)
         self.store.record(ApprovalKind.EDIT, normalized, outcome)
