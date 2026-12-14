@@ -90,6 +90,11 @@ def parse_args() -> argparse.Namespace:
         help="Validate configuration and exit",
     )
     parser.add_argument(
+        "--acp",
+        action="store_true",
+        help="Run as an Agent Client Protocol (ACP) stdio server for IDEs",
+    )
+    parser.add_argument(
         "--log-level",
         default="WARNING",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],

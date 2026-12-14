@@ -134,7 +134,17 @@ def main() -> None:
 
         raise SystemExit(service_main(sys.argv[2:]))
 
+    if len(sys.argv) > 1 and sys.argv[1] == "acp":
+        from pepsicode.acp.__main__ import main as acp_main
+
+        raise SystemExit(acp_main(sys.argv[2:]))
+
     args = _attr("parse_args")()
+
+    if getattr(args, "acp", False):
+        from pepsicode.acp import run_acp_stdio
+
+        raise SystemExit(run_acp_stdio(log_level=args.log_level))
 
     # Initialize logging
     from pepsicode.logging_config import get_logger, setup_logging
