@@ -89,6 +89,64 @@ def test_truncated_provider_response_cannot_dispatch_even_complete_tool_argument
     )
     assert not invoked.called
     assert messages[-1]["isError"] and messages[-1]["finishReason"] == "max_tokens"
+    assert "max_tokens=32768, source=fallback" in messages[-1]["content"]
+
+
+def test_stream_recovers_from_empty_thinking_max_tokens_and_caps_retries(tmp_path, monkeypatch):
+    tools = ToolRegistry([])
+    runtime = {"model": "test", "baseUrl": "https://example.invalid", "apiKey": "test"}
+    adapter = AnthropicModelAdapter(runtime, tools)
+    responses = [
+        [
+            ("content_block_start", {"index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+            ("content_block_delta", {"index": 0, "delta": {"type": "thinking_delta", "thinking": "reasoning..."}}),
+            ("content_block_stop", {"index": 0}),
+            ("message_delta", {"delta": {"stop_reason": "max_tokens"}}),
+            ("message_stop", {}),
+        ],
+        [
+            ("content_block_delta", {"delta": {"type": "text_delta", "text": "completed after resume"}}),
+            ("message_delta", {"delta": {"stop_reason": "end_turn"}}),
+            ("message_stop", {}),
+        ],
+    ]
+    seen = 0
+
+    def fake_urlopen(*_a, **_k):
+        nonlocal seen
+        events = responses[seen]
+        seen += 1
+        wire = "".join(f"event: {kind}\ndata: {json.dumps(data)}\n\n" for kind, data in events).encode()
+        return io.BytesIO(wire)
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    messages = run_agent_turn_stream(
+        model=adapter, tools=tools, messages=[{"role": "user", "content": "solve"}], cwd=str(tmp_path)
+    )
+    assert seen == 2
+    assert messages[-1] == {"role": "assistant", "content": "completed after resume"}
+
+    # Exhausting all 3 recoverable thinking retries must finish with a max_tokens error.
+    exhausted_seen = 0
+
+    def always_thinking_max_tokens(*_a, **_k):
+        nonlocal exhausted_seen
+        exhausted_seen += 1
+        events = [
+            ("content_block_start", {"index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+            ("content_block_delta", {"index": 0, "delta": {"type": "thinking_delta", "thinking": "still thinking"}}),
+            ("message_delta", {"delta": {"stop_reason": "max_tokens"}}),
+            ("message_stop", {}),
+        ]
+        wire = "".join(f"event: {kind}\ndata: {json.dumps(data)}\n\n" for kind, data in events).encode()
+        return io.BytesIO(wire)
+
+    monkeypatch.setattr("urllib.request.urlopen", always_thinking_max_tokens)
+    exhausted = run_agent_turn_stream(
+        model=adapter, tools=tools, messages=[{"role": "user", "content": "solve"}], cwd=str(tmp_path)
+    )
+    assert exhausted_seen == 4
+    assert exhausted[-1]["isError"] and exhausted[-1]["finishReason"] == "max_tokens"
 
 
 @pytest.mark.parametrize("reason", [None, "end_turn"])

@@ -202,15 +202,11 @@ def _run_turn_core(
         next_step = fetched.step
         diagnostics = next_step.diagnostics
         step_stop_reason = diagnostics.stopReason if diagnostics else None
-        recoverable_empty_thinking = (
-            False
-            if fetched.stream_mode
-            else _is_recoverable_thinking_stop(
-                is_empty=not next_step.content.strip() and not next_step.calls,
-                stop_reason=step_stop_reason,
-                block_types=diagnostics.blockTypes if diagnostics else None,
-                ignored_block_types=diagnostics.ignoredBlockTypes if diagnostics else None,
-            )
+        recoverable_empty_thinking = state.recoverable_thinking_retry_count < 3 and _is_recoverable_thinking_stop(
+            is_empty=not next_step.content.strip() and not next_step.calls,
+            stop_reason=step_stop_reason,
+            block_types=diagnostics.blockTypes if diagnostics else None,
+            ignored_block_types=diagnostics.ignoredBlockTypes if diagnostics else None,
         )
         unfinished = (
             None
@@ -224,6 +220,8 @@ def _run_turn_core(
                 permissions,
                 agent_scope,
                 error_notify,
+                max_tokens=getattr(model, "last_request_max_tokens", None),
+                max_tokens_source=getattr(model, "last_request_max_tokens_source", None),
             )
         )
         if unfinished is not None:

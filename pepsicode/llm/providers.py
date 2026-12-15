@@ -37,6 +37,7 @@ CONNECTION_KEYS = {
     "_catalogAuthoritative",
     "_discoveredModels",
     "_cachedModelCapabilities",
+    "_probedMaxOutputTokens",
     "catalogUrl",
     "catalogError",
     "promptCaching",

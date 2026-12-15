@@ -95,3 +95,92 @@ def test_manual_limits_reject_invalid_values(bad):
     r["models"][0]["contextWindow"] = bad
     with pytest.raises(ValueError, match="contextWindow"):
         model_capabilities(r, "test")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("error_message", "expected_sequence"),
+    [
+        ("Invalid max_tokens value, the valid range of max_tokens is [1, 8192]", [32768, 8192]),
+        ("max_tokens: 32768 > 16384, which is the maximum allowed", [32768, 16384]),
+        ("max_tokens is too large for this model", [32768, 16384]),
+    ],
+)
+def test_unknown_max_tokens_400_steps_down_and_remembers_ceiling(monkeypatch, stream, error_message, expected_sequence):
+    import io
+    import urllib.error
+
+    r = {"model": "unknown-model", "baseUrl": "https://example.test", "apiKey": "test"}
+    adapter = AnthropicModelAdapter(r, ToolRegistry([]))
+    seen_max_tokens: list[int] = []
+
+    def fake_urlopen(request, timeout=None):
+        body = json.loads(request.data)
+        seen_max_tokens.append(body["max_tokens"])
+        if len(seen_max_tokens) == 1:
+            payload = json.dumps({"error": {"type": "invalid_request_error", "message": error_message}}).encode()
+            raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(payload))
+        if stream:
+            wire = (
+                b'event: content_block_delta\ndata: {"delta":{"type":"text_delta","text":"ok"}}\n\n'
+                b'event: message_delta\ndata: {"delta":{"stop_reason":"end_turn"}}\n\n'
+                b"event: message_stop\ndata: {}\n\n"
+            )
+            return io.BytesIO(wire)
+        return io.BytesIO(json.dumps({"stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}]}).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    if stream:
+        tokens = list(adapter.next_stream([{"role": "user", "content": "hi"}]))
+        assert any(token.type == "text" and token.content == "ok" for token in tokens)
+        list(adapter.next_stream([{"role": "user", "content": "second"}]))
+    else:
+        step = adapter.next([{"role": "user", "content": "hi"}])
+        assert step.content == "ok"
+        adapter.next([{"role": "user", "content": "second"}])
+
+    assert seen_max_tokens == [*expected_sequence, expected_sequence[-1]]
+    assert adapter.last_request_max_tokens == expected_sequence[-1]
+    assert adapter.last_request_max_tokens_source == "probed"
+
+
+def test_max_tokens_400_does_not_step_down_for_budget_error_or_explicit_limit(monkeypatch):
+    import io
+    import urllib.error
+
+    # Lower-bound thinking budget error must not trigger step-down.
+    r = {"model": "unknown-model", "baseUrl": "https://example.test", "apiKey": "test"}
+    adapter = AnthropicModelAdapter(r, ToolRegistry([]))
+    calls = 0
+
+    def budget_error(request, timeout=None):
+        nonlocal calls
+        calls += 1
+        payload = json.dumps({"error": {"message": "max_tokens must be greater than thinking.budget_tokens"}}).encode()
+        raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(payload))
+
+    monkeypatch.setattr("urllib.request.urlopen", budget_error)
+    with pytest.raises(RuntimeError, match="thinking.budget_tokens"):
+        adapter.next([{"role": "user", "content": "hi"}])
+    assert calls == 1
+
+    # Explicitly configured maxOutputTokens must not silently step down.
+    r_explicit = {
+        "model": "explicit-model",
+        "baseUrl": "https://example.test",
+        "apiKey": "test",
+        "maxOutputTokens": 32768,
+    }
+    adapter2 = AnthropicModelAdapter(r_explicit, ToolRegistry([]))
+    calls2 = 0
+
+    def explicit_limit_error(request, timeout=None):
+        nonlocal calls2
+        calls2 += 1
+        payload = json.dumps({"error": {"message": "max_tokens: 32768 > 8192"}}).encode()
+        raise urllib.error.HTTPError(request.full_url, 400, "Bad Request", {}, io.BytesIO(payload))
+
+    monkeypatch.setattr("urllib.request.urlopen", explicit_limit_error)
+    with pytest.raises(RuntimeError, match="8192"):
+        adapter2.next([{"role": "user", "content": "hi"}])
+    assert calls2 == 1

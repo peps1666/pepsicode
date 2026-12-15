@@ -12,6 +12,7 @@ from pepsicode.llm.model_settings import (
     model_capabilities,
     model_catalog,
     model_selection_error,
+    output_token_limit_source,
     reasoning_request_fields,
     request_output_tokens,
     update_context_window,
@@ -121,11 +122,12 @@ def handle_model_command(
             request_limit = reasoning_request_fields(runtime, runtime["model"]).get(
                 "max_tokens", request_output_tokens(runtime, runtime["model"])
             )
+            budget_source = output_token_limit_source(runtime, runtime["model"])
             return (
                 f"current model: {runtime['model']}\nreasoning effort: {runtime.get('reasoningEffort', 'default')}"
                 f"\n上下文窗口: {context} ({sources.get('contextWindow', 'fallback')})"
                 f"\n模型最大输出: {maximum} ({sources.get('maxOutputTokens', 'fallback')})"
-                f"\n基础输出预算: {request_limit}（会按剩余上下文缩小）"
+                f"\n基础输出预算: {request_limit} ({budget_source}，会按剩余上下文缩小)"
             )
         levels = model_capabilities(runtime, runtime["model"])["reasoningLevels"]
         return f"reasoning effort: {runtime.get('reasoningEffort', 'default')}\nallowed levels: {', '.join(levels)}"

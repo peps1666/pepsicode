@@ -122,7 +122,7 @@ def test_api_limits_follow_model_switch_and_explicit_override(provider, stream):
         runtime=runtime, model_adapter=adapter, model="unknown", effort="default", context_manager=manager
     )
     assert manager.context_window_is_estimate
-    assert json.loads(builder("unknown", "sys", []).data)["max_tokens"] == 8192
+    assert json.loads(builder("unknown", "sys", []).data)["max_tokens"] == 32768
     runtime["maxOutputTokens"] = 1234
     assert json.loads(builder("unknown", "sys", []).data)["max_tokens"] == 1234
     runtime["maxOutputTokens"] = 4096
@@ -144,6 +144,18 @@ def test_context_and_output_metadata_use_explicit_fields_first():
     assert profile["contextWindow"] == 100000
     assert profile["maxOutputTokens"] == 20000
     assert "contextWindow" not in parse_model_metadata({"id": "x", "max_input_tokens": 80000})
+    nested = parse_model_metadata(
+        {
+            "id": "nested",
+            "limits": {"context_window": 256000, "max_output_tokens": 64000},
+            "top_provider": {"context_length": 128000, "max_completion_tokens": 16384},
+        }
+    )
+    assert nested["contextWindow"] == 256000
+    assert nested["maxOutputTokens"] == 64000
+    provider_fields = parse_model_metadata({"id": "compat", "max_model_len": 131072, "max_completion_tokens": 16384})
+    assert provider_fields["contextWindow"] == 131072
+    assert provider_fields["maxOutputTokens"] == 16384
 
 
 def test_model_refresh_updates_live_context_and_reports_limits(provider):

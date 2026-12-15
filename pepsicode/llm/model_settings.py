@@ -9,7 +9,30 @@ from pepsicode.llm.providers import commit_provider, provider_runtime
 
 BUDGETS = {"low": 1024, "medium": 4096, "high": 16384}
 AUTO_OUTPUT_TOKENS = 65536
-UNKNOWN_OUTPUT_TOKENS = 8192
+UNKNOWN_OUTPUT_TOKENS = 32768
+
+
+def _probed_output_tokens(runtime: dict[str, Any], model: str) -> int | None:
+    probed = runtime.get("_probedMaxOutputTokens")
+    if not isinstance(probed, dict):
+        return None
+    value = probed.get(model)
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def output_token_limit_source(runtime: dict[str, Any], model: str) -> str:
+    """Return where the effective max_tokens budget originates."""
+    if runtime.get("maxOutputTokens") is not None:
+        return "config"
+    sources = model_capabilities(runtime, model).get("limitSources", {})
+    source = sources.get("maxOutputTokens")
+    if isinstance(source, str) and source:
+        return source
+    if _probed_output_tokens(runtime, model) is not None:
+        return "probed"
+    return "fallback"
 
 
 def request_output_tokens(runtime: dict[str, Any], model: str) -> int:
@@ -24,7 +47,12 @@ def request_output_tokens(runtime: dict[str, Any], model: str) -> int:
         if maximum is not None and configured > maximum:
             raise ValueError(f"maxOutputTokens {configured} exceeds the model's advertised maximum {maximum}")
         return configured
-    return min(AUTO_OUTPUT_TOKENS, maximum) if maximum is not None else UNKNOWN_OUTPUT_TOKENS
+    if maximum is not None:
+        return min(AUTO_OUTPUT_TOKENS, maximum)
+    probed = _probed_output_tokens(runtime, model)
+    if probed is not None:
+        return min(UNKNOWN_OUTPUT_TOKENS, probed)
+    return UNKNOWN_OUTPUT_TOKENS
 
 
 def update_context_window(runtime: dict[str, Any], manager: Any) -> None:
@@ -200,7 +228,11 @@ def reasoning_request_fields(runtime: dict[str, Any], model: str) -> dict[str, A
     if mode in {"budget", "budget_effort"}:
         budget = BUDGETS[effort] if mode == "budget" else 1024
         maximum = request_output_tokens(runtime, model)
-        if runtime.get("maxOutputTokens") is None and model_capabilities(runtime, model).get("maxOutputTokens") is None:
+        if (
+            runtime.get("maxOutputTokens") is None
+            and model_capabilities(runtime, model).get("maxOutputTokens") is None
+            and _probed_output_tokens(runtime, model) is None
+        ):
             maximum = max(maximum, budget + 4096)
         if maximum <= budget:
             raise ValueError(f"maxOutputTokens must exceed the {budget}-token thinking budget for {effort}")

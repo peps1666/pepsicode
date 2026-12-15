@@ -140,14 +140,24 @@ def parse_model_metadata(item: dict[str, Any]) -> dict[str, Any]:
     display_name = item.get("name") or item.get("display_name")
     if isinstance(display_name, str) and display_name.strip():
         profile["name"] = "".join(c for c in display_name if ord(c) >= 32 and ord(c) != 127)
+    nested_sources = [
+        container
+        for container in (item.get("limits"), item.get("top_provider"), capabilities)
+        if isinstance(container, dict)
+    ]
     for target, sources in (
-        ("contextWindow", ("context_window", "context_length")),
-        ("maxOutputTokens", ("max_output_tokens", "max_tokens")),
+        ("contextWindow", ("context_window", "context_length", "max_context_length", "max_model_len")),
+        ("maxOutputTokens", ("max_output_tokens", "max_tokens", "max_completion_tokens", "output_token_limit")),
     ):
-        for source in sources:
-            value = item.get(source)
-            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-                profile[target] = value
+        for container in (item, *nested_sources):
+            found = False
+            for source in sources:
+                value = container.get(source)
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                    profile[target] = value
+                    found = True
+                    break
+            if found:
                 break
     return profile
 

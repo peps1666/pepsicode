@@ -74,6 +74,50 @@ def _is_context_overflow(data: Any, status: int) -> bool:
     )
 
 
+_MAX_TOKENS_STEP_DOWN_TIERS = (32768, 16384, 8192, 4096)
+
+
+def _max_tokens_limit_from_error(data: Any, status: int, requested: int) -> int | None:
+    """Detect HTTP 400 max_tokens upper-bound rejections and return a lower budget."""
+    if status != 400 or requested <= 4096 or _is_context_overflow(data, status):
+        return None
+    message = _extract_error_message(data, status).lower()
+    if not re.search(r"\b(?:max_tokens|max_output_tokens|max_completion_tokens)\b", message):
+        return None
+    if re.search(
+        r"budget_tokens|(?:must|should)\s+(?:be\s+)?(?:greater|larger|more)\s+than|"
+        r"must\s+exceed|at\s+least|positive\s+integer",
+        message,
+    ):
+        return None
+    upper_bound_hint = re.search(
+        r"exceed|too\s+(?:large|big|high)|maximum|at\s+most|no\s+more\s+than|"
+        r"(?:not|cannot|can't)\s+(?:be\s+)?(?:greater|larger|more)\s+than|"
+        r"less\s+than\s+or\s+equal|valid\s+range|between\s+\d+\s+and\s+\d+|<=|>\s*\d+",
+        message,
+    )
+    if not upper_bound_hint:
+        return None
+    patterns = (
+        r"(?:valid\s+range[^0-9]{0,30}\[\s*\d+\s*,\s*|between\s+\d+\s+and\s+)(\d+)",
+        r"(?:<=|at\s+most|no\s+more\s+than|(?:not|cannot|can't)\s+(?:be\s+)?(?:greater|larger|more)\s+than|less\s+than\s+or\s+equal\s+to?)\s*(\d+)",
+        r"(?:exceeds?(?:\s+the)?\s+(?:model'?s?\s+)?(?:maximum|max|limit)(?:\s+allowed)?(?:\s+of|\s+value|\s*:)?|maximum(?:\s+allowed)?(?:\s+output)?(?:\s+tokens?)?(?:\s+is|\s+of|\s*:)?)\s*\(?(\d+)\)?",
+        r"\b(?:max_tokens|max_output_tokens|max_completion_tokens)\b[^0-9]{0,20}\d+\s*>\s*(\d+)",
+    )
+    candidates: list[int] = []
+    for pattern in patterns:
+        for match in re.finditer(pattern, message):
+            value = int(match.group(1))
+            if 256 <= value < requested:
+                candidates.append(value)
+    if candidates:
+        return max(candidates)
+    for tier in _MAX_TOKENS_STEP_DOWN_TIERS:
+        if tier < requested:
+            return tier
+    return None
+
+
 def _normalize_usage(usage: dict[str, Any]) -> dict[str, int]:
     normalized = {}
     for source, target in (

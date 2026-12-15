@@ -119,7 +119,7 @@ pepsicode
 
 `reasoningMode` 可设为 `none`（默认参数）、`budget`（`thinking.budget_tokens`）、`budget_effort`（预算与 `output_config.effort`）、`adaptive`（自适应 `thinking` + `output_config.effort`）、`output_effort`（只发送 `output_config.effort`）或 `effort`（启用 `thinking` + `output_config.effort`）。显式使用 `budget` 模式时，客户端的 `low/medium/high` 预算分别为 1024/4096/16384，输出上限必须大于思考预算。能力声明应与服务端实际支持保持一致，参考 [DeepSeek 参数说明](https://api-docs.deepseek.com/guides/anthropic_api/) 和 [Kimi 参数参考](https://platform.kimi.com/docs/api/messages)。
 
-模型列表返回 `context_window` / `context_length` 和 `max_output_tokens` 时，自动随模型切换使用这些能力。默认单次输出预算取模型最大输出和 65536 两者的较小值，避免把模型的整个上限用于每次请求；未提供最大输出时回退到 8192，显式思考预算较大时额外预留回答空间。如果接口没有提供上限而实际支持不足 8192，需按服务商文档手动设置。可以在服务商配置中设定 `maxOutputTokens` 或使用 `PEPSI_CODE_MAX_OUTPUT_TOKENS` 覆盖；显式设置超过模型有效上限时会报错。终端模型菜单可查看接口提供的容量，管道模式下 `/model` 还显示基础输出预算。上下文窗口缺失时沿用本地默认或估算容量。
+模型列表返回 `context_window` / `context_length` / `max_context_length` / `max_model_len` 和 `max_output_tokens` / `max_tokens` / `max_completion_tokens` / `output_token_limit`（含 `limits` / `top_provider` / `capabilities` 中的同名字段）时，自动随模型切换使用这些能力。默认单次输出预算取模型最大输出和 65536 两者的较小值，避免把模型的整个上限用于每次请求；未提供最大输出时回退到 32768，显式思考预算较大时额外预留回答空间。如果接口没有提供上限而实际支持不足 32768 且返回 HTTP 400 的 `max_tokens` 超限错误，客户端会在当前会话内自动按服务端上限或阶梯降级重试并记忆该模型的有效上限；也可按服务商文档在配置中显式设定 `maxOutputTokens` 或使用 `PEPSI_CODE_MAX_OUTPUT_TOKENS` 覆盖（显式设置超过模型有效上限时会报错）。终端模型菜单可查看接口提供的容量，管道模式下 `/model` 还显示基础输出预算及其来源。上下文窗口缺失时沿用本地默认或估算容量。
 
 `models` 中的 `contextWindow` 和 `maxOutputTokens` 是对应模型在当前服务商上的实际限制，优先于接口返回值，适合代理或自建服务限制较低的情况。请求实际输出预算还会根据当前输入估算和剩余窗口缩小；输入占用接近窗口时自动压缩或提示无法安全压缩，估算仍可能与服务商计数不同。模型菜单标注 `config`（手动配置）、`api`（接口）、`last-api`（本次刷新失败后的上次接口数据）或 `cache`（磁盘缓存）。API 成功返回的限制会按接口及凭据身份隔离缓存在用户目录，最多保留 7 天；缓存只补充同一模型的能力，不证明模型当前可用。
 

@@ -135,11 +135,22 @@ def _fetch_stream_step(
     accumulate: Callable = _accumulate_stream_tokens,
 ) -> _FetchedStep:
     thinking_blocks: list[dict[str, Any]] = []
+    block_types: list[str] = []
     stream_stop_reason: str | None = None
+
+    def record_block_type(kind: str) -> None:
+        if kind not in block_types:
+            block_types.append(kind)
 
     def on_stream_token(token: StreamToken) -> None:
         nonlocal stream_stop_reason
         raise_if_cancelled()
+        if token.type == "thinking":
+            record_block_type("thinking")
+        elif token.type == "text" and token.content:
+            record_block_type("text")
+        elif token.type == "tool_use":
+            record_block_type("tool_use")
         if token.type == "done":
             stream_stop_reason = token.stop_reason
         if token.type == "retry":
@@ -170,8 +181,18 @@ def _fetch_stream_step(
             on_token=on_stream_token,
             thinking_blocks=thinking_blocks,
         )
+    if thinking_blocks:
+        record_block_type("thinking")
+    if raw_text:
+        record_block_type("text")
+    if parsed_calls:
+        record_block_type("tool_use")
     parsed_text, text_kind = parse_assistant_text(raw_text)
-    diagnostics = StepDiagnostics(stopReason=stream_stop_reason) if stream_stop_reason is not None else None
+    diagnostics = (
+        StepDiagnostics(stopReason=stream_stop_reason, blockTypes=block_types)
+        if stream_stop_reason is not None or block_types
+        else None
+    )
     if parsed_calls:
         step = AgentStep(
             type="tool_calls",

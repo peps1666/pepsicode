@@ -87,12 +87,23 @@ def _unfinished_step(
     permissions: PermissionManager | None,
     agent_scope: str,
     callback: Callable[[str], None] | None = None,
+    *,
+    max_tokens: int | None = None,
+    max_tokens_source: str | None = None,
 ) -> list[ChatMessage] | None:
     if reason not in {"max_tokens", "stream_incomplete", "pause_turn", "refusal"}:
         return None
     message = (
         f"Model step stopped with {reason}; the task is incomplete and no tools from this response were dispatched."
     )
+    if reason == "max_tokens" and isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
+        source_note = f", source={max_tokens_source}" if max_tokens_source else ""
+        hint = (
+            "; set maxOutputTokens or PEPSI_CODE_MAX_OUTPUT_TOKENS to adjust"
+            if max_tokens_source in {"fallback", "probed"}
+            else ""
+        )
+        message += f" (max_tokens={max_tokens}{source_note}{hint})"
     if text:
         messages.append({"role": "assistant_progress", "content": text})
     messages.append({"role": "assistant", "content": message, "isError": True, "finishReason": reason})
@@ -207,8 +218,7 @@ def _handle_assistant_step(
         return None
 
     if (
-        not fetched.stream_mode
-        and _is_recoverable_thinking_stop(
+        _is_recoverable_thinking_stop(
             is_empty=is_empty,
             stop_reason=diagnostics.stopReason if diagnostics else None,
             block_types=diagnostics.blockTypes if diagnostics else None,

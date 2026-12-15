@@ -20,6 +20,7 @@ from pepsicode.llm.anthropic_sse import (  # noqa: F401 - compatibility exports
 from pepsicode.llm.anthropic_wire import (  # noqa: F401 - compatibility exports
     _extract_error_message,
     _is_context_overflow,
+    _max_tokens_limit_from_error,
     _normalize_usage,
     _push_anthropic_message,
     _read_json_body,
@@ -36,6 +37,7 @@ from pepsicode.llm.model_settings import (  # noqa: F401 - compatibility exports
     image_input_error,
     model_capabilities,
     model_selection_error,
+    output_token_limit_source,
     reasoning_request_fields,
     request_output_tokens,
 )
@@ -115,6 +117,8 @@ class AnthropicModelAdapter:
         self.tools = tools
         # Last token usage reported by the API ({"input_tokens", "output_tokens"}).
         self.last_usage: dict[str, int] | None = None
+        self.last_request_max_tokens: int | None = None
+        self.last_request_max_tokens_source: str | None = None
 
     def _fit_output_to_context(self, body: dict, model: str) -> None:
         window = model_capabilities(self.runtime, model).get("contextWindow")
@@ -154,17 +158,59 @@ class AnthropicModelAdapter:
             )
         body["max_tokens"] = min(body["max_tokens"], room)
 
+    def _record_request_budget(self, request: urllib.request.Request, model: str) -> None:
+        try:
+            body = json.loads(request.data) if isinstance(request.data, (bytes, bytearray, str)) else {}
+        except ValueError:
+            body = {}
+        max_tokens = body.get("max_tokens") if isinstance(body, dict) else None
+        self.last_request_max_tokens = (
+            max_tokens if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) else None
+        )
+        self.last_request_max_tokens_source = output_token_limit_source(self.runtime, model)
+
+    def _can_step_down_output_tokens(self, model: str) -> bool:
+        return (
+            self.runtime.get("maxOutputTokens") is None
+            and model_capabilities(self.runtime, model).get("maxOutputTokens") is None
+        )
+
+    def _step_down_output_tokens(self, model: str, request: urllib.request.Request, data: Any, status: int) -> bool:
+        if not self._can_step_down_output_tokens(model):
+            return False
+        try:
+            body = json.loads(request.data) if isinstance(request.data, (bytes, bytearray, str)) else {}
+        except ValueError:
+            return False
+        requested = body.get("max_tokens") if isinstance(body, dict) else None
+        if not isinstance(requested, int) or isinstance(requested, bool):
+            return False
+        lowered = _max_tokens_limit_from_error(data, status, requested)
+        if lowered is None:
+            return False
+        thinking = body.get("thinking", {})
+        thinking_budget = thinking.get("budget_tokens", 0) if isinstance(thinking, dict) else 0
+        min_allowed = max(256, thinking_budget + 1 if isinstance(thinking_budget, int) else 0)
+        if lowered < min_allowed or lowered >= requested:
+            return False
+        probed = self.runtime.setdefault("_probedMaxOutputTokens", {})
+        if isinstance(probed, dict):
+            probed[model] = lowered
+        return True
+
     def _build_request(
         self, model: str, system_message: str, converted_messages: list[dict[str, Any]]
     ) -> urllib.request.Request:
-        return build_request(
+        request = build_request(
             self.runtime, self.tools, model, system_message, converted_messages, self._fit_output_to_context
         )
+        self._record_request_budget(request, model)
+        return request
 
     def _build_stream_request(
         self, model: str, system_message: str, converted_messages: list[dict[str, Any]]
     ) -> urllib.request.Request:
-        return build_request(
+        request = build_request(
             self.runtime,
             self.tools,
             model,
@@ -173,6 +219,8 @@ class AnthropicModelAdapter:
             self._fit_output_to_context,
             stream=True,
         )
+        self._record_request_budget(request, model)
+        return request
 
     def _send(self, request: urllib.request.Request) -> tuple[Any, int]:
         """Send a request with backoff retries.  Returns (json_data, status)."""
@@ -252,11 +300,14 @@ class AnthropicModelAdapter:
         if problem:
             raise RuntimeError(problem)
         system_message, converted_messages = _to_anthropic_messages(messages)
-        request = self._build_stream_request(self.runtime["model"], system_message, converted_messages)
+        active_model = self.runtime["model"]
+        request = self._build_stream_request(active_model, system_message, converted_messages)
 
         # Retry only before a stream has begun. Never replay emitted tool calls or text.
         max_retries = _get_retry_limit()
-        for attempt in range(max_retries + 1):
+        step_down_attempts = 0
+        attempt = 0
+        while attempt <= max_retries:
             raise_if_cancelled()
             retry_after = None
             self.last_usage = None
@@ -275,6 +326,10 @@ class AnthropicModelAdapter:
                     error.close()
                 if _is_context_overflow(data, status):
                     raise ContextOverflowError(_extract_error_message(data, status)) from error
+                if step_down_attempts < 4 and self._step_down_output_tokens(active_model, request, data, status):
+                    step_down_attempts += 1
+                    request = self._build_stream_request(active_model, system_message, converted_messages)
+                    continue
                 if not _should_retry_status(status) or attempt >= max_retries:
                     if status == OVERLOAD_STATUS:
                         raise ServiceOverloadError(_extract_error_message(data, status)) from error
@@ -299,6 +354,7 @@ class AnthropicModelAdapter:
                 },
             )
             _sleep(delay)
+            attempt += 1
 
     @recorded_stream
     def _stream_attempt(self, request) -> Generator[StreamToken, None, None]:
@@ -361,15 +417,29 @@ class AnthropicModelAdapter:
         if problem:
             raise RuntimeError(problem)
         system_message, converted_messages = _to_anthropic_messages(messages)
-        request = self._build_request(self.runtime["model"], system_message, converted_messages)
+        active_model = self.runtime["model"]
+        request = self._build_request(active_model, system_message, converted_messages)
         data, status = self._send(request)
+        step_down_attempts = 0
+        while step_down_attempts < 4 and self._step_down_output_tokens(active_model, request, data, status):
+            step_down_attempts += 1
+            request = self._build_request(active_model, system_message, converted_messages)
+            data, status = self._send(request)
 
         # Service overloaded: try the configured fallback model once.
         if status == OVERLOAD_STATUS:
             fallback = self.runtime.get("fallbackModel")
-            if fallback and fallback != self.runtime["model"]:
-                fallback_request = self._build_request(fallback, system_message, converted_messages)
+            if fallback and fallback != active_model:
+                active_model = fallback
+                fallback_request = self._build_request(active_model, system_message, converted_messages)
                 data, status = self._send(fallback_request)
+                fallback_step_downs = 0
+                while fallback_step_downs < 4 and self._step_down_output_tokens(
+                    active_model, fallback_request, data, status
+                ):
+                    fallback_step_downs += 1
+                    fallback_request = self._build_request(active_model, system_message, converted_messages)
+                    data, status = self._send(fallback_request)
             if status == OVERLOAD_STATUS:
                 raise ServiceOverloadError(_extract_error_message(data, status))
 
