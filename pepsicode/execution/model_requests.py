@@ -24,8 +24,16 @@ def model_timeout(default):
     return default
 
 
-def _begin(scope, request):
-    body = json.loads(request.data)
+def _request_body(request):
+    attached = getattr(request, "_pepsi_body", None)
+    if isinstance(attached, dict):
+        return attached
+    return json.loads(request.data)
+
+
+def _begin(scope, request, body=None):
+    if body is None:
+        body = _request_body(request)
     request_id = uuid.uuid4().hex
     url = urlsplit(request.full_url)
     scope.record("model/prepared", request_id=request_id, endpoint=f"{url.scheme}://{url.netloc}{url.path}", body=body)
@@ -39,10 +47,10 @@ def recorded_request(function):
         if scope is None:
             return function(self, request)
         self._usage_recorded = False
-        body = json.loads(request.data)
+        body = _request_body(request)
         gate = scope.budget.request(scope, body) if scope.budget else nullcontext()
         with gate:
-            request_id, body = _begin(scope, request)
+            request_id, body = _begin(scope, request, body)
             try:
                 data, status = function(self, request)
                 from pepsicode.llm.anthropic_adapter import _normalize_usage
@@ -77,9 +85,10 @@ def recorded_stream(function):
             yield from function(self, request)
             return
         self._usage_recorded = False
-        gate = scope.budget.request(scope, json.loads(request.data)) if scope.budget else nullcontext()
+        body = _request_body(request)
+        gate = scope.budget.request(scope, body) if scope.budget else nullcontext()
         with gate:
-            request_id, body = _begin(scope, request)
+            request_id, body = _begin(scope, request, body)
             succeeded = False
             failure = None
             try:

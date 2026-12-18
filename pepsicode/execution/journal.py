@@ -17,16 +17,31 @@ class ExecutionJournal:
     def __init__(self, path: Path):
         self.path = path
         self._lock = threading.RLock()
+        self._dir_ready = False
+
+    @staticmethod
+    def _requires_fsync(event: str, data: dict[str, Any]) -> bool:
+        if event == "tool/started":
+            return bool(data.get("mutating", True))
+        if event in {"recovery/pending", "tool/reconciled"} or event.endswith(("/prepared", "/committed")):
+            return True
+        if event == "tool/settled":
+            return data.get("state") == "unknown" or data.get("effect_state") == "unknown"
+        return False
 
     def append(self, event: str, **data: Any) -> None:
         record = {"event": event, "time": time.time(), **data}
         payload = json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n"
+        sync = self._requires_fsync(event, data)
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if not self._dir_ready:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._dir_ready = True
             with self.path.open("a", encoding="utf-8", newline="") as stream:
                 stream.write(payload)
                 stream.flush()
-                os.fsync(stream.fileno())
+                if sync:
+                    os.fsync(stream.fileno())
 
     @staticmethod
     def read(path: Path) -> list[dict]:

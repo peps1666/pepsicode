@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import platform
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -11,27 +10,72 @@ from pepsicode.context.instructions import load_agent_instructions
 from pepsicode.prompts import load_harness_instructions
 
 PROMPT_FORMAT_VERSION = 3
+_TOP_ENTRIES_CACHE: dict[str, tuple[int, str]] = {}
+
+
+def _resolve_git_head_file(cwd_path: Path) -> Path | None:
+    dot_git = cwd_path / ".git"
+    if dot_git.is_dir():
+        return dot_git / "HEAD"
+    if dot_git.is_file():
+        try:
+            first_line = dot_git.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+        except (OSError, IndexError):
+            return None
+        if first_line.startswith("gitdir:"):
+            raw = first_line[len("gitdir:") :].strip()
+            git_dir = Path(raw)
+            if not git_dir.is_absolute():
+                git_dir = (cwd_path / git_dir).resolve()
+            return git_dir / "HEAD"
+    return None
 
 
 def _git_branch(cwd_path: Path) -> str | None:
-    """Return the current git branch, or None if not a git repo."""
-    if not (cwd_path / ".git").exists():
+    """Return the current git branch by reading .git/HEAD directly (no subprocess)."""
+    head_file = _resolve_git_head_file(cwd_path)
+    if head_file is None:
         return None
     try:
-        from pepsicode.subprocess_utils import run as _run
-
-        result = _run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=str(cwd_path),
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+        head = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
         return None
-    branch = result.stdout.strip()
-    return branch or None
+    if not head:
+        return None
+    if head.startswith("ref:"):
+        ref = head[len("ref:") :].strip()
+        prefix = "refs/heads/"
+        return ref[len(prefix) :] if ref.startswith(prefix) else ref
+    return "HEAD"
+
+
+def _top_level_entries_preview(cwd_path: Path) -> str:
+    key = str(cwd_path)
+    try:
+        mtime_ns = cwd_path.stat().st_mtime_ns
+    except OSError:
+        return ""
+    cached = _TOP_ENTRIES_CACHE.get(key)
+    if cached is not None and cached[0] == mtime_ns:
+        return cached[1]
+    try:
+        with os.scandir(cwd_path) as it:
+            entries = sorted(
+                entry.name + ("/" if entry.is_dir(follow_symlinks=True) else "")
+                for entry in it
+                if not entry.name.startswith(".")
+            )
+    except OSError:
+        return ""
+    preview = ""
+    if entries:
+        preview = ", ".join(entries[:20])
+        if len(entries) > 20:
+            preview += f", … (+{len(entries) - 20} more)"
+    if len(_TOP_ENTRIES_CACHE) >= 64:
+        _TOP_ENTRIES_CACHE.clear()
+    _TOP_ENTRIES_CACHE[key] = (mtime_ns, preview)
+    return preview
 
 
 def _environment_info(cwd_path: Path) -> str:
@@ -49,15 +93,9 @@ def _environment_info(cwd_path: Path) -> str:
     branch = _git_branch(cwd_path)
     if branch:
         lines.append(f"- Git branch: {branch}")
-    try:
-        entries = sorted(p.name + ("/" if p.is_dir() else "") for p in cwd_path.iterdir() if not p.name.startswith("."))
-        if entries:
-            preview = ", ".join(entries[:20])
-            if len(entries) > 20:
-                preview += f", … (+{len(entries) - 20} more)"
-            lines.append(f"- Top-level entries: {preview}")
-    except OSError:
-        pass
+    preview = _top_level_entries_preview(cwd_path)
+    if preview:
+        lines.append(f"- Top-level entries: {preview}")
     return "\n".join(lines)
 
 

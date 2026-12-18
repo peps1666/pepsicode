@@ -81,6 +81,7 @@ SLASH_COMMANDS = [
     SlashCommand("/config-paths", "/config-paths", "Show settings file paths.", "Status"),
     SlashCommand("/permissions", "/permissions", "选择权限模式，√ 标记当前模式。", "Status"),
     SlashCommand("/permissions", "/permissions default", "选择此工作区新会话的默认权限。", "Status"),
+    SlashCommand("/verify", "/verify [auto|adaptive|always|off]", "查看或切换任务测试收尾模式。", "Status"),
     # Files
     SlashCommand("/ls", "/ls [path]", "List files in a directory.", "Files"),
     SlashCommand("/grep", "/grep <pattern>::[path]", "Search text in files.", "Files"),
@@ -227,6 +228,23 @@ def try_handle_local_command(
                 f"local hooks: {LOCAL_HOOKS_FILE}",
                 f"compat fallback: {CLAUDE_SETTINGS_PATH}",
             ]
+        )
+
+    if user_input.split() and user_input.split()[0] == "/verify":
+        if runtime is None:
+            return "Runtime configuration unavailable."
+        parts = user_input.split()
+        valid_modes = ("auto", "adaptive", "always", "off")
+        if len(parts) > 2 or (len(parts) == 2 and parts[1] not in valid_modes):
+            return "Usage: /verify [auto|adaptive|always|off]"
+        if len(parts) == 2:
+            runtime["verificationMode"] = parts[1]
+        current = runtime.get("verificationMode", "always" if runtime.get("verifierEnabled") else "auto")
+        return (
+            f"测试收尾模式: {current}\n"
+            "auto / adaptive · 按需自适应：开发改动按涉及包跑测试，日常聊天与纯文档修改不跑测试\n"
+            "always · 强制验收：每轮强制执行项目验证与任务验收\n"
+            "off · 关闭自动验证：仅在存在显式验收条件时执行检查"
         )
 
     if user_input.split() and user_input.split()[0] == "/permissions":

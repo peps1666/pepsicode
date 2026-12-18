@@ -6,6 +6,7 @@ import json
 import uuid
 from dataclasses import asdict
 from functools import wraps
+from pathlib import Path
 
 from pepsicode.core.acceptance_runner import evaluate_criterion, recheck_file_versions
 from pepsicode.core.loop_engine import VerificationResult
@@ -13,6 +14,7 @@ from pepsicode.core.session_tree import current_session
 from pepsicode.core.task_control import edit_control, pending_questions, snapshot
 from pepsicode.core.task_delivery import _DELIVERED_STATUSES as _DELIVERED_STATUSES
 from pepsicode.core.task_delivery import delivered_acceptance_root
+from pepsicode.core.verification_discovery import is_docs_only_changes
 from pepsicode.core.workspace_state import digest, summary, task_paths, workspace_state
 from pepsicode.execution.filesystem import FILES
 from pepsicode.execution.runtime import current_scope
@@ -113,22 +115,49 @@ class TaskVerifier:
         ):
             return self._verify_worker_reports(session, task)
         mode = self.runtime.get("verificationMode", "always" if self.runtime.get("verifierEnabled") else "auto")
-        plain_answer = (
+        turn_mutated_start = getattr(self.project, "turn_mutated_start", 0)
+        if not isinstance(turn_mutated_start, int) or isinstance(turn_mutated_start, bool):
+            turn_mutated_start = 0
+        turn_start_count = getattr(self.project, "turn_start_count", 0)
+        if not isinstance(turn_start_count, int) or isinstance(turn_start_count, bool):
+            turn_start_count = 0
+        has_explicit_contract = bool(
             task
-            and task["kind"] == "answer"
-            and not task["criteria"]
-            and not task.get("required_artifacts")
-            and not task.get("requirements", {}).get("behavior")
+            and (
+                task["criteria"]
+                or task.get("required_artifacts")
+                or task.get("requirements", {}).get("behavior")
+                or self.runtime.get("verificationPreparationCommands")
+            )
+        )
+        plain_answer = bool(task and task["kind"] == "answer" and not has_explicit_contract)
+        behavior_driven_answer = bool(
+            task
+            and task["kind"] != "answer"
+            and not has_explicit_contract
+            and mode in {"auto", "adaptive", "off"}
+            and tools.mutation_count <= turn_start_count
+            and not (
+                mode in {"auto", "adaptive"}
+                and self.runtime.get("verificationCommands")
+                and tools.mutation_count > self.project.start_count
+            )
         )
         if (
             plain_answer
-            and session is not None
-            and _allows_conversational_answer_bypass(session)
-            and tools.mutation_count <= self.project.turn_start_count
+            and tools.mutation_count <= turn_start_count
+            and (
+                (session is not None and _allows_conversational_answer_bypass(session))
+                or (
+                    mode in {"auto", "adaptive", "off"}
+                    and tools.mutation_count > self.project.start_count
+                    and not (mode in {"auto", "adaptive"} and self.runtime.get("verificationCommands"))
+                )
+            )
         ):
-            # QQ conversation makes no claim about project behavior. Prior
-            # unverified work still remains pending for the next coding task;
-            # it must not force repository snapshots after every chat reply.
+            # Everyday chat / Q&A makes no claim about project behavior. Prior
+            # unverified work remains pending for the next coding task; it must
+            # not force repository snapshots or full tests after a chat reply.
             return self._verify(
                 messages=messages,
                 tools=tools,
@@ -141,17 +170,68 @@ class TaskVerifier:
                     reason_code="conversation_answer",
                 ),
             )
+        if behavior_driven_answer:
+            # Behavior-driven boundary: when no workspace mutations occurred in
+            # this turn and no explicit artifact/acceptance contract exists,
+            # treat the turn as a conversational answer rather than rejecting on
+            # keyword-inferred task kind.
+            return self._verify(
+                messages=messages,
+                tools=tools,
+                cwd=cwd,
+                permissions=permissions,
+                project_report=VerificationResult(
+                    False,
+                    "No workspace changes in this turn; treated as answer without running tests",
+                    status="not_run",
+                    reason_code="no_workspace_changes",
+                ),
+                behavior_driven_answer=True,
+            )
         if (
             task
             and task["kind"] == "answer"
             and task.get("classification", {}).get("read_only_request")
             and (not task["criteria"] or task.get("classification", {}).get("source") == "human_instruction")
         ) or (
-            plain_answer and (mode == "off" or (mode == "auto" and tools.mutation_count <= self.project.start_count))
+            plain_answer
+            and (mode == "off" or (mode in {"auto", "adaptive"} and tools.mutation_count <= self.project.start_count))
         ):
             # An explanation makes no workspace-behavior claim. Do not scan a
             # large or partially unreadable repository merely to answer it.
             return self._verify(messages=messages, tools=tools, cwd=cwd, permissions=permissions)
+        turn_paths = list(getattr(tools, "mutated_paths", ())[turn_mutated_start:])
+        lightweight_edit = bool(
+            task
+            and task["kind"] in {"change", "operation"}
+            and not has_explicit_contract
+            and not self.runtime.get("verificationCommands")
+            and tools.mutation_count > turn_start_count
+            and (
+                mode == "off"
+                or (
+                    mode in {"auto", "adaptive"}
+                    and turn_paths
+                    and is_docs_only_changes(Path(cwd).resolve(), turn_paths)
+                )
+            )
+        )
+        if lightweight_edit:
+            light_report = VerificationResult(
+                False,
+                "Documentation or asset edit only; project tests not run"
+                if mode in {"auto", "adaptive"}
+                else "Verification disabled",
+                status="not_run",
+                reason_code="docs_only" if mode in {"auto", "adaptive"} else "disabled",
+            )
+            return self._verify(
+                messages=messages,
+                tools=tools,
+                cwd=cwd,
+                permissions=permissions,
+                project_report=light_report,
+            )
         try:
             acceptance_root, delivered_head, delivered_problem = delivered_acceptance_root(
                 session, task, current_scope()
@@ -280,7 +360,17 @@ class TaskVerifier:
         }
         return report
 
-    def _verify(self, *, messages, tools, cwd, permissions, project_report=None, acceptance_root=None):
+    def _verify(
+        self,
+        *,
+        messages,
+        tools,
+        cwd,
+        permissions,
+        project_report=None,
+        acceptance_root=None,
+        behavior_driven_answer=False,
+    ):
         task = snapshot().get("task")
         ref = (task["id"], task["revision"]) if task else None
         if project_report is not None:
@@ -322,6 +412,24 @@ class TaskVerifier:
             return VerificationResult(
                 False, "Required user question remains unanswered", status="blocked", reason_code="awaiting_user"
             )
+        if behavior_driven_answer and not any(
+            item.get("task_id") == task["id"] and item.get("required", True) and item["status"] != "completed"
+            for item in state.get("todos", [])
+        ):
+            with edit_control() as state:
+                latest = state["task"]
+                if (latest["id"], latest["revision"]) != ref or latest.get("admitted_revision") != latest["revision"]:
+                    return VerificationResult(
+                        False,
+                        "New steering invalidated the answer revision",
+                        status="failed",
+                        reason_code="stale_task_revision",
+                    )
+                latest["status"] = "answered"
+                latest["acceptance"] = None
+                latest["evidence"] = []
+                latest["assurance"] = "no_workspace_changes"
+            return report
         if task["kind"] == "answer" and (
             (
                 task.get("classification", {}).get("read_only_request")
@@ -360,6 +468,70 @@ class TaskVerifier:
                 reason_code="pending_todos",
             )
         if not task["criteria"]:
+            mode = self.runtime.get("verificationMode", "always" if self.runtime.get("verifierEnabled") else "auto")
+            adaptive_candidate = tools.mutation_count > self.project.turn_start_count and (
+                (mode in {"auto", "adaptive"} and (report.ok or report.reason_code in {"docs_only", "no_checks"}))
+                or (mode == "off" and report.reason_code == "disabled")
+            )
+            if adaptive_candidate:
+                for artifact in task.get("required_artifacts", []):
+                    path = artifact["path"]
+                    context = ToolContext(
+                        str(acceptance_root) if acceptance_root is not None else cwd,
+                        permissions=permissions,
+                        execution=scope,
+                    )
+                    if FILES.snapshot(context, path, observe=False).content is None:
+                        return VerificationResult(
+                            False,
+                            f"Required artifact is absent: {path}",
+                            "Create and inspect the requested artifact; unrelated existing files cannot substitute.",
+                            status="failed",
+                            reason_code="missing_required_artifact",
+                        )
+                if task.get("requirements", {}).get("behavior"):
+                    return VerificationResult(
+                        False,
+                        "Behavior still lacks a targeted check",
+                        "Add a behavior command; static artifacts cannot prove this structured requirement.",
+                        status="failed",
+                        reason_code="behavior_unverified",
+                    )
+                assurance = (
+                    "project_verified"
+                    if report.ok
+                    else "artifact_checked"
+                    if report.reason_code == "docs_only"
+                    else "unverified_edit"
+                )
+                with edit_control() as control:
+                    latest = control["task"]
+                    if (latest["id"], latest["revision"]) != ref or latest.get("admitted_revision") != latest[
+                        "revision"
+                    ]:
+                        return VerificationResult(
+                            False,
+                            "Task changed during verification; admit the new instruction and recheck",
+                            status="failed",
+                            reason_code="stale_task_revision",
+                        )
+                    latest["status"] = "complete"
+                    latest["assurance"] = assurance
+                    latest["evidence"] = []
+                reason = (
+                    report.reason
+                    if report.ok
+                    else "Documentation/asset changes completed without project tests"
+                    if report.reason_code == "docs_only"
+                    else "Changes completed; no project checks configured or enabled"
+                )
+                return VerificationResult(
+                    True,
+                    reason,
+                    report.details,
+                    status="passed",
+                    reason_code=report.reason_code or "adaptive_complete",
+                )
             return VerificationResult(
                 False,
                 "The requested task has no acceptance conditions yet",

@@ -119,6 +119,10 @@ class ContextManager:
     summarizer: Any = None
     # Supplies the current task-control snapshot for recovery evidence.
     recovery_provider: RecoveryProvider | None = field(default=None, repr=False, compare=False)
+    # Per-message token estimate cache keyed by id(msg) and validated by object identity.
+    _token_cache: dict[int, tuple[Any, Any, Any, Any, int, int]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def __post_init__(self):
         if self.context_window == 0:
@@ -146,6 +150,7 @@ class ContextManager:
         self.last_compaction_error = ""
         self.actual_input_tokens = 0
         self.actual_output_tokens = 0
+        self._token_cache.clear()
         self.update_runtime_state(workspace, permissions)
 
     def _summarize_dropped(self, dropped: list[dict[str, Any]], previous: str = "") -> tuple[str, int, int]:
@@ -187,6 +192,29 @@ class ContextManager:
 
         self.recovery_state.observe_tool_result(tool_name, arguments, output, ok, status=status)
 
+    def _estimate_message_tokens_cached(self, msg: dict[str, Any]) -> int:
+        key = id(msg)
+        role = msg.get("role")
+        content = msg.get("content")
+        tool_input = msg.get("input")
+        blocks = msg.get("blocks")
+        images_len = len(msg.get("images", ()))
+        cached = self._token_cache.get(key)
+        if (
+            cached is not None
+            and cached[0] == role
+            and cached[1] is content
+            and cached[2] is tool_input
+            and cached[3] is blocks
+            and cached[4] == images_len
+        ):
+            return cached[5]
+        tokens = estimate_message_tokens(msg)
+        if len(self._token_cache) >= 2048:
+            self._token_cache.clear()
+        self._token_cache[key] = (role, content, tool_input, blocks, images_len, tokens)
+        return tokens
+
     def get_stats(self) -> ContextStats:
         """Calculate current context statistics."""
         if not self.messages:
@@ -194,13 +222,13 @@ class ContextManager:
                 context_window=self.context_window,
             )
 
-        # Count tokens
+        # Count tokens (with O(1) identity-validated cache for unchanged messages)
         system_tokens = 0
         conversation_tokens = 0
         tool_calls = 0
 
         for msg in self.messages:
-            msg_tokens = estimate_message_tokens(msg)
+            msg_tokens = self._estimate_message_tokens_cached(msg)
             if msg.get("role") == "system":
                 system_tokens += msg_tokens
             else:

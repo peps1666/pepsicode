@@ -47,7 +47,7 @@ python -m pip install -e ".[intelligence]"
 
 ## 2. 修改后的自动验证与修复
 
-默认 `verificationMode: "auto"`：存在工具调用产生的待验证修改时，运行项目检查。Python 检查以实际测试文件或 pytest 配置为依据，只有名为 `tests` 的目录不会触发 pytest。递归寻找 `package.json` 中的 `typecheck`、`lint`、`test`、`build` 脚本；按最近的 `packageManager` 声明或锁文件选择 npm、pnpm、yarn、bun，无依据时使用 npm，声明冲突时要求显式选择。其他框架和工具链直接使用自定义 argv 命令。
+默认 `verificationMode: "auto"`（亦支持别名 `"adaptive"`）：按实际行为自适应执行项目检查。只要本轮未修改工作区且不存在显式契约（`acceptance` / `task_requirements` / 具名目标产物 / 显式 `verificationCommands` 待验修改），即使提问中包含“重构/优化/修复”等开发词汇，也直接作为回答结单，不扫描全仓、不跑测试、不强制 `task_state`；仅修改文档/静态资源文件（如 `.md`、`.txt`、图片等）时同样跳过代码测试。开发类代码改动存在待验证修改时，自动发现检查会按本轮改动文件涉及的子包/语言收敛范围：Python 检查以实际测试文件或 pytest 配置为依据（只有名为 `tests` 的目录不会触发 pytest）；前端/Node 包递归寻找 `package.json` 中的 `typecheck`、`lint`、`test`、`build` 脚本，按最近的 `packageManager` 声明或锁文件选择 npm、pnpm、yarn、bun，无依据时使用 npm，声明冲突时要求显式选择。其他框架和工具链直接使用自定义 argv 命令。可通过 `/verify [auto|adaptive|always|off]` 在会话中查看或切换模式。
 
 每轮收集各项检查的结果，失败输出进入下一轮模型上下文，代理修复后重新检查。相同失败连续达到 `verificationNoProgressLimit`（默认 2）、达到总轮数或预算上限时停止；Ctrl+C / 桌面停止按钮会中止执行。代理调用澄清工具时立即交还给用户，保留待验证修改，获得回答后再继续。无测试、审批或 Hook 拒绝、未执行和失败均不会显示为通过。终端显示进度，桌面显示可展开的验证报告。
 
@@ -82,7 +82,7 @@ python -m pip install -e ".[intelligence]"
 
 默认深度为 6，目录数量上限为 2000；可按仓库规模调整。`exclude` 接受目录名或项目相对路径，默认跳过依赖、虚拟环境和构建产物目录。达到目录数量上限会明确报错，建议缩小扫描范围或配置命令。自动发现是项目约定的兜底，不替代产品验收标准；检查通过只说明这些检查覆盖的行为通过。
 
-`always` 每轮都检查，`off` 关闭检查。旧 `verifierEnabled: true/false` 分别对应 always/off，显式 `verificationMode` 优先。只读和 Plan 模式不运行验证命令；其余模式沿用命令审批和工具 Hooks。
+`always` 每轮都检查，`off` 关闭自动检查（显式传入的 `acceptance` / `task_requirements` 仍会检查）。旧 `verifierEnabled: true/false` 分别对应 always/off，显式 `verificationMode` 优先。只读和 Plan 模式不运行验证命令；其余模式沿用命令审批和工具 Hooks。
 
 待验证状态和最近的验证报告随会话保存，终端及桌面恢复会话后都会恢复；暂停澄清后重启程序，也不会把草稿误判成“没有修改”。旧版本会话没有这类状态时，历史中存在可能修改项目的工具调用，会保守地重新检查一次。
 

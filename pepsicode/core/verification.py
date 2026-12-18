@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import threading
 from dataclasses import asdict
+from pathlib import Path
 
 from pepsicode.core.acceptance_runner import execution_argv as execution_argv
 from pepsicode.core.acceptance_runner import run_verification_command
@@ -15,7 +16,12 @@ from pepsicode.core.session_tree import checkpoint_messages, current_session
 from pepsicode.core.task_control import begin_task, edit_control, is_continuation, pending_questions, snapshot
 from pepsicode.core.task_verification import TaskVerifier, settle_task, settle_task_failure
 from pepsicode.core.verification_discovery import Check as Check
-from pepsicode.core.verification_discovery import command_timeout, discover_checks
+from pepsicode.core.verification_discovery import (
+    command_timeout,
+    discover_checks,
+    filter_checks_for_paths,
+    is_docs_only_changes,
+)
 from pepsicode.execution.runtime import scoped_turn
 from pepsicode.tooling import ToolContext
 from pepsicode.tools.run_command import run_command_tool
@@ -63,6 +69,7 @@ class ProjectVerifier:
         self.runtime = runtime
         self.start_count = getattr(tools, "verified_mutation_count", 0)
         self.turn_start_count = getattr(tools, "mutation_count", 0)
+        self.turn_mutated_start = len(getattr(tools, "mutated_paths", ()))
         self.cancellation_event = cancellation_event if cancellation_event is not None else threading.Event()
         self.on_tool_start = on_tool_start
         self.on_tool_result = on_tool_result
@@ -70,11 +77,13 @@ class ProjectVerifier:
 
     def verify(self, *, messages, tools, cwd, permissions) -> VerificationResult:
         mode = self.runtime.get("verificationMode", "always" if self.runtime.get("verifierEnabled") else "auto")
-        if mode not in {"auto", "always", "off"}:
-            return VerificationResult(False, "Invalid verificationMode; choose auto, always or off", status="blocked")
+        if mode not in {"auto", "adaptive", "always", "off"}:
+            return VerificationResult(
+                False, "Invalid verificationMode; choose auto, adaptive, always or off", status="blocked"
+            )
         if mode == "off":
             return VerificationResult(False, "Verification disabled", status="not_run", reason_code="disabled")
-        if mode == "auto" and getattr(tools, "mutation_count", 0) <= self.start_count:
+        if mode in {"auto", "adaptive"} and getattr(tools, "mutation_count", 0) <= self.start_count:
             return VerificationResult(
                 False,
                 "No edits or commands in this turn; verification not run",
@@ -85,10 +94,26 @@ class ProjectVerifier:
             return VerificationResult(
                 False, "Read-only/Plan mode; verification commands not run", status="not_run", reason_code="read_only"
             )
+        turn_paths = list(getattr(tools, "mutated_paths", ())[self.turn_mutated_start :])
+        adaptive_discovery = mode in {"auto", "adaptive"} and self.runtime.get("verificationCommands") is None
+        if (
+            adaptive_discovery
+            and getattr(tools, "mutation_count", 0) > self.turn_start_count
+            and turn_paths
+            and is_docs_only_changes(Path(cwd).resolve(), turn_paths)
+        ):
+            return VerificationResult(
+                False,
+                "Documentation or asset edit only; project tests not run",
+                status="not_run",
+                reason_code="docs_only",
+            )
         try:
             checks = discover_checks(
                 cwd, self.runtime.get("verificationCommands"), self.runtime.get("verificationDiscovery")
             )
+            if adaptive_discovery and turn_paths:
+                checks = filter_checks_for_paths(checks, Path(cwd).resolve(), turn_paths)
             timeout = command_timeout(self.runtime.get("verificationTimeout", 120))
         except (ValueError, OSError, TypeError) as error:
             return VerificationResult(False, str(error), status="blocked")
@@ -287,63 +312,73 @@ def _run_verified_turn_once(
     contract_options = {**runtime, **({"taskKind": task_kind} if task_kind is not None else {})}
     task = begin_task(options.get("messages", []), contract_options)
     if task:
-        from pepsicode.core.task_acceptance import validate_criteria
+        from pepsicode.core.task_acceptance import validate_criteria, validate_requirements
+        from pepsicode.execution.filesystem import FILES
 
         inputs = runtime.get("verificationInputs", [])
-        validate_criteria([{"id": str(i), "kind": "file_exists", "path": path} for i, path in enumerate(inputs)])
-        with edit_control() as control:
-            control["task"]["verification_inputs"] = inputs
-    if task and task_requirements is not None:
-        from pepsicode.core.task_acceptance import validate_requirements
+        if inputs:
+            validate_criteria(
+                [{"id": str(i), "kind": "file_exists", "path": path} for i, path in enumerate(inputs)],
+                cwd=options["cwd"],
+            )
+        requirements = (
+            validate_requirements(task_requirements, cwd=options["cwd"]) if task_requirements is not None else None
+        )
+        configured = acceptance if acceptance is not None else runtime.get("taskAcceptance")
+        validated_configured = validate_criteria(configured, cwd=options["cwd"]) if configured is not None else None
 
-        requirements = validate_requirements(task_requirements)
-        with edit_control() as control:
-            control["task"]["requirements"] = requirements
-            control["task"]["required_artifacts"] = [
-                {"path": path, "source": requirements["source"]} for path in requirements.get("artifacts", [])
-            ]
-            if requirements["artifacts"] and not control["task"]["criteria"]:
-                control["task"]["criteria"] = [
-                    {"id": f"required-{i}", "kind": "file_exists", "path": path}
-                    for i, path in enumerate(requirements["artifacts"])
-                ]
-                control["task"]["criteria_revision"] = control["task"]["revision"]
-            for condition in control["task"]["criteria"]:
-                if condition.get("path") in requirements["artifacts"]:
-                    control["task"].setdefault("criterion_sources", {})[condition["id"]] = {
-                        "source": requirements["source"],
-                        "input_id": task["inputs"][-1],
-                        "purpose": "Verify an explicitly required artifact",
+        # Compute baselines before taking the single turn-init control commit.
+        candidate_paths = {item["path"] for item in task.get("file_mentions", [])}
+        active_criteria = validated_configured if validated_configured is not None else task["criteria"]
+        candidate_paths.update(c["path"] for c in active_criteria if c["kind"] == "file_unchanged")
+        existing_baselines = task.get("file_baselines", {})
+        missing_baseline_paths = [path for path in candidate_paths if path not in existing_baselines]
+        baselines = {}
+        if missing_baseline_paths:
+            context = ToolContext(options["cwd"], permissions=options.get("permissions"))
+            baselines = {path: FILES.snapshot(context, path, observe=False).version for path in missing_baseline_paths}
+
+        needs_update = (
+            bool(inputs)
+            or task.get("verification_inputs") != inputs
+            or requirements is not None
+            or validated_configured is not None
+            or bool(baselines)
+        )
+        if needs_update:
+            with edit_control() as control:
+                current = control["task"]
+                current["verification_inputs"] = inputs
+                if requirements is not None:
+                    current["requirements"] = requirements
+                    current["required_artifacts"] = [
+                        {"path": path, "source": requirements["source"]} for path in requirements.get("artifacts", [])
+                    ]
+                    if requirements["artifacts"] and not current["criteria"]:
+                        current["criteria"] = [
+                            {"id": f"required-{i}", "kind": "file_exists", "path": path}
+                            for i, path in enumerate(requirements["artifacts"])
+                        ]
+                        current["criteria_revision"] = current["revision"]
+                    for condition in current["criteria"]:
+                        if condition.get("path") in requirements["artifacts"]:
+                            current.setdefault("criterion_sources", {})[condition["id"]] = {
+                                "source": requirements["source"],
+                                "input_id": task["inputs"][-1],
+                                "purpose": "Verify an explicitly required artifact",
+                            }
+                    if requirements["behavior"] or requirements["artifacts"]:
+                        current["classification"] = {"source": "caller", "locked": True, "kind": "change"}
+                    if (requirements.get("behavior") or requirements["artifacts"]) and current["kind"] == "answer":
+                        current["kind"] = "change"
+                if validated_configured is not None:
+                    current["criteria"] = validated_configured
+                    current["criteria_revision"] = current["revision"]
+                    current["criterion_sources"] = {
+                        c["id"]: {"source": "caller", "input_id": task["inputs"][-1]} for c in current["criteria"]
                     }
-            if requirements["behavior"] or requirements["artifacts"]:
-                control["task"]["classification"] = {"source": "caller", "locked": True, "kind": "change"}
-            if (requirements.get("behavior") or requirements["artifacts"]) and control["task"]["kind"] == "answer":
-                control["task"]["kind"] = "change"
-    configured = acceptance if acceptance is not None else runtime.get("taskAcceptance")
-    if task and configured is not None:
-        from pepsicode.core.task_acceptance import validate_criteria
-
-        with edit_control() as control:
-            control["task"]["criteria"] = validate_criteria(configured)
-            control["task"]["criteria_revision"] = control["task"]["revision"]
-            control["task"]["criterion_sources"] = {
-                c["id"]: {"source": "caller", "input_id": task["inputs"][-1]} for c in control["task"]["criteria"]
-            }
-    if task:
-        from pepsicode.execution.filesystem import FILES
-        from pepsicode.tooling import ToolContext
-
-        current = snapshot()["task"]
-        paths = {item["path"] for item in current.get("file_mentions", [])}
-        paths.update(c["path"] for c in current["criteria"] if c["kind"] == "file_unchanged")
-        context = ToolContext(options["cwd"], permissions=options.get("permissions"))
-        baselines = {
-            path: FILES.snapshot(context, path, observe=False).version
-            for path in paths
-            if path not in current.get("file_baselines", {})
-        }
-        with edit_control() as control:
-            control["task"].setdefault("file_baselines", {}).update(baselines)
+                if baselines:
+                    current.setdefault("file_baselines", {}).update(baselines)
     runtime.pop("_lastVerification", None)
     event = options.get("cancellation_event")
     report = None

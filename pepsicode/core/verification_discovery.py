@@ -24,7 +24,29 @@ DEFAULT_EXCLUDES = {
     "__pycache__",
     ".tox",
     ".pepsi-code",
+    ".evals",
+    ".eval-work",
 }
+NON_CODE_EXTENSIONS = frozenset(
+    {
+        ".md",
+        ".markdown",
+        ".txt",
+        ".rst",
+        ".adoc",
+        ".csv",
+        ".svg",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".pdf",
+        ".docx",
+    }
+)
+PYTHON_EXTENSIONS = frozenset({".py", ".pyi", ".toml", ".ini", ".cfg"})
 PACKAGE_LOCKS = {
     "npm": ("package-lock.json", "npm-shrinkwrap.json"),
     "pnpm": ("pnpm-lock.yaml", "pnpm-workspace.yaml"),
@@ -218,3 +240,75 @@ def discover_checks(cwd: str, configured=None, discovery=None) -> list[Check]:
             label = package.name if package == root else package.relative_to(root).as_posix()
             checks.append(Check(f"{label}: {script}", [manager, "run", script], str(package), {"CI": "1"}))
     return checks
+
+
+def _normalize_changed_path(root: Path, raw: str) -> Path | None:
+    try:
+        candidate = Path(raw)
+        resolved = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+        resolved.relative_to(root)
+        return resolved
+    except (OSError, ValueError):
+        return None
+
+
+def is_docs_only_changes(root: Path, changed_paths) -> bool:
+    """Return True when every recorded mutation targets documentation or static assets."""
+    if not changed_paths:
+        return False
+    resolved_any = False
+    for raw in changed_paths:
+        if raw is None:
+            return False
+        resolved = _normalize_changed_path(root, raw)
+        if resolved is None:
+            return False
+        resolved_any = True
+        if resolved.suffix.lower() not in NON_CODE_EXTENSIONS:
+            return False
+    return resolved_any
+
+
+def filter_checks_for_paths(checks: list[Check], root: Path, changed_paths) -> list[Check]:
+    """Scope auto-discovered checks to packages/ecosystems touched by changed_paths."""
+    if not checks or not changed_paths or any(path is None for path in changed_paths):
+        return checks
+    resolved: list[Path] = []
+    for raw in changed_paths:
+        target = _normalize_changed_path(root, raw)
+        if target is None:
+            return checks
+        resolved.append(target)
+    if not resolved:
+        return checks
+    if all(path.suffix.lower() in NON_CODE_EXTENSIONS for path in resolved):
+        return []
+
+    root = root.resolve()
+    subpackage_cwds = sorted(
+        {Path(check.cwd).resolve() for check in checks if Path(check.cwd).resolve() != root},
+        key=lambda p: len(p.parts),
+        reverse=True,
+    )
+
+    selected: list[Check] = []
+    for check in checks:
+        check_cwd = Path(check.cwd).resolve()
+        is_python = check.name == "Python tests" or check.name.endswith(": Python tests")
+        if check_cwd != root:
+            if any(path.is_relative_to(check_cwd) for path in resolved):
+                selected.append(check)
+            continue
+        if is_python:
+            # Root Python checks apply when Python/config files outside JS-only subpackages changed.
+            if any(
+                path.suffix.lower() in PYTHON_EXTENSIONS
+                and not any(path.is_relative_to(sub) and sub != check_cwd for sub in subpackage_cwds)
+                for path in resolved
+            ):
+                selected.append(check)
+            continue
+        # Root JS/other package check: applies when files outside nested subpackages changed.
+        if any(not any(path.is_relative_to(sub) for sub in subpackage_cwds) for path in resolved):
+            selected.append(check)
+    return selected or checks

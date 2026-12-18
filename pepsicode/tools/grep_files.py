@@ -23,6 +23,8 @@ SKIP_DIRS = {
     ".ruff_cache",
     "dist-electron",
     "release",
+    ".evals",
+    ".eval-work",
 }
 MAX_FILES = 5000
 MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -52,12 +54,15 @@ def _files(root: Path, context) -> Iterator[Path]:
         dirnames[:] = eligible_dirs
         for name in sorted(filenames):
             candidate = current / name
-            try:
-                target = FILES.checked_path(candidate, "search", context=context)
-                if target == candidate and target.is_file():
-                    yield target
-            except (OSError, RuntimeError):
-                continue
+            if candidate.is_symlink():
+                try:
+                    target = FILES.checked_path(candidate, "search", context=context)
+                    if target == candidate and target.is_file():
+                        yield target
+                except (OSError, RuntimeError):
+                    continue
+            else:
+                yield candidate
 
 
 def _validate(input_data: dict) -> dict:
@@ -89,11 +94,20 @@ def _run(input_data: dict, context) -> ToolResult:
                 truncation = f"Results truncated at {MAX_FILES} files."
                 break
             try:
-                snapshot = FILES.snapshot(context, path, intent="search", observe=False, max_bytes=MAX_FILE_BYTES)
-                lines = snapshot.text.splitlines()
-            except (OSError, UnicodeDecodeError):
+                snapshot = FILES.snapshot(
+                    context, path, intent="search", observe=False, max_bytes=MAX_FILE_BYTES, compute_version=False
+                )
+                raw = snapshot.content
+                if raw is None or b"\x00" in raw[:8192]:
+                    skipped += 1
+                    continue
+                text = snapshot.text
+            except (OSError, UnicodeDecodeError, RuntimeError):
                 skipped += 1
                 continue
+            if not regex.search(text):
+                continue
+            lines = text.splitlines()
             try:
                 relative = Path(os.path.relpath(path, context.cwd))
             except ValueError:

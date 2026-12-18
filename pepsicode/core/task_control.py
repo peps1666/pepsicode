@@ -135,6 +135,22 @@ def snapshot(context=None):
         return copy.deepcopy(control)
 
 
+def task_peek(context=None):
+    """Lightweight read-only view of key task fields without full deepcopy."""
+    session, control = owner(context)
+    with session._tree_lock if session else _fallback_lock:
+        task = control.get("task")
+        if not task:
+            return None
+        classification = task.get("classification") or {}
+        return {
+            "id": task.get("id"),
+            "revision": task.get("revision"),
+            "kind": task.get("kind"),
+            "read_only_request": bool(classification.get("read_only_request")),
+        }
+
+
 def pending_questions(control, task_id):
     from pepsicode.core.session_tree import branch_path
 
@@ -161,14 +177,21 @@ def classify_intent(text):
     # supply taskKind; the model can strengthen the contract with task_state.
     only = bool(
         re.search(
-            r"只(?:需|要)?(?:解释|分析|审查)|仅(?:解释|分析)|不要(?:改|写)(?:动)?(?:任何)?(?:代码|文件)|do not (?:edit|modify)(?: any)? (?:files|code)|explain only|only (?:explain|analy[sz]e)|stop (?:editing|modifying)",
+            r"只(?:需|要)?(?:解释|分析|审查|给方案|提建议|讨论)|仅(?:解释|分析|讨论)|"
+            r"不要(?:改|写)(?:动)?(?:任何)?(?:代码|文件)|别(?:改|动)(?:代码|文件)?|"
+            r"先(?:不要|别)(?:改|动|写)|暂不(?:修改|改动|实现)|"
+            r"先(?:给|出|提)(?:个|一个|份)?(?:方案|计划|建议|思路)|"
+            r"(?:只|先)看(?:一下)?(?:方案|思路)|"
+            r"do not (?:edit|modify)(?: any)? (?:files|code)|explain only|"
+            r"only (?:explain|analy[sz]e|discuss)|stop (?:editing|modifying)|"
+            r"(?:give|propose) (?:me )?a plan first|plan only",
             text,
             re.I,
         )
     )
     mixed = bool(
         re.search(
-            r"(?:再|并|然后|接着).*(?:改|实现|做|添加|修复)|\b(?:and|then)\s+(?:fix|implement|change|create)",
+            r"(?:再|并|然后|接着).*(?:改|实现|做|添加|修复|运行|执行)|\b(?:and|then)\s+(?:fix|implement|change|create|run)",
             text,
             re.I,
         )
@@ -186,18 +209,18 @@ def classify_intent(text):
             normalized,
         )
     )
-    only = only or overview
+    only = (only and not mixed) or overview
     question = bool(
         re.search(
-            r"^(?:如何|怎么|为什么|解释|分析|审查|对比|what\b|why\b|how\b|explain\b|review\b|compare\b)"
-            r"|(?:是什么|是什么意思|有什么区别|怎么画)[？?。\s]*$",
+            r"^(?:如何|怎么|为什么|解释|分析|审查|对比|聊聊?|讨论|请问|说说|what\b|why\b|how\b|explain\b|review\b|compare\b)"
+            r"|(?:是什么|是什么意思|有什么区别|怎么画|怎么回事|怎么办)[？?。\s]*$",
             normalized,
             re.I,
         )
     )
     action = bool(
         re.search(
-            r"实现|修复|修改|改一下|改一改|添加|新增|创建|生成|编写|写(?:一个|个|一份)|^画|画(?:一个|个|一幅|幅|一张|张|一下)|换成|替换|改为|改成|移除|重构|优化|补充|部署|执行|运行|完成|帮我|帮忙|请把|做成|删除|迁移|重命名|\b(?:implement|fix|create|add|build|update|change|modify|edit|remove|delete|rename|migrate|deploy|execute|run|support)\b",
+            r"实现|修复|修改|改一下|改一改|添加|新增|支持|创建|生成|编写|写(?:一个|个|一份)|^画|画(?:一个|个|一幅|幅|一张|张|一下)|换成|替换|改为|改成|移除|重构|优化|补充|部署|执行|运行|完成|请把|做成|删除|迁移|重命名|\b(?:implement|fix|create|add|build|update|change|modify|edit|remove|delete|rename|migrate|deploy|execute|run|support)\b",
             text,
             re.I,
         )
@@ -405,22 +428,20 @@ def task_context():
         }
     if task.get("kind") == "answer" and not task.get("criteria") and not task.get("required_artifacts"):
         guidance = (
-            "\nAnswer the current request using read-only investigation as needed. "
-            "Use task_state classify with a reason if the request needs reclassification."
+            "\nAnswer directly using read-only investigation as needed; do not run tests or call "
+            "task_state classify unless reclassification is genuinely needed."
         )
     else:
+        last_input_id = task["inputs"][-1] if task.get("inputs") else ""
         guidance = (
-            "\nFor change/operation tasks use task_state to define concrete acceptance criteria before claiming completion. "
-            "Use file_contains for expected content, file_exists for required artifacts, or command for a targeted behavior check. "
-            "Use file_absent for deletion and file_unchanged for a protected file with a host baseline. "
-            "File mentions have roles; inputs and references need not exist at delivery. correct_files with a reason can fix inferred roles, never silently drop explicit caller requirements. "
-            "Project tests alone do not prove this objective. Read the current task id/revision before updating. "
-            "Do not downgrade explicit actionable requests or discard existing requirements; classify may correct uncertain rule inference with a reason. When a human changes requirements, "
-            "task_state revise must cite the latest inputs ID and explain the changes. Reconfirm acceptance for the current revision. "
-            "Required unanswered questions block completion. Classification is a scheduling hint, never permission. "
-            "Use task_state classify with a reason to correct an uncertain rule inference during this normal request. "
-            "For behavior changes prefer a targeted command check; static file checks only demonstrate artifacts. "
-            "Do not request user approval for routine acceptance definitions or uncertain wording; investigate first."
+            f"\n(Use exact task_id={task['id']!r}, revision={task['revision']}, last_input_id={last_input_id!r} if calling task_state.)\n"
+            "If the user is only asking, discussing, or seeking advice/ideas (even when mentioning coding terms), "
+            "answer directly without editing files, running tests, or calling task_state. "
+            "For actual development changes, implement and verify appropriately (adaptive: run targeted tests for code "
+            "changes; keep doc/text-only edits lightweight). When explicit acceptance conditions are needed or "
+            "requested, use task_state define (file_exists/file_contains/command with workspace-relative paths and "
+            "argv arrays). Do not overwrite an existing criterion id with define; use a new id or revise with the "
+            "latest human instruction_id after a requirement change. Required unanswered questions block completion."
         )
     return {
         "role": "system",

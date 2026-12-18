@@ -258,8 +258,20 @@ def build_request(
     return messages_request(runtime, request_body, stream=stream)
 
 
+def request_body(request: urllib.request.Request) -> dict[str, Any]:
+    """Return the structured body attached to a Request, decoding JSON only if absent."""
+    attached = getattr(request, "_pepsi_body", None)
+    if isinstance(attached, dict):
+        return attached
+    if isinstance(request.data, (bytes, bytearray, str)):
+        parsed = json.loads(request.data)
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
 def messages_request(runtime: dict[str, Any], body: dict[str, Any], *, stream: bool = False) -> urllib.request.Request:
-    return urllib.request.Request(
+    request = urllib.request.Request(
         url=messages_url(runtime),
         data=json.dumps(body).encode("utf-8"),
         headers={
@@ -270,3 +282,5 @@ def messages_request(runtime: dict[str, Any], body: dict[str, Any], *, stream: b
         },
         method="POST",
     )
+    request._pepsi_body = body  # type: ignore[attr-defined]
+    return request

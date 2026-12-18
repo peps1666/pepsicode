@@ -168,7 +168,9 @@ class FileSystemService:
                 raise PermissionError("Execution journals are owned by the harness and cannot be edited by tools")
         return target
 
-    def snapshot(self, context, path, *, intent="read", for_edit=False, observe=True, max_bytes=None) -> FileSnapshot:
+    def snapshot(
+        self, context, path, *, intent="read", for_edit=False, observe=True, max_bytes=None, compute_version=True
+    ) -> FileSnapshot:
         target = self._path(context, path, intent)
         if max_bytes is None:
             content = target.read_bytes() if target.exists() else None
@@ -180,7 +182,8 @@ class FileSystemService:
                 content = stream.read(max_bytes + 1)
             if len(content) > max_bytes:
                 raise OSError(f"File exceeds the read limit: {target}")
-        result = FileSnapshot(target, content, version(content))
+        need_version = compute_version or observe or for_edit
+        result = FileSnapshot(target, content, version(content) if need_version else "")
         owner = self._task(context)
         if owner is not None and (observe or for_edit):
             with self._lock:

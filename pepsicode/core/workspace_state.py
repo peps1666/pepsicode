@@ -16,6 +16,7 @@ EXCLUDED = frozenset(
         ".pytest_cache",
         ".ruff_cache",
         ".mypy_cache",
+        ".evals",
         ".eval-work",
         ".venv",
         "venv",

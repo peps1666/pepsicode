@@ -29,10 +29,12 @@ from pepsicode.llm.anthropic_wire import (  # noqa: F401 - compatibility exports
     _to_text_block,
     build_request,
     messages_request,
+    request_body,
 )
 from pepsicode.llm.api_retry import exponential_delay
 from pepsicode.llm.api_retry import parse_retry_after_ms as _parse_retry_after_ms
 from pepsicode.llm.assistant_text import parse_assistant_text
+from pepsicode.llm.http_pool import pooled_urlopen
 from pepsicode.llm.model_settings import (  # noqa: F401 - compatibility exports
     image_input_error,
     model_capabilities,
@@ -119,36 +121,58 @@ class AnthropicModelAdapter:
         self.last_usage: dict[str, int] | None = None
         self.last_request_max_tokens: int | None = None
         self.last_request_max_tokens_source: str | None = None
+        self._tool_schema_tokens_cache: tuple[tuple[str, ...], int] | None = None
+
+    def _estimate_tools_tokens(self, tools: Any) -> int:
+        if not isinstance(tools, list) or not tools:
+            return 0
+        key = tuple(str(item.get("name", "")) for item in tools if isinstance(item, dict))
+        cached = self._tool_schema_tokens_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        tokens = estimate_tokens(json.dumps(tools, ensure_ascii=False))
+        self._tool_schema_tokens_cache = (key, tokens)
+        return tokens
 
     def _fit_output_to_context(self, body: dict, model: str) -> None:
         window = model_capabilities(self.runtime, model).get("contextWindow")
         if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
             return
-        messages_for_estimate = [
-            {
-                **message,
-                "content": (
-                    [
-                        {"type": "image", "estimated_tokens": 1600} if block.get("type") == "image" else block
-                        for block in message["content"]
-                    ]
-                    if isinstance(message["content"], list)
-                    else message["content"]
-                ),
-            }
-            for message in body["messages"]
-        ]
-        prompt = json.dumps(
-            {"system": body.get("system"), "messages": messages_for_estimate, "tools": body.get("tools")},
-            ensure_ascii=False,
-        )
-        image_count = sum(
-            block.get("type") == "image"
-            for message in body["messages"]
-            if isinstance(message["content"], list)
-            for block in message["content"]
-        )
-        estimated = math.ceil(estimate_tokens(prompt) * 1.15) + 1600 * image_count
+        raw_tokens = 16
+        system = body.get("system")
+        if isinstance(system, str) and system:
+            raw_tokens += estimate_tokens(system) + 8
+        elif system:
+            raw_tokens += estimate_tokens(json.dumps(system, ensure_ascii=False))
+        raw_tokens += self._estimate_tools_tokens(body.get("tools"))
+        image_count = 0
+        for message in body["messages"]:
+            raw_tokens += 6
+            content = message.get("content")
+            if isinstance(content, str):
+                raw_tokens += estimate_tokens(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    kind = block.get("type")
+                    if kind == "image":
+                        image_count += 1
+                    elif kind == "text":
+                        raw_tokens += estimate_tokens(str(block.get("text", ""))) + 6
+                    elif kind == "tool_result":
+                        raw_tokens += estimate_tokens(str(block.get("content", ""))) + 14
+                    elif kind == "tool_use":
+                        raw_tokens += (
+                            estimate_tokens(str(block.get("name", "")))
+                            + estimate_tokens(json.dumps(block.get("input", {}), ensure_ascii=False))
+                            + 16
+                        )
+                    elif kind == "thinking":
+                        raw_tokens += estimate_tokens(str(block.get("thinking", ""))) + 10
+                    else:
+                        raw_tokens += estimate_tokens(json.dumps(block, ensure_ascii=False))
+        estimated = math.ceil(raw_tokens * 1.15) + 1600 * image_count
         room = math.floor(window * 0.99) - estimated
         thinking = body.get("thinking", {})
         thinking_budget = thinking.get("budget_tokens", 0) if isinstance(thinking, dict) else 0
@@ -160,7 +184,7 @@ class AnthropicModelAdapter:
 
     def _record_request_budget(self, request: urllib.request.Request, model: str) -> None:
         try:
-            body = json.loads(request.data) if isinstance(request.data, (bytes, bytearray, str)) else {}
+            body = request_body(request)
         except ValueError:
             body = {}
         max_tokens = body.get("max_tokens") if isinstance(body, dict) else None
@@ -179,7 +203,7 @@ class AnthropicModelAdapter:
         if not self._can_step_down_output_tokens(model):
             return False
         try:
-            body = json.loads(request.data) if isinstance(request.data, (bytes, bytearray, str)) else {}
+            body = request_body(request)
         except ValueError:
             return False
         requested = body.get("max_tokens") if isinstance(body, dict) else None
@@ -243,7 +267,7 @@ class AnthropicModelAdapter:
     def _send_once(self, request: urllib.request.Request) -> tuple[Any, int]:
         self._retry_after_ms = None
         try:
-            response = urllib.request.urlopen(request, timeout=model_timeout(60))  # noqa: S310
+            response = pooled_urlopen(request, timeout=model_timeout(60))
         except urllib.error.HTTPError as error:
             response = error
             self._retry_after_ms = _parse_retry_after_ms(error.headers.get("retry-after"))
@@ -358,7 +382,7 @@ class AnthropicModelAdapter:
 
     @recorded_stream
     def _stream_attempt(self, request) -> Generator[StreamToken, None, None]:
-        response = urllib.request.urlopen(request, timeout=model_timeout(120))  # noqa: S310
+        response = pooled_urlopen(request, timeout=model_timeout(120))
         usage_state: dict[str, int] = {}
         thinking_state: dict[int, dict[str, Any]] = {}
         # Read the SSE stream chunk by chunk, buffering partial event blocks.

@@ -40,7 +40,7 @@
 
 | 能力 | 说明 |
 | --- | --- |
-| 自动验证与修复 | `verificationMode: auto/always/off`；按真实测试文件与 `package.json` 脚本发现检查，失败进上下文、修复后重跑，无进展达上限即停 |
+| 自动验证与修复 | `verificationMode: auto/adaptive/always/off`（支持 `/verify` 切换）；默认按需自适应，日常对话与纯文档修改跳过测试，代码改动按涉及子包收敛检查，失败进上下文、修复后重跑，无进展达上限即停 |
 | 验证报告可追溯 | 终端显示进度，桌面显示可展开报告；无测试、被审批或 Hook 拒绝、未执行都不会被算作「通过」 |
 | 测试与调试 | `test_runner` 支持 pytest / unittest 与覆盖率，`run_with_debug` 解析 Python traceback 与 Node 堆栈并回传结构化错误位置 |
 | 代码审查与差异 | `code_review` 检查未用导入、硬编码、缺失文档与超长函数；`diff_viewer` 提供 unified / inline / stats 三种对比 |

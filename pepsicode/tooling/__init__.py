@@ -89,12 +89,14 @@ class ToolRegistry(ToolDiscovery, ToolExecutor):
         if deferred and any(tool.name == "search_tools" for tool in tools):
             raise ValueError("search_tools is reserved when deferred tool discovery is enabled")
         self._tools = list(tools)
+        self._tool_map = {tool.name: tool for tool in self._tools}
         self._skills = skills or []
         self._mcp_servers = mcp_servers or []
         self._disposer = disposer
         self._lock = threading.RLock()
         self.mutation_count = 0
         self.verified_mutation_count = 0
+        self.mutated_paths: list[str | None] = []
         self.deferred = deferred
         self._configure_discovery(deferred, inherited_search, core_tools, search_aliases)
 
@@ -117,14 +119,19 @@ class ToolRegistry(ToolDiscovery, ToolExecutor):
     def get_mcp_servers(self) -> list[dict[str, Any]]:
         return list(self._mcp_servers)
 
-    def record_mutations(self, count: int) -> None:
+    def record_mutations(self, count: int, paths: list[str | None] | None = None) -> None:
         with self._lock:
             self.mutation_count += count
+            if paths is not None:
+                self.mutated_paths.extend(paths)
 
     def find(self, name: str) -> ToolDefinition | None:
-        for tool in self._tools:
-            if tool.name == name:
-                return tool
+        tool = self._tool_map.get(name)
+        if tool is not None:
+            return tool
+        if len(self._tool_map) != len(self._tools):
+            self._tool_map = {item.name: item for item in self._tools}
+            return self._tool_map.get(name)
         return None
 
     def dispose(self) -> None:

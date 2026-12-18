@@ -13,6 +13,38 @@ from pepsicode.tooling_types import ToolContext, ToolResult, ToolStatus
 
 logger = logging.getLogger("pepsicode.tooling")
 
+_JOURNAL_OUTPUT_MAX_CHARS = 65_536
+_FILE_MUTATION_TOOLS = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "patch_file",
+        "modify_file",
+        "delete_file",
+        "notebook_edit",
+        "multi_edit",
+        "rename_symbol",
+    }
+)
+
+
+def _extract_mutated_paths(tool_name: str, parsed: Any) -> list[str | None]:
+    if tool_name not in _FILE_MUTATION_TOOLS or not isinstance(parsed, dict):
+        return [None]
+    paths: list[str | None] = []
+    for key in ("path", "file_path", "notebook_path"):
+        value = parsed.get(key)
+        if isinstance(value, str) and value.strip():
+            paths.append(value)
+    edits = parsed.get("edits")
+    if isinstance(edits, list):
+        for item in edits:
+            if isinstance(item, dict):
+                value = item.get("path") or item.get("file_path")
+                if isinstance(value, str) and value.strip():
+                    paths.append(value)
+    return paths or [None]
+
 
 class ToolExecutor:
     def execute(self, tool_name: str, input_data: Any, context: ToolContext) -> ToolResult:
@@ -35,9 +67,9 @@ class ToolExecutor:
                 result.ok = False
             result.execution_id = context.tool_use_id
             if scope:
-                from pepsicode.core.task_control import snapshot
+                from pepsicode.core.task_control import task_peek
 
-                task = snapshot(context).get("task") or {}
+                task = task_peek(context) or {}
                 fingerprint = json.dumps(
                     [task.get("id"), task.get("revision"), tool_name, input_data, result.output],
                     sort_keys=True,
@@ -51,6 +83,12 @@ class ToolExecutor:
                     result.output += f"\n[Harness: {count} identical calls produced the same result. Inspect the result and choose a different approach; do not bypass permission denial or cancellation.]"
                 if result.status == "unknown" or context.effect_state == "unknown":
                     scope.mark_unknown(context.tool_use_id, tool=tool_name, arguments=input_data)
+                journal_output = result.output
+                if len(journal_output) > _JOURNAL_OUTPUT_MAX_CHARS:
+                    journal_output = (
+                        journal_output[:_JOURNAL_OUTPUT_MAX_CHARS]
+                        + f"\n... [journal output truncated from {len(result.output)} chars]"
+                    )
                 try:
                     scope.record(
                         "tool/settled",
@@ -58,7 +96,7 @@ class ToolExecutor:
                         tool=tool_name,
                         state=result.status or ("succeeded" if result.ok else "failed"),
                         effect_state=context.effect_state,
-                        output=result.output,
+                        output=journal_output,
                     )
                 except OSError as error:
                     scope.mark_unknown(context.tool_use_id, tool=tool_name, arguments=input_data)
@@ -80,11 +118,11 @@ class ToolExecutor:
         dispatched = False
         try:
             parsed = tool.validator(input_data)
-            from pepsicode.core.task_control import artifact_requirements, edit_control, snapshot
+            from pepsicode.core.task_control import artifact_requirements, edit_control, task_peek
 
-            task = snapshot(context).get("task")
+            task = task_peek(context)
             if task and not context.for_verification and tool.modifies_workspace(parsed):
-                if task.get("classification", {}).get("read_only_request"):
+                if task["read_only_request"]:
                     return ToolResult(
                         False, "User requested explanation only; mutation was not executed", status="blocked"
                     )
@@ -153,7 +191,7 @@ class ToolExecutor:
                 )
             # Count before execution: an integration can write and then raise.
             if affects_workspace:
-                self.record_mutations(1)
+                self.record_mutations(1, _extract_mutated_paths(tool_name, parsed))
             dispatched = True
             result = tool.run(parsed, context)
             if context.hooks is not None and not context.suppress_hooks:

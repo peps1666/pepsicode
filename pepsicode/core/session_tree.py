@@ -44,29 +44,47 @@ def validate_tree(tree: dict) -> None:
 
 
 def _index(session: SessionData) -> dict:
-    return {node["id"]: node for node in session.tree.get("nodes", [])}
+    nodes = session.tree.get("nodes", [])
+    cached_nodes = getattr(session, "_node_index_nodes", None)
+    cached_index = getattr(session, "_node_index", None)
+    if cached_nodes is nodes and isinstance(cached_index, dict) and len(cached_index) == len(nodes):
+        return cached_index
+    index = {node["id"]: node for node in nodes}
+    session._node_index_nodes = nodes  # type: ignore[attr-defined]
+    session._node_index = index  # type: ignore[attr-defined]
+    return index
+
+
+def _invalidate_node_index(session: SessionData) -> None:
+    session._node_index_nodes = None  # type: ignore[attr-defined]
+    session._node_index = None  # type: ignore[attr-defined]
 
 
 def record_messages(session: SessionData, messages: Sequence[Any]) -> None:
     with session._tree_lock:
         if not session.tree:
             session.tree = {"version": 1, "nodes": [], "leaf_id": None}
+            _invalidate_node_index(session)
         index = _index(session)
         parent = session.tree["leaf_id"]
+        nodes = session.tree["nodes"]
         for message in messages:
             if message.get("role") == "system":
                 continue
             entry_id = message.get("entryId")
             if entry_id in index:
+                stored = index[entry_id]["message"]
                 for key in ("source", "task", "verification", "finishReason", "isError", "turnStatus"):
                     if key in message:
-                        index[entry_id]["message"][key] = copy.deepcopy(message[key])
+                        val = message[key]
+                        if stored.get(key) != val:
+                            stored[key] = copy.deepcopy(val)
                 parent = entry_id
                 continue
             entry_id = uuid.uuid4().hex
             message["entryId"] = entry_id
             node = {"id": entry_id, "parent_id": parent, "message": copy.deepcopy(message)}
-            session.tree["nodes"].append(node)
+            nodes.append(node)
             index[entry_id] = node
             parent = entry_id
         session.tree["leaf_id"] = parent
@@ -242,6 +260,7 @@ def copy_session(session: SessionData, *, entry_id: str | None = None, clone: bo
             child.parent_entry_id = node["id"]
             draft = checkout_entry(child, node["id"])
         child.tree["nodes"] = copy.deepcopy(branch_path(child))
+        _invalidate_node_index(child)
         child.transcript_entries = []
         return child, draft
 
