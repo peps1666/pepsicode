@@ -163,6 +163,22 @@ def _busy_queue_hint(state: ScreenState, pad: str = "") -> str:
     return f"{pad}{_c.SUBTLE}Enter 加入候选 · Alt+Enter 完成后执行 · Ctrl+X 停止并立即发送 · {queued} 候选 · Ctrl+C 停止{_c.RESET}"
 
 
+_IDLE_IMAGE_NOTICE_PREFIXES = (
+    "No image in the clipboard",
+    "Clipboard ",
+    "Image exceeds ",
+    "Image clipboard paste ",
+    "Unsupported image format",
+    "Cannot read image:",
+    "Image file not found:",
+)
+
+
+def _idle_status_notice(state: ScreenState) -> str | None:
+    status = getattr(state, "status", None)
+    return status if isinstance(status, str) and status.startswith(_IDLE_IMAGE_NOTICE_PREFIXES) else None
+
+
 def _busy_status_notice(state: ScreenState) -> str | None:
     status = getattr(state, "status", None)
     if (
@@ -294,6 +310,8 @@ def _render_composer_block(
                 actions_out.extend(top_hits)
             if notice := _busy_status_notice(state):
                 lines.append(f"{_c.YELLOW}{_c.truncate_plain(notice, block_width)}{_c.RESET}")
+        elif not is_busy and (notice := _idle_status_notice(state)):
+            lines.append(f"{_c.YELLOW}{_c.truncate_plain(notice, block_width)}{_c.RESET}")
         return lines
     state.composer_scroll_row = 0
     lines = [

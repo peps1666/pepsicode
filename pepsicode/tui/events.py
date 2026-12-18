@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -430,13 +431,17 @@ def _handle_event(
         rerender()
         return
     if isinstance(event, PasteEvent):
-        text = "".join(ch for ch in event.text if ch >= " " or ch in "\n\t")
+        raw_text = event.text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+        text = "".join(ch for ch in raw_text if ch >= " " or ch in "\n\t")
         if state.pending_approval is not None:
             if state.pending_approval.feedback_mode:
                 state.pending_approval.feedback_input += text.replace("\n", " ")
         elif state.provider_wizard is not None:
             _handle_provider_wizard_event(args, state, TextEvent(text.strip(), False, False), rerender)
         elif state.settings_picker is None and state.command_picker is None and state.resume_picker_sessions is None:
+            if not text and sys.platform == "win32":
+                _paste_clipboard_image(state, rerender)
+                return
             try:
                 image = pasted_image_path(text, args.cwd)
             except ValueError as error:

@@ -127,7 +127,12 @@ class FrameRenderer:
             if not (i < len(previous) and previous[i] == ln)
         ]
         if updates:
-            sys.stdout.write(BEGIN_SYNCHRONIZED_UPDATE + "".join(updates) + END_SYNCHRONIZED_UPDATE)
+            payload = BEGIN_SYNCHRONIZED_UPDATE + "".join(updates) + END_SYNCHRONIZED_UPDATE
+            try:
+                sys.stdout.write(payload)
+            except UnicodeEncodeError:
+                encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+                sys.stdout.write(payload.encode(encoding, errors="replace").decode(encoding, errors="replace"))
             sys.stdout.flush()
         self._lines, self._content, self._source, self._size = frame, content, source, (cols, rows)
 

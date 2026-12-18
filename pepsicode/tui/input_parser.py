@@ -13,6 +13,7 @@ _CSI_TILDE_RE = re.compile(r"^\x1b\[(\d+)(?:;(\d+))?~")
 _CSI_OTHER_RE = re.compile(r"^\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]")
 _SS3_RE = re.compile(r"^\x1bO([A-DF-H])")
 _ESC_CHAR_RE = re.compile(r"^\x1b([^\x1b\[O])")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 _CURSOR_NAMES = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end"}
 _TILDE_NAMES = {1: "home", 2: "insert", 3: "delete", 4: "end", 5: "pageup", 6: "pagedown", 7: "home", 8: "end"}
@@ -80,13 +81,40 @@ class ParseResult:
     rest: str
 
 
+def _normalize_utf16_surrogates(text: str, pending_high: str = "", *, flush: bool = False) -> tuple[str, str]:
+    if pending_high:
+        text = pending_high + text
+    if not text or not _SURROGATE_RE.search(text):
+        return text, ""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        code = ord(text[i])
+        if 0xD800 <= code <= 0xDBFF:
+            if i + 1 < n and 0xDC00 <= ord(text[i + 1]) <= 0xDFFF:
+                out.append(chr(((code - 0xD800) << 10) + (ord(text[i + 1]) - 0xDC00) + 0x10000))
+                i += 2
+                continue
+            if i + 1 == n and not flush:
+                return "".join(out), text[i]
+            out.append("\ufffd")
+        elif 0xDC00 <= code <= 0xDFFF:
+            out.append("\ufffd")
+        else:
+            out.append(text[i])
+        i += 1
+    return "".join(out), ""
+
+
 class TerminalInputDecoder:
     def __init__(self) -> None:
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._remainder = ""
+        self._pending_surrogate = ""
 
     def feed(self, chunk: str | bytes) -> list[ParsedInputEvent]:
         text = self._decoder.decode(chunk) if isinstance(chunk, bytes) else chunk
+        text, self._pending_surrogate = _normalize_utf16_surrogates(text, self._pending_surrogate)
         result = parse_input_chunk(self._remainder + text)
         self._remainder = result.rest
         return result.events
@@ -174,6 +202,7 @@ def parse_escape_sequence(chunk: str) -> tuple[ParsedInputEvent | None, int]:
 
 
 def parse_input_chunk(chunk: str) -> ParseResult:
+    chunk, _ = _normalize_utf16_surrogates(chunk, flush=True)
     events: list[ParsedInputEvent] = []
     i = 0
     while i < len(chunk):

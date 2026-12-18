@@ -5,6 +5,7 @@ import re
 import shlex
 import subprocess
 from collections.abc import Sequence
+from pathlib import Path
 
 from pepsicode.cancellation import TurnCancelledError
 from pepsicode.core.background_tasks import register_background_shell_task
@@ -81,6 +82,62 @@ def _validate(input_data: dict) -> dict:
     return {"command": command, "args": [str(arg) for arg in args], "cwd": cwd, "timeout": timeout}
 
 
+def _same_executable_token(command: str, token: str) -> bool:
+    cmd_name = Path(command).name.lower() if os.name == "nt" else Path(command).name
+    tok_name = Path(token).name.lower() if os.name == "nt" else Path(token).name
+    if os.name == "nt":
+        cmd_name, tok_name = cmd_name.removesuffix(".exe"), tok_name.removesuffix(".exe")
+    return cmd_name == tok_name
+
+
+def _normalize_command_and_args(
+    raw_cmd: str, raw_args: Sequence[object], effective_cwd: str, *, preserve_argv: bool
+) -> tuple[str, list[str]]:
+    if preserve_argv:
+        return raw_cmd, [str(a) for a in raw_args]
+    trimmed = raw_cmd.strip()
+    if raw_args:
+        norm_cmd, norm_args = trimmed, [str(a) for a in raw_args]
+        if (
+            any(ch.isspace() for ch in norm_cmd)
+            and not Path(norm_cmd).exists()
+            and not (Path(effective_cwd) / norm_cmd).exists()
+        ):
+            parsed = split_command_line(norm_cmd)
+            if parsed:
+                first_lookup = parsed[0].lower() if os.name == "nt" else parsed[0]
+                if first_lookup in READONLY_COMMANDS or first_lookup in DEVELOPMENT_COMMANDS:
+                    norm_cmd, norm_args = parsed[0], [*parsed[1:], *norm_args]
+    else:
+        parsed = split_command_line(trimmed) if trimmed else []
+        norm_cmd, norm_args = (parsed[0], parsed[1:]) if parsed else ("", [])
+    lookup = Path(norm_cmd).stem.lower() if os.name == "nt" else Path(norm_cmd).name
+    if (
+        norm_cmd
+        and len(norm_args) >= 2
+        and lookup in DEVELOPMENT_COMMANDS
+        and _same_executable_token(norm_cmd, norm_args[0])
+        and not (Path(effective_cwd) / norm_args[0]).exists()
+    ):
+        norm_args = norm_args[1:]
+    return norm_cmd, norm_args
+
+
+def _dedupe_shell_command_prefix(raw_command: str, effective_cwd: str) -> str:
+    trimmed = raw_command.strip()
+    parsed = split_command_line(trimmed) if trimmed else []
+    if len(parsed) < 3:
+        return raw_command
+    lookup = Path(parsed[0]).stem.lower() if os.name == "nt" else Path(parsed[0]).name
+    if (
+        lookup in DEVELOPMENT_COMMANDS
+        and _same_executable_token(parsed[0], parsed[1])
+        and not (Path(effective_cwd) / parsed[1]).exists()
+    ):
+        return re.sub(r"^\s*\S+\s+", "", trimmed, count=1)
+    return raw_command
+
+
 def _run(input_data: dict, context) -> ToolResult:
     environment = {**os.environ, **(getattr(context, "environment", None) or {})}
     effective_cwd = (
@@ -88,15 +145,14 @@ def _run(input_data: dict, context) -> ToolResult:
     )
     timeout, preserve_argv = int(input_data.get("timeout", COMMAND_TIMEOUT)), getattr(context, "command_is_argv", False)
     raw_cmd, raw_args = str(input_data.get("command", "")), input_data.get("args") or []
-    if raw_args or preserve_argv:
-        norm_cmd, norm_args = (raw_cmd if preserve_argv else raw_cmd.strip()), [str(a) for a in raw_args]
-    else:
-        parsed = split_command_line(raw_cmd.strip()) if raw_cmd.strip() else []
-        norm_cmd, norm_args = (parsed[0], parsed[1:]) if parsed else ("", [])
+    norm_cmd, norm_args = _normalize_command_and_args(raw_cmd, raw_args, effective_cwd, preserve_argv=preserve_argv)
     if not norm_cmd:
         return ToolResult(ok=False, output="Command not allowed: empty command")
     use_shell = not preserve_argv and not raw_args and any(ch in input_data["command"] for ch in "|&;<>()$`")
-    trimmed = input_data["command"].strip()
+    shell_input = (
+        _dedupe_shell_command_prefix(input_data["command"], effective_cwd) if use_shell else input_data["command"]
+    )
+    trimmed = shell_input.strip()
     background_shell = not preserve_argv and not raw_args and trimmed.endswith("&") and not trimmed.endswith("&&")
     if (
         preserve_argv
@@ -111,7 +167,7 @@ def _run(input_data: dict, context) -> ToolResult:
     lookup = norm_cmd.lower() if os.name == "nt" else norm_cmd
     known = lookup in READONLY_COMMANDS or lookup in DEVELOPMENT_COMMANDS
     command, args = _build_execution_command(
-        input_data["command"], norm_cmd, norm_args, use_shell=use_shell, background_shell=background_shell
+        shell_input, norm_cmd, norm_args, use_shell=use_shell, background_shell=background_shell
     )
     force_reason = (
         None if use_shell or known else f"Unknown command '{norm_cmd}' is not in the built-in read-only/development set"
@@ -187,10 +243,13 @@ run_command_tool = ToolDefinition(
     ),
     input_schema=obj_schema(
         {
-            "command": prop("string"),
+            "command": prop(
+                "string",
+                "Executable name only (e.g. 'python', 'git', 'pytest') when 'args' is provided, or a full command string when 'args' is omitted.",
+            ),
             "args": prop(
                 "array",
-                "Literal argv elements, one string per argument. Omit outer shell quotes.",
+                "Literal argv elements AFTER command (do not repeat the executable name in args[0]). One string per argument; omit outer shell quotes.",
                 items=prop("string"),
             ),
             "cwd": prop("string"),

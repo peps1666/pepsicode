@@ -109,3 +109,57 @@ def test_saved_transcript_with_old_thumbnail_field_can_still_load():
         {"id": 1, "kind": "user", "body": "看图 [图片 ×1]", "imagePreviews": [["old thumbnail"]]}
     )
     assert entry.body == "看图 [图片 ×1]"
+
+
+def test_decoder_reassembles_windows_utf16_surrogates_and_sanitizes_lone_surrogates():
+    from pepsicode.tui.input_parser import PasteEvent, TerminalInputDecoder, TextEvent
+
+    decoder = TerminalInputDecoder()
+    assert decoder.feed("\ud83d\ude80") == [TextEvent(text="🚀", ctrl=False, meta=False)]
+    assert decoder.feed("\ud83d") == []
+    assert decoder.feed("\ude00") == [TextEvent(text="😀", ctrl=False, meta=False)]
+    assert decoder.feed("\x1b[200~hello \ud83d\ude80\x1b[201~") == [PasteEvent(text="hello 🚀")]
+    assert decoder.feed("\ud83da") == [
+        TextEvent(text="\ufffd", ctrl=False, meta=False),
+        TextEvent(text="a", ctrl=False, meta=False),
+    ]
+
+
+def test_frame_renderer_draw_handles_surrogates_without_unicode_encode_error(monkeypatch):
+    import io
+
+    from pepsicode.tui.screen import FrameRenderer
+
+    buf = io.BytesIO()
+    wrapper = io.TextIOWrapper(buf, encoding="utf-8", errors="strict")
+    monkeypatch.setattr("sys.stdout", wrapper)
+    FrameRenderer().draw(["ok \ud83d\ude80 end"], 40, 4)
+    wrapper.flush()
+    assert "ok " in buf.getvalue().decode("utf-8")
+
+
+def test_empty_paste_event_on_windows_attaches_clipboard_image_and_alt_v_scancode(tmp_path, monkeypatch):
+    import threading
+
+    from pepsicode.llm.mock_model import MockModelAdapter
+    from pepsicode.permissions import PermissionManager
+    from pepsicode.tui import app
+    from pepsicode.tui.input_parser import PasteEvent
+    from pepsicode.tui.terminal_io import _WIN_SCANCODE_TO_ANSI
+
+    assert _WIN_SCANCODE_TO_ANSI[47] == "\x1bv"
+    assert _WIN_SCANCODE_TO_ANSI[31] == "\x1bs"
+    monkeypatch.setattr("pepsicode.tui.events.sys.platform", "win32")
+    sample = {"media_type": "image/png", "data": "AAAA"}
+    monkeypatch.setattr(app, "read_clipboard_image", lambda: sample)
+    args = app.TtyAppArgs(
+        runtime=None,
+        model=MockModelAdapter(),
+        tools=ToolRegistry([]),
+        messages=[],
+        cwd=str(tmp_path),
+        permissions=PermissionManager(str(tmp_path)),
+    )
+    state = app.ScreenState()
+    app._handle_event(args, state, PasteEvent(text=""), lambda: None, threading.Event(), {})
+    assert state.pending_images == [sample]

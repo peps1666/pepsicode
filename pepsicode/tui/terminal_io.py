@@ -162,6 +162,8 @@ class _TerminalWakeup:
 
 
 _WIN_SCANCODE_TO_ANSI: dict[int, str] = {
+    31: "\x1bs",
+    47: "\x1bv",
     72: "\x1b[A",
     80: "\x1b[B",
     77: "\x1b[C",

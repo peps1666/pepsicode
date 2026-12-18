@@ -79,3 +79,48 @@ def test_run_command_tool_supports_echo_on_current_platform(tmp_path: Path) -> N
 
     assert result.ok is True
     assert "hello" in result.output.lower()
+
+
+def test_run_command_deduplicates_repeated_executable_in_args_and_shell(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+
+    from pepsicode.execution import process as process_service
+
+    recorded: list[list[str]] = []
+
+    def fake_run(argv, **_kwargs):
+        recorded.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(process_service, "run", fake_run)
+    ctx = ToolContext(cwd=str(tmp_path))
+
+    # Duplicate executable in args[0] (common LLM mistake with "argv" wording).
+    res1 = run_command_tool.run({"command": "python", "args": ["python", "-c", "print(1)"]}, ctx)
+    assert res1.ok and recorded[-1] == ["python", "-c", "print(1)"]
+
+    # Subcommand/flag placed inside command string while args is also supplied.
+    res2 = run_command_tool.run({"command": "python -c", "args": ["print(2)"]}, ctx)
+    assert res2.ok and recorded[-1] == ["python", "-c", "print(2)"]
+
+    # Shell-routed command string with duplicated executable prefix.
+    res3 = run_command_tool.run({"command": 'python python -c "import re; print(3)"'}, ctx)
+    assert res3.ok and recorded[-1][-1] == 'python -c "import re; print(3)"'
+
+    # Read-only commands like echo must NOT strip repeated tokens.
+    res4 = run_command_tool.run({"command": "echo", "args": ["echo", "hi"]}, ctx)
+    assert res4.ok and (
+        "echo hi" in recorded[-1][-1] if recorded[-1][0] == "cmd" else recorded[-1] == ["echo", "echo", "hi"]
+    )
+
+    # Literal command_is_argv mode preserves argv verbatim without deduplication.
+    res5 = run_command_tool.run(
+        {"command": "python", "args": ["python", "-c", "print(5)"]},
+        ToolContext(cwd=str(tmp_path), command_is_argv=True),
+    )
+    assert res5.ok and recorded[-1] == ["python", "python", "-c", "print(5)"]
+
+    # If a local file literally named "python" exists, do not drop it as a duplicate prefix.
+    (tmp_path / "python").write_text("print('script')\n", encoding="utf-8")
+    res6 = run_command_tool.run({"command": "python", "args": ["python", "--flag"]}, ctx)
+    assert res6.ok and recorded[-1] == ["python", "python", "--flag"]
