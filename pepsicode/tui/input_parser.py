@@ -16,7 +16,7 @@ _ESC_CHAR_RE = re.compile(r"^\x1b([^\x1b\[O])")
 
 _CURSOR_NAMES = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end"}
 _TILDE_NAMES = {1: "home", 2: "insert", 3: "delete", 4: "end", 5: "pageup", 6: "pagedown", 7: "home", 8: "end"}
-_CTRL_CP_NAMES = {66: "b", 98: "b", 67: "c", 99: "c", 74: "j", 106: "j"}
+_CTRL_CP_NAMES = {66: "b", 98: "b", 67: "c", 99: "c", 74: "j", 106: "j", 88: "x", 120: "x"}
 CTRL_CHAR_TO_NAME: dict[str, str] = {
     "\x01": "a",
     "\x02": "b",
@@ -28,6 +28,7 @@ CTRL_CHAR_TO_NAME: dict[str, str] = {
     "\x10": "p",
     "\x15": "u",
     "\x16": "v",
+    "\x18": "x",
 }
 
 

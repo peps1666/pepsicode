@@ -6,6 +6,7 @@ import threading
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Future
+from functools import partial
 from typing import Any
 
 from pepsicode.agents.status import format_trace_view
@@ -51,7 +52,7 @@ from .state import (
     _sync_session_permissions,
     _sync_transcript_index,
 )
-from .turn_runner import _collect_agent_result, _start_agent_turn
+from .turn_runner import _collect_agent_result, _restore_returned_inputs, _start_agent_turn
 
 _HOOKS_MENU = [
     CommandOption("查看状态", "/hooks list"),
@@ -195,6 +196,131 @@ def _enqueue_tty_input(args: TtyAppArgs, state: ScreenState, input_text: str, in
             _remember_history(state, input_text)
 
     _complete_input_write(state, write, complete)
+
+
+def _restore_draft_prefix(state: ScreenState, text: str) -> None:
+    if not text:
+        return
+    if not state.input:
+        state.input, state.cursor_offset = text, len(text)
+    else:
+        prefix = text + "\n\n"
+        state.input, state.cursor_offset = prefix + state.input, state.cursor_offset + len(prefix)
+
+
+def _remove_queued_input(state: ScreenState, item_id: str, rerender: Callable[[], None]) -> None:
+    def complete(result: Future) -> None:
+        try:
+            result.result()
+        except (ValueError, OSError) as error:
+            state.status = str(error)
+        _restore_returned_inputs(state)
+        rerender()
+
+    _complete_input_write(state, partial(state.input_queue.remove, item_id), complete)
+    rerender()
+
+
+def _cancel_pending_interrupt_send(state: ScreenState, rerender: Callable[[], None]) -> bool:
+    if not (pending := state.pending_interrupt_send):
+        return False
+    state.pending_interrupt_send = None
+    _restore_draft_prefix(state, pending)
+    state.status = "已取消立即发送，内容已放回输入框"
+    rerender()
+    return True
+
+
+def _stop_and_send_now(
+    args: TtyAppArgs, state: ScreenState, rerender: Callable[[], None], *, item_id: str | None = None
+) -> bool:
+    from . import app
+
+    target_text, target_item_id = "", None
+    if item_id is not None:
+        item = next((it for it in state.pending_inputs if it.get("id") == item_id), None)
+        if item is None:
+            return False
+        target_text = (item.get("display_content") or item.get("content") or "").strip()
+        target_item_id = item_id
+    elif state.input.strip():
+        target_text = state.input.strip()
+        state.input, state.cursor_offset, state.selected_slash_index = "", 0, 0
+    elif state.pending_inputs:
+        item = state.pending_inputs[0]
+        target_text = (item.get("display_content") or item.get("content") or "").strip()
+        target_item_id = item.get("id")
+    if not target_text:
+        if state.is_busy:
+            state.status = "请先输入内容或等待候选消息"
+            rerender()
+        return False
+    if previous := state.pending_interrupt_send:
+        _restore_draft_prefix(state, previous)
+    state.pending_interrupt_send = target_text
+    if target_item_id is not None:
+        state.suppress_returned_input_ids.add(target_item_id)
+    if state.is_busy:
+        state.cancellation_event.set()
+        state.exit_requested_at = None
+        if target_item_id is not None:
+            _queue_ui_write(state, state.input_queue.remove, target_item_id)
+        state.status = "正在停止当前任务并立即发送…"
+        rerender()
+        return True
+    if target_item_id is not None:
+        _queue_ui_write(state, state.input_queue.remove, target_item_id)
+    immediate, state.pending_interrupt_send = state.pending_interrupt_send, None
+    app._handle_input(args, state, rerender, submitted_raw_input=immediate)
+    rerender()
+    return True
+
+
+def _dispatch_post_turn_followup(args: TtyAppArgs, state: ScreenState, rerender: Callable[[], None]) -> bool:
+    from . import app
+
+    plan_followup = args.permissions.consume_plan_followup()
+    _sync_session_permissions(args, state, mark_dirty=True)
+    state.suppress_returned_input_ids.clear()
+    if (immediate := state.pending_interrupt_send) and not state.is_busy:
+        state.pending_interrupt_send = None
+        app._handle_input(args, state, rerender, submitted_raw_input=immediate)
+        rerender()
+        return True
+    if plan_followup and not state.is_busy:
+        app._handle_input(args, state, rerender, submitted_raw_input=plan_followup)
+        rerender()
+        return True
+    return False
+
+
+def _handle_composer_action(
+    args: TtyAppArgs, state: ScreenState, action: tuple[str, Any], rerender: Callable[[], None]
+) -> bool:
+    kind, payload = action
+    if kind == "enqueue_steer":
+        if state.is_busy and state.input.strip():
+            _enqueue_tty_input(args, state, state.input, "steer")
+            rerender()
+            return True
+        return False
+    if kind == "stop_and_send":
+        return _stop_and_send_now(args, state, rerender)
+    if kind == "stop_and_send_queued" and isinstance(payload, str):
+        return _stop_and_send_now(args, state, rerender, item_id=payload)
+    if kind == "remove_queued" and isinstance(payload, str):
+        _remove_queued_input(state, payload, rerender)
+        return True
+    if kind == "stop_turn":
+        if state.is_busy:
+            state.cancellation_event.set()
+            state.exit_requested_at, state.status = None, "正在停止当前任务…"
+            rerender()
+            return True
+        return False
+    if kind == "cancel_interrupt_send":
+        return _cancel_pending_interrupt_send(state, rerender)
+    return False
 
 
 def _remember_history(state: ScreenState, input_text: str) -> None:

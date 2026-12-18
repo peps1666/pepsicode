@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future
-from functools import partial
 from typing import Any
 
 from pepsicode.cli.model_commands import update_session_model_settings
@@ -24,9 +22,17 @@ from pepsicode.tui.image_input import pasted_image_path
 from pepsicode.tui.input import line_edge_offset, move_cursor_vertical
 from pepsicode.tui.input_parser import KeyEvent, ParsedInputEvent, PasteEvent, TextEvent, WheelEvent
 from pepsicode.tui.provider_wizard import create_provider_wizard, wizard_event
-from pepsicode.tui.settings_picker import create_permissions_picker, create_settings_picker
+from pepsicode.tui.settings_picker import EFFORT_LABELS, create_permissions_picker, create_settings_picker
 
-from .commands import _enqueue_tty_input, _get_visible_commands, _paste_clipboard_image, _toggle_sidebar
+from .commands import (
+    _cancel_pending_interrupt_send,
+    _enqueue_tty_input,
+    _get_visible_commands,
+    _paste_clipboard_image,
+    _remove_queued_input,
+    _stop_and_send_now,
+    _toggle_sidebar,
+)
 from .selection import (
     _handle_selection_event,
     _jump_transcript_to_edge,
@@ -36,7 +42,6 @@ from .selection import (
 from .state import (
     ScreenState,
     TtyAppArgs,
-    _complete_input_write,
     _drain_tty_hook_notifications,
     _emit_tty_hook,
     _queue_ui_write,
@@ -44,7 +49,6 @@ from .state import (
     _sync_session_permissions,
 )
 from .stream_renderer import _toggle_latest_activity_group
-from .turn_runner import _restore_returned_inputs
 
 _PICKER_COMMANDS = frozenset(
     {
@@ -172,6 +176,8 @@ def _handle_settings_picker_event(
             state.settings_picker = None
         elif event.name in {"up", "down"} and picker.options:
             picker.selected = (picker.selected + (-1 if event.name == "up" else 1)) % len(picker.options)
+        elif event.name in {"left", "right"} and picker.kind in {"model", "effort"} and picker.options:
+            picker.step_effort(-1 if event.name == "left" else 1)
         elif event.name == "return" and picker.options:
             opt = picker.options[picker.selected]
             if picker.kind == "provider":
@@ -198,15 +204,7 @@ def _handle_settings_picker_event(
                         )
             else:
                 model = opt.value if picker.kind == "model" else args.runtime["model"]
-                effort = (
-                    opt.value
-                    if picker.kind == "effort"
-                    else (
-                        args.runtime.get("reasoningEffort", "default")
-                        if model == args.runtime["model"] and picker.provider == args.runtime.get("provider")
-                        else "default"
-                    )
-                )
+                effort = picker.selected_effort()
                 try:
                     args.permissions.ensure_local_command_allowed(f"/{picker.kind} {opt.value}")
                     update_session_model_settings(
@@ -224,7 +222,14 @@ def _handle_settings_picker_event(
                 else:
                     state.latest_usage = None
                     _sync_model_settings_state(args, state)
-                    label = f"模型：{model}" if picker.kind == "model" else f"思考强度：{opt.label}（{opt.value}）"
+                    if picker.kind == "model":
+                        if len(picker.selected_reasoning_levels()) > 1:
+                            eff_label = EFFORT_LABELS.get(effort, (effort, ""))[0]
+                            label = f"模型：{model} · 思考强度：{eff_label}（{effort}）"
+                        else:
+                            label = f"模型：{model}"
+                    else:
+                        label = f"思考强度：{opt.label}（{opt.value}）"
                     scope = "已保存为新会话默认设置。" if picker.persist else "仅用于当前会话。"
                     app._push_transcript_entry(state, kind="assistant", body=f"{label}。下一轮生效，{scope}")
                     _set_input(state, picker.return_input)
@@ -412,6 +417,9 @@ def _handle_event(
         return
     if is_interrupt:
         if state.is_busy:
+            if state.cancellation_event.is_set() and state.pending_interrupt_send:
+                _cancel_pending_interrupt_send(state, rerender)
+                return
             state.cancellation_event.set()
             state.exit_requested_at, state.status = None, "Stopping current task..."
         else:
@@ -632,17 +640,12 @@ def _handle_normal_mode_key(
             args, state, visible_commands, rerender, input_mode="follow_up" if event.meta else "steer"
         )
         return True
+    if event.ctrl and event.name == "x":
+        if state.is_busy or state.pending_inputs:
+            _stop_and_send_now(args, state, rerender)
+        return True
     if event.name == "up" and event.meta and state.pending_inputs:
-
-        def complete(result: Future) -> None:
-            try:
-                result.result()
-            except (ValueError, OSError) as error:
-                state.status = str(error)
-            _restore_returned_inputs(state)
-
-        _complete_input_write(state, partial(state.input_queue.remove, state.pending_inputs[-1]["id"]), complete)
-        rerender()
+        _remove_queued_input(state, state.pending_inputs[-1]["id"], rerender)
         return True
     if event.name == "tab" and visible_commands:
         sel = visible_commands[min(state.selected_slash_index, len(visible_commands) - 1)]
@@ -730,6 +733,9 @@ def _handle_normal_mode_navigation(state: ScreenState, event: KeyEvent, rerender
     elif event.name == "right":
         state.cursor_offset = min(len(state.input), state.cursor_offset + 1)
     elif event.name == "escape":
+        if not state.input and not state.pending_images and state.pending_interrupt_send:
+            _cancel_pending_interrupt_send(state, rerender)
+            return True
         state.pending_images.clear()
         _set_input(state, "", reset_slash=True)
     else:
@@ -769,6 +775,10 @@ def _handle_normal_mode_text(
     if event.meta and event.text.lower() == "v":
         _paste_clipboard_image(state, rerender)
         return True
+    if event.meta and not event.ctrl and event.text.lower() == "s":
+        if state.is_busy or state.pending_inputs:
+            _stop_and_send_now(args, state, rerender)
+            return True
     if (
         visible_commands
         and event.text.isdigit()

@@ -182,6 +182,9 @@ class ScreenState:
     input_queue: TurnInputQueue = field(default_factory=TurnInputQueue, repr=False)
     pending_inputs: list[dict] = field(default_factory=list)
     returned_inputs: list[str] = field(default_factory=list)
+    pending_interrupt_send: str | None = None
+    suppress_returned_input_ids: set[str] = field(default_factory=set)
+    composer_actions: list[tuple[int, int, int, tuple[str, Any]]] = field(default_factory=list)
     tool_start_time: float | None = None
     streaming_entry_id: int | None = None
     stream_fragments: dict[int, list[str]] = field(default_factory=dict, init=False, repr=False)

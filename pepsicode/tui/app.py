@@ -23,7 +23,7 @@ from pepsicode.tui.input_parser import TerminalInputDecoder
 from pepsicode.tui.screen import enter_alternate_screen, exit_alternate_screen, hide_cursor, show_cursor
 from pepsicode.types import ChatMessage, ModelAdapter
 
-from .commands import _handle_input
+from .commands import _dispatch_post_turn_followup
 from .legacy_renderer import _render_screen
 from .selection import _selection_scroll_deadline, _tick_selection_autoscroll
 from .state import (
@@ -34,7 +34,6 @@ from .state import (
     _initialize_screen_state,
     _session_memory,
     _snapshot_session,
-    _sync_session_permissions,
 )
 from .terminal_io import _prepare_terminal_output, _RawModeContext, _read_ready_input, _TerminalWakeup
 from .turn_runner import _collect_agent_result, _create_permission_prompt_handler
@@ -48,7 +47,10 @@ def _expand_exports(groups: tuple[tuple[str, str], ...]) -> dict[str, str]:
 
 _LAZY_EXPORTS = _expand_exports(
     (
-        (".commands", "_enqueue_tty_input _format_history _save_transcript"),
+        (
+            ".commands",
+            "_dispatch_post_turn_followup _enqueue_tty_input _format_history _handle_composer_action _handle_input _save_transcript _stop_and_send_now",
+        ),
         (
             ".events",
             "_handle_event _handle_normal_mode_event _handle_normal_mode_key _handle_normal_mode_navigation "
@@ -214,10 +216,7 @@ def run_tty_app(
                 if _drain_input_writes(state):
                     rerender()
                 if _collect_agent_result(args, state):
-                    plan_followup = args.permissions.consume_plan_followup()
-                    _sync_session_permissions(args, state, mark_dirty=True)
-                    if plan_followup and not state.is_busy:
-                        _handle_input(args, state, rerender, submitted_raw_input=plan_followup)
+                    _dispatch_post_turn_followup(args, state, rerender)
                 prev_save = state.autosave_pending
                 autosave_wait = _autosave_if_due(args, state)
                 if state.autosave_pending is not None and state.autosave_pending is not prev_save:

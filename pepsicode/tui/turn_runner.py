@@ -133,6 +133,7 @@ def _start_agent_turn(
     app._push_transcript_entry(state, kind="user", body=f"{input_text} [图片 ×{len(images)}]" if images else input_text)
     state.transcript_scroll_offset, state.user_scrolled_away = 0, False
     state.status, state.is_busy, state.active_tool_count, state._spinner_last_tick_at = "Thinking...", True, 0, 0.0
+    state.suppress_returned_input_ids.clear()
     state.cancellation_event.clear()
     rerender()
     pending_tool_entries: dict[tuple[str, str | None], list[int]] = defaultdict(list)
@@ -313,7 +314,11 @@ def _start_agent_turn(
         for item in update["delivered"]:
             app._push_transcript_entry(state, kind="user", body=item.get("display_content") or item["content"])
         with state.stream_lock:
-            state.returned_inputs.extend(it.get("display_content") or it["content"] for it in update["returned"])
+            state.returned_inputs.extend(
+                it.get("display_content") or it["content"]
+                for it in update["returned"]
+                if it.get("id") not in state.suppress_returned_input_ids
+            )
         rerender()
 
     def start_input_queue() -> None:

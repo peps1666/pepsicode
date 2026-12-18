@@ -247,6 +247,13 @@ def _handle_selection_event(
                             state.agent_panel_detail_scroll += action[1]
                     elif (group_id := state.activity_header_rows.get(event.y)) is not None:
                         _toggle_activity_group(state, group_id, event.y)
+                    elif args is not None and (
+                        composer_act := next(
+                            (act for r, x0, x1, act in state.composer_actions if r == event.y and x0 <= event.x < x1),
+                            None,
+                        )
+                    ):
+                        app._handle_composer_action(args, state, composer_act, rerender)
         rerender()
         return True
     has_sel = (state.transcript_selection is not None and not state.transcript_selection.is_empty) or (

@@ -6,6 +6,7 @@ from copy import deepcopy
 from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
+from typing import Any
 
 from pepsicode.agents.status import SUBAGENT_TOOLS, extract_trace_id, is_agent_active
 from pepsicode.core.session import SessionMetadata
@@ -131,6 +132,8 @@ def _composer_border_color(args: TtyAppArgs, state: ScreenState) -> str:
 
 
 def _busy_phase_label(state: ScreenState) -> str:
+    if getattr(state, "cancellation_event", None) is not None and state.cancellation_event.is_set():
+        return "正在停止并立即发送…" if getattr(state, "pending_interrupt_send", None) else "正在停止…"
     if getattr(state, "thinking_entry_id", None) is not None:
         return "Thinking…"
     if (
@@ -157,11 +160,130 @@ def _image_hint(count: int, pad: str = "  ") -> str:
 
 def _busy_queue_hint(state: ScreenState, pad: str = "") -> str:
     queued = len(getattr(state, "pending_inputs", []))
-    return f"{pad}{_c.SUBTLE}Enter: steer · Alt+Enter or /queue: follow-up · {queued} queued · Ctrl+C: stop{_c.RESET}"
+    return f"{pad}{_c.SUBTLE}Enter 加入候选 · Alt+Enter 完成后执行 · Ctrl+X 停止并立即发送 · {queued} 候选 · Ctrl+C 停止{_c.RESET}"
+
+
+def _busy_status_notice(state: ScreenState) -> str | None:
+    status = getattr(state, "status", None)
+    if not status or status == "Thinking..." or status.startswith("Running "):
+        return None
+    return status
+
+
+def _render_pending_queue_block(
+    state: ScreenState, block_width: int, *, left_margin: int = 2
+) -> tuple[list[str], list[tuple[int, int, int, tuple[str, Any]]]]:
+    lines: list[str] = []
+    actions: list[tuple[int, int, int, tuple[str, Any]]] = []
+    if pending_send := getattr(state, "pending_interrupt_send", None):
+        cancel_btn = f"{_c.SUBTLE}[取消]{_c.RESET}"
+        cancel_w = _c.string_display_width(cancel_btn)
+        prefix = f"{_c.BRAND_LIME}{_c.BOLD}⚡ 停止后立即发送：{_c.RESET}"
+        prefix_w = _c.string_display_width(prefix)
+        preview = _c.truncate_plain(" ".join(pending_send.split()), max(4, block_width - prefix_w - cancel_w - 2))
+        gap = max(1, block_width - prefix_w - _c.string_display_width(preview) - cancel_w)
+        x_cancel = left_margin + prefix_w + _c.string_display_width(preview) + gap
+        actions.append((len(lines), x_cancel, x_cancel + cancel_w, ("cancel_interrupt_send", None)))
+        lines.append(f"{prefix}{_c.TEXT}{preview}{_c.RESET}{' ' * gap}{cancel_btn}")
+    pending_items = list(getattr(state, "pending_inputs", []))
+    if not pending_items:
+        return lines, actions
+    header = (
+        f"{app.ACCENT}{_c.BOLD}待发送候选 ({len(pending_items)}){_c.RESET}"
+        f"  {_c.SUBTLE}Alt+↑ 取回最近 · Ctrl+X 停止并立即发送{_c.RESET}"
+    )
+    lines.append(_c.truncate_plain(header, block_width))
+    compact = block_width < 56
+    send_label = "[立即发]" if compact else "[停止并立即发送]"
+    take_label = "[取回]"
+    send_btn = f"{_c.BRAND_LIME}{_c.BOLD}{send_label}{_c.RESET}"
+    take_btn = f"{_c.SUBTLE}{take_label}{_c.RESET}"
+    send_w, take_w = _c.string_display_width(send_btn), _c.string_display_width(take_btn)
+    btns_w = send_w + 1 + take_w
+    for idx, item in enumerate(pending_items[:3]):
+        item_id = item.get("id", "")
+        is_steer = item.get("mode") == "steer"
+        tag = f"{_c.CYAN}[补充]{_c.RESET}" if is_steer else f"{_c.YELLOW}[后续]{_c.RESET}"
+        prefix = f"{_c.SUBTLE}{idx + 1}.{_c.RESET} {tag} "
+        prefix_w = _c.string_display_width(prefix)
+        raw_text = " ".join((item.get("display_content") or item.get("content") or "").split())
+        if prefix_w + btns_w + 4 <= block_width:
+            preview = _c.truncate_plain(raw_text, max(4, block_width - prefix_w - btns_w - 2))
+            prev_w = _c.string_display_width(preview)
+            gap = max(1, block_width - prefix_w - prev_w - btns_w)
+            x_send = left_margin + prefix_w + prev_w + gap
+            x_take = x_send + send_w + 1
+            if item_id:
+                actions.append((len(lines), x_send, x_send + send_w, ("stop_and_send_queued", item_id)))
+                actions.append((len(lines), x_take, x_take + take_w, ("remove_queued", item_id)))
+            lines.append(f"{prefix}{_c.TEXT}{preview}{_c.RESET}{' ' * gap}{send_btn} {take_btn}")
+        else:
+            lines.append(_c.truncate_plain(f"{prefix}{_c.TEXT}{raw_text}{_c.RESET}", block_width))
+    if len(pending_items) > 3:
+        lines.append(_c.truncate_plain(f"{_c.SUBTLE}… 还有 {len(pending_items) - 3} 条候选消息{_c.RESET}", block_width))
+    return lines, actions
+
+
+def _render_busy_action_bar(
+    state: ScreenState, block_width: int, *, left_margin: int = 2
+) -> tuple[str, list[tuple[int, int, tuple[str, Any]]]]:
+    compact = block_width < 66
+    has_draft = bool(state.input.strip())
+    has_target = has_draft or bool(getattr(state, "pending_inputs", []))
+    is_stopping = getattr(state, "cancellation_event", None) is not None and state.cancellation_event.is_set()
+    buttons: list[tuple[str, tuple[str, Any]]] = []
+    if has_draft:
+        buttons.append(
+            (
+                f"{_c.CYAN}{_c.BOLD}{'[候选 Enter]' if compact else '[加入候选 Enter]'}{_c.RESET}",
+                ("enqueue_steer", None),
+            )
+        )
+    send_color = f"{_c.BRAND_LIME}{_c.BOLD}" if has_target else _c.SUBTLE
+    buttons.append(
+        (
+            f"{send_color}{'[立即发送 ^X]' if compact else '[停止并立即发送 Ctrl+X]'}{_c.RESET}",
+            ("stop_and_send", None),
+        )
+    )
+    stop_text = "[停止中…]" if is_stopping else ("[停止 ^C]" if compact else "[停止 Ctrl+C]")
+    stop_color = _c.SUBTLE if is_stopping else _c.YELLOW
+    buttons.append((f"{stop_color}{stop_text}{_c.RESET}", ("stop_turn", None)))
+    parts: list[str] = []
+    hits: list[tuple[int, int, tuple[str, Any]]] = []
+    used = 0
+    for btn, action in buttons:
+        bw = _c.string_display_width(btn)
+        sep = 1 if parts else 0
+        if used + sep + bw > block_width:
+            continue
+        if sep:
+            parts.append(" ")
+            used += 1
+        hits.append((left_margin + used, left_margin + used + bw, action))
+        parts.append(btn)
+        used += bw
+    queued = len(getattr(state, "pending_inputs", []))
+    tail = f"  {_c.SUBTLE}Alt+Enter 完成后执行 · {queued} 候选{_c.RESET}"
+    if used + _c.string_display_width(tail) <= block_width:
+        parts.append(tail)
+    elif used + 10 <= block_width:
+        short_tail = f" {_c.SUBTLE}· {queued} 候选{_c.RESET}"
+        if used + _c.string_display_width(short_tail) <= block_width:
+            parts.append(short_tail)
+    return "".join(parts), hits
 
 
 def _render_composer_block(
-    args: TtyAppArgs, state: ScreenState, cols: int, rows: int, block_width: int, *, busy_hints: bool = False
+    args: TtyAppArgs,
+    state: ScreenState,
+    cols: int,
+    rows: int,
+    block_width: int,
+    *,
+    busy_hints: bool = False,
+    actions_out: list[tuple[int, int, int, tuple[str, Any]]] | None = None,
+    left_margin: int = 2,
 ) -> list[str]:
     use_box = rows >= 11 and cols >= 36 and block_width >= 20
     prompt_width = max(4, block_width - 4) if use_box else block_width
@@ -179,7 +301,9 @@ def _render_composer_block(
         body = list(prompt_lines) + ([_image_hint(img_count, " ")] if img_count else [])
         top_title = f"{_c.BRAND_LIME}{spin}{_c.RESET} {_c.YELLOW}{_c.BOLD}{phase}{_c.RESET}" if is_busy else ""
         top_right = (
-            f"{_c.SUBTLE}Ctrl+C stop{_c.RESET}"
+            f"{_c.SUBTLE}Ctrl+X 立即发送 · Ctrl+C 停止{_c.RESET}"
+            if is_busy and block_width >= 52
+            else f"{_c.SUBTLE}Ctrl+C 停止{_c.RESET}"
             if is_busy
             else (f"{_c.SUBTLE}第 {cursor_row + 1}/{total_rows} 行{_c.RESET}" if total_rows > len(prompt_lines) else "")
         )
@@ -187,7 +311,12 @@ def _render_composer_block(
             body, block_width, title=top_title, right_title=top_right, border_color=_composer_border_color(args, state)
         )
         if busy_hints and is_busy:
-            lines.append(_busy_queue_hint(state))
+            if notice := _busy_status_notice(state):
+                lines.append(f"{_c.YELLOW}{_c.truncate_plain(notice, block_width)}{_c.RESET}")
+            bar, hits = _render_busy_action_bar(state, block_width, left_margin=left_margin)
+            if actions_out is not None:
+                actions_out.extend((len(lines), x0, x1, act) for x0, x1, act in hits)
+            lines.append(bar)
         return lines
     state.composer_scroll_row = 0
     lines = [
@@ -197,7 +326,13 @@ def _render_composer_block(
     if img_count:
         lines.append(_image_hint(img_count))
     if busy_hints and is_busy:
-        lines.extend([f"  {_c.BRAND_LIME}{spin}{_c.RESET} {_c.YELLOW}{phase}{_c.RESET}", _busy_queue_hint(state, "  ")])
+        lines.append(f"  {_c.BRAND_LIME}{spin}{_c.RESET} {_c.YELLOW}{phase}{_c.RESET}")
+        if notice := _busy_status_notice(state):
+            lines.append(f"  {_c.YELLOW}{_c.truncate_plain(notice, max(1, block_width - 2))}{_c.RESET}")
+        bar, hits = _render_busy_action_bar(state, max(1, block_width - 2), left_margin=left_margin + 2)
+        if actions_out is not None:
+            actions_out.extend((len(lines), x0, x1, act) for x0, x1, act in hits)
+        lines.append("  " + bar)
     return lines
 
 
@@ -782,6 +917,7 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         {},
         [],
     )
+    state.composer_actions = []
     session_id = state.session.session_id if state.session else None
     if state.agent_panel_session != session_id:
         state.agent_panel_session, state.agent_panel_offset, state.agent_panel_detail_scroll = session_id, 0, 0
@@ -805,6 +941,9 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         else "unknown"
     )
     block_width = max(4, cols - 4)
+    local_queue_actions: list[tuple[int, int, int, tuple[str, Any]]] = []
+    local_composer_actions: list[tuple[int, int, int, tuple[str, Any]]] = []
+    menu_count = queue_count = 0
     if (pending := state.pending_approval) is not None:
         input_lines = _c.render_permission_prompt(
             pending.request,
@@ -816,21 +955,25 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         ).splitlines()
     else:
         visible = _get_visible_commands(state.input, args.cwd)
-        composer = _render_composer_block(args, state, cols, rows, block_width, busy_hints=True)
+        queue_lines, local_queue_actions = _render_pending_queue_block(state, block_width, left_margin=2)
+        composer = _render_composer_block(
+            args, state, cols, rows, block_width, busy_hints=True, actions_out=local_composer_actions, left_margin=2
+        )
         menu_lines = (
             [
                 "  " + ln
                 for ln in _c.render_slash_menu(
                     visible,
                     min(state.selected_slash_index, len(visible) - 1),
-                    max_rows=max(1, min(10, rows - len(composer) - 6)),
+                    max_rows=max(1, min(10, rows - len(composer) - len(queue_lines) - 6)),
                     width=block_width,
                 ).splitlines()
             ]
             if visible and state.input
             else []
         )
-        input_lines = menu_lines + ["  " + line for line in composer]
+        menu_count, queue_count = len(menu_lines), len(queue_lines)
+        input_lines = menu_lines + ["  " + line for line in queue_lines] + ["  " + line for line in composer]
     agent_view, has_top_header = _screen_trace_view(state), rows >= 14
     status_lines = _composer_status_lines(args, state, model_name, cols, show_context_meta=not has_top_header)
     top_header = [_render_stream_header(args, state, cols)] if has_top_header else []
@@ -852,6 +995,13 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
     if state.sidebar_mode != "closed" and has_panel_data and not sidebar_w and transcript_h >= 5:
         strip = render_agent_strip(agent_view, cols, todos=todos)
         transcript_h -= len(strip)
+    input_top_row = header_h + transcript_h + len(strip)
+    queue_top_row = input_top_row + menu_count
+    composer_top_row = queue_top_row + queue_count
+    state.composer_actions = [
+        *((queue_top_row + r, x0, x1, act) for r, x0, x1, act in local_queue_actions),
+        *((composer_top_row + r, x0, x1, act) for r, x0, x1, act in local_composer_actions),
+    ]
     base_cols = cols - sidebar_w - 4 if sidebar_w else cols
     sb_width, can_scroll = (base_cols - 1) if sidebar_w else (cols - 2), base_cols >= 12 and transcript_h >= 2
     with state.stream_lock:

@@ -143,6 +143,85 @@ def test_model_picker_applies_model_and_resets_effort(terminal):
     assert args.runtime["reasoningEffort"] == "default"
 
 
+def test_model_picker_adjusts_effort_with_left_right_arrows_and_renders_progress_nodes(terminal):
+    args, state = terminal
+    _handle_input(args, state, lambda: None, "/model")
+    picker = state.settings_picker
+    assert picker.kind == "model"
+    assert picker.selected_effort() == "high"
+    frame = strip_ansi("\n".join(render_settings_picker(picker, 110, 24)))
+    assert "思考强度" in frame
+    assert "◉" in frame and "●" in frame and "○" in frame and "━━" in frame and "──" in frame
+    assert "←/→" in frame
+    # Move to deepseek-flash (starts at default), then step right along nodes: default -> off -> low -> high, then left -> low
+    key(args, state, "down")
+    assert picker.options[picker.selected].value == "deepseek-flash"
+    assert picker.selected_effort() == "default"
+    key(args, state, "left")  # clamped at start
+    assert picker.selected_effort() == "default"
+    for _ in range(3):
+        key(args, state, "right")
+    assert picker.selected_effort() == "high"
+    key(args, state, "right")
+    assert picker.selected_effort() == "max"
+    key(args, state, "right")  # clamped at end
+    assert picker.selected_effort() == "max"
+    key(args, state, "left")
+    key(args, state, "left")
+    assert picker.selected_effort() == "low"
+    key(args, state, "return")
+    assert state.settings_picker is None
+    assert args.runtime["model"] == "deepseek-flash"
+    assert args.runtime["reasoningEffort"] == "low"
+    assert state.session.model_settings == {"model": "deepseek-flash", "reasoningEffort": "low"}
+    assert "deepseek-flash" in state.transcript[-1].body and "低（low）" in state.transcript[-1].body
+
+
+def test_model_picker_without_declared_effort_levels_keeps_default_and_ignores_arrows(terminal):
+    args, state = terminal
+    args.runtime["_discoveredModels"].append(
+        {"id": "plain-model", "name": "plain-model", "reasoningMode": "none", "reasoningLevels": []}
+    )
+    _handle_input(args, state, lambda: None, "/model")
+    picker = state.settings_picker
+    picker.selected = next(i for i, o in enumerate(picker.options) if o.value == "plain-model")
+    assert picker.selected_reasoning_levels() == ("default",)
+    frame = strip_ansi("\n".join(render_settings_picker(picker, 110, 24)))
+    assert "默认（当前模型未提供可选档位）" in frame
+    key(args, state, "right")
+    assert picker.selected_effort() == "default"
+    key(args, state, "return")
+    assert args.runtime["model"] == "plain-model"
+    assert args.runtime["reasoningEffort"] == "default"
+
+
+def test_effort_picker_supports_left_right_arrows_and_renders_progress_bar(terminal):
+    args, state = terminal
+    _handle_input(args, state, lambda: None, "/effort")
+    picker = state.settings_picker
+    frame = strip_ansi("\n".join(render_settings_picker(picker, 110, 24)))
+    assert "强度进度" in frame and "◉" in frame and "━━" in frame
+    assert picker.selected_effort() == "high"
+    key(args, state, "left")
+    assert picker.selected_effort() == "low"
+    key(args, state, "right")
+    key(args, state, "right")
+    assert picker.selected_effort() == "max"
+    key(args, state, "right")
+    assert picker.selected_effort() == "max"
+    key(args, state, "return")
+    assert args.runtime["reasoningEffort"] == "max"
+
+
+@pytest.mark.parametrize("cols,rows", [(32, 8), (40, 12), (60, 18), (110, 24)])
+def test_model_picker_progress_bar_fits_all_terminal_sizes(terminal, cols, rows):
+    args, _ = terminal
+    picker = create_settings_picker(args.runtime, "model")
+    frame = render_settings_picker(picker, cols, rows)
+    assert len(frame) <= rows
+    assert all(string_display_width(line) < cols for line in frame)
+
+
 def test_custom_model_lists_only_declared_levels(terminal):
     args, state = terminal
     args.runtime.update(
