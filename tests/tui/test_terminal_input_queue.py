@@ -151,10 +151,11 @@ def test_busy_candidate_queue_renders_items_and_action_buttons(tmp_path, monkeyp
     frame = strip_ansi(capsys.readouterr().out)
     assert "待发送候选 (2)" in frame
     assert "先检查边界" in frame and "再跑测试" in frame
-    assert "[停止并立即发送]" in frame and "[取回]" in frame
-    assert "[加入候选 Enter]" in frame and "[停止并立即发送 Ctrl+X]" in frame and "[停止 Ctrl+C]" in frame
+    assert "[↑]" in frame and "[■]" in frame
+    assert "[停止并立即发送 Ctrl+X]" not in frame
+    assert "Alt+Enter 完成后执行" not in frame
     kinds = {act[0] for _, _, _, act in state.composer_actions}
-    assert {"enqueue_steer", "stop_and_send", "stop_turn", "stop_and_send_queued", "remove_queued"} <= kinds
+    assert {"stop_and_send", "stop_turn", "stop_and_send_queued", "remove_queued"} <= kinds
 
 
 def test_ctrl_x_stops_current_turn_and_sends_draft_immediately(tmp_path, monkeypatch):

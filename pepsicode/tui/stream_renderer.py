@@ -165,7 +165,11 @@ def _busy_queue_hint(state: ScreenState, pad: str = "") -> str:
 
 def _busy_status_notice(state: ScreenState) -> str | None:
     status = getattr(state, "status", None)
-    if not status or status == "Thinking..." or status.startswith("Running "):
+    if (
+        not status
+        or status in {"Thinking...", "Instruction queued for the next response", "Follow-up queued"}
+        or status.startswith("Running ")
+    ):
         return None
     return status
 
@@ -176,7 +180,7 @@ def _render_pending_queue_block(
     lines: list[str] = []
     actions: list[tuple[int, int, int, tuple[str, Any]]] = []
     if pending_send := getattr(state, "pending_interrupt_send", None):
-        cancel_btn = f"{_c.SUBTLE}[取消]{_c.RESET}"
+        cancel_btn = f"{_c.SUBTLE}[■]{_c.RESET}"
         cancel_w = _c.string_display_width(cancel_btn)
         prefix = f"{_c.BRAND_LIME}{_c.BOLD}⚡ 停止后立即发送：{_c.RESET}"
         prefix_w = _c.string_display_width(prefix)
@@ -189,15 +193,11 @@ def _render_pending_queue_block(
     if not pending_items:
         return lines, actions
     header = (
-        f"{app.ACCENT}{_c.BOLD}待发送候选 ({len(pending_items)}){_c.RESET}"
-        f"  {_c.SUBTLE}Alt+↑ 取回最近 · Ctrl+X 停止并立即发送{_c.RESET}"
+        f"{app.ACCENT}{_c.BOLD}待发送候选 ({len(pending_items)}){_c.RESET}  {_c.SUBTLE}↑ 立即发送 · ■ 撤回{_c.RESET}"
     )
     lines.append(_c.truncate_plain(header, block_width))
-    compact = block_width < 56
-    send_label = "[立即发]" if compact else "[停止并立即发送]"
-    take_label = "[取回]"
-    send_btn = f"{_c.BRAND_LIME}{_c.BOLD}{send_label}{_c.RESET}"
-    take_btn = f"{_c.SUBTLE}{take_label}{_c.RESET}"
+    send_btn = f"{_c.BRAND_LIME}{_c.BOLD}[↑]{_c.RESET}"
+    take_btn = f"{_c.SUBTLE}[■]{_c.RESET}"
     send_w, take_w = _c.string_display_width(send_btn), _c.string_display_width(take_btn)
     btns_w = send_w + 1 + take_w
     for idx, item in enumerate(pending_items[:3]):
@@ -224,54 +224,33 @@ def _render_pending_queue_block(
     return lines, actions
 
 
-def _render_busy_action_bar(
-    state: ScreenState, block_width: int, *, left_margin: int = 2
-) -> tuple[str, list[tuple[int, int, tuple[str, Any]]]]:
-    compact = block_width < 66
-    has_draft = bool(state.input.strip())
-    has_target = has_draft or bool(getattr(state, "pending_inputs", []))
-    is_stopping = getattr(state, "cancellation_event", None) is not None and state.cancellation_event.is_set()
-    buttons: list[tuple[str, tuple[str, Any]]] = []
-    if has_draft:
-        buttons.append(
-            (
-                f"{_c.CYAN}{_c.BOLD}{'[候选 Enter]' if compact else '[加入候选 Enter]'}{_c.RESET}",
-                ("enqueue_steer", None),
-            )
-        )
-    send_color = f"{_c.BRAND_LIME}{_c.BOLD}" if has_target else _c.SUBTLE
-    buttons.append(
-        (
-            f"{send_color}{'[立即发送 ^X]' if compact else '[停止并立即发送 Ctrl+X]'}{_c.RESET}",
-            ("stop_and_send", None),
-        )
+def _busy_top_right_controls(
+    block_width: int, *, left_margin: int = 2
+) -> tuple[str, list[tuple[int, int, int, tuple[str, Any]]]]:
+    if block_width >= 68:
+        send_seg, sep_seg, stop_seg = "Ctrl+X 立即发送", " · ", "Ctrl+C 停止"
+    elif block_width >= 48:
+        send_seg, sep_seg, stop_seg = "^X 立即发", " · ", "^C 停止"
+    else:
+        stop_seg = "^C 停止"
+        stop_w = _c.string_display_width(stop_seg)
+        r_start = left_margin + block_width - 2 - (stop_w + 2) + 1
+        return f"{_c.SUBTLE}{stop_seg}{_c.RESET}", [(0, r_start, r_start + stop_w, ("stop_turn", None))]
+    send_w, sep_w, stop_w = (
+        _c.string_display_width(send_seg),
+        _c.string_display_width(sep_seg),
+        _c.string_display_width(stop_seg),
     )
-    stop_text = "[停止中…]" if is_stopping else ("[停止 ^C]" if compact else "[停止 Ctrl+C]")
-    stop_color = _c.SUBTLE if is_stopping else _c.YELLOW
-    buttons.append((f"{stop_color}{stop_text}{_c.RESET}", ("stop_turn", None)))
-    parts: list[str] = []
-    hits: list[tuple[int, int, tuple[str, Any]]] = []
-    used = 0
-    for btn, action in buttons:
-        bw = _c.string_display_width(btn)
-        sep = 1 if parts else 0
-        if used + sep + bw > block_width:
-            continue
-        if sep:
-            parts.append(" ")
-            used += 1
-        hits.append((left_margin + used, left_margin + used + bw, action))
-        parts.append(btn)
-        used += bw
-    queued = len(getattr(state, "pending_inputs", []))
-    tail = f"  {_c.SUBTLE}Alt+Enter 完成后执行 · {queued} 候选{_c.RESET}"
-    if used + _c.string_display_width(tail) <= block_width:
-        parts.append(tail)
-    elif used + 10 <= block_width:
-        short_tail = f" {_c.SUBTLE}· {queued} 候选{_c.RESET}"
-        if used + _c.string_display_width(short_tail) <= block_width:
-            parts.append(short_tail)
-    return "".join(parts), hits
+    r_txt_w = send_w + sep_w + stop_w + 2
+    r_start = left_margin + block_width - 2 - r_txt_w + 1
+    x_stop = r_start + send_w + sep_w
+    return (
+        f"{_c.SUBTLE}{send_seg}{sep_seg}{stop_seg}{_c.RESET}",
+        [
+            (0, r_start, r_start + send_w, ("stop_and_send", None)),
+            (0, x_stop, x_stop + stop_w, ("stop_turn", None)),
+        ],
+    )
 
 
 def _render_composer_block(
@@ -300,23 +279,21 @@ def _render_composer_block(
         )
         body = list(prompt_lines) + ([_image_hint(img_count, " ")] if img_count else [])
         top_title = f"{_c.BRAND_LIME}{spin}{_c.RESET} {_c.YELLOW}{_c.BOLD}{phase}{_c.RESET}" if is_busy else ""
-        top_right = (
-            f"{_c.SUBTLE}Ctrl+X 立即发送 · Ctrl+C 停止{_c.RESET}"
-            if is_busy and block_width >= 52
-            else f"{_c.SUBTLE}Ctrl+C 停止{_c.RESET}"
-            if is_busy
-            else (f"{_c.SUBTLE}第 {cursor_row + 1}/{total_rows} 行{_c.RESET}" if total_rows > len(prompt_lines) else "")
-        )
+        top_hits: list[tuple[int, int, int, tuple[str, Any]]] = []
+        if is_busy:
+            top_right, top_hits = _busy_top_right_controls(block_width, left_margin=left_margin)
+        else:
+            top_right = (
+                f"{_c.SUBTLE}第 {cursor_row + 1}/{total_rows} 行{_c.RESET}" if total_rows > len(prompt_lines) else ""
+            )
         lines = _c.render_box(
             body, block_width, title=top_title, right_title=top_right, border_color=_composer_border_color(args, state)
         )
         if busy_hints and is_busy:
+            if actions_out is not None:
+                actions_out.extend(top_hits)
             if notice := _busy_status_notice(state):
                 lines.append(f"{_c.YELLOW}{_c.truncate_plain(notice, block_width)}{_c.RESET}")
-            bar, hits = _render_busy_action_bar(state, block_width, left_margin=left_margin)
-            if actions_out is not None:
-                actions_out.extend((len(lines), x0, x1, act) for x0, x1, act in hits)
-            lines.append(bar)
         return lines
     state.composer_scroll_row = 0
     lines = [
@@ -329,10 +306,6 @@ def _render_composer_block(
         lines.append(f"  {_c.BRAND_LIME}{spin}{_c.RESET} {_c.YELLOW}{phase}{_c.RESET}")
         if notice := _busy_status_notice(state):
             lines.append(f"  {_c.YELLOW}{_c.truncate_plain(notice, max(1, block_width - 2))}{_c.RESET}")
-        bar, hits = _render_busy_action_bar(state, max(1, block_width - 2), left_margin=left_margin + 2)
-        if actions_out is not None:
-            actions_out.extend((len(lines), x0, x1, act) for x0, x1, act in hits)
-        lines.append("  " + bar)
     return lines
 
 
