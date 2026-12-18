@@ -170,10 +170,9 @@ def test_exit_plan_mode_must_be_the_only_tool_call(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        "/model new-model",
         "/transcript-save plan.txt",
-        "/resume latest",
         "/worktree create feature",
+        "/worktree  create feature",
         "/worktree enter feature",
         "/worktree exit feature",
         "/worktree cleanup",
@@ -187,6 +186,61 @@ def test_plan_mode_blocks_mutating_local_command_bypasses(tmp_path: Path, comman
     permissions.enter_plan_mode()
     with pytest.raises(RuntimeError, match="Plan mode denied"):
         permissions.ensure_local_command_allowed(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "/model",
+        "/model list",
+        "/model refresh",
+        "/model new-model",
+        "/model new-model --save",
+        "/effort",
+        "/effort high",
+        "/effort high --save",
+        "/provider",
+        "/provider list",
+        "/provider add",
+        "/provider kimi same-api-id",
+        "/provider kimi same-api-id --save",
+        "/resume",
+        "/resume latest",
+    ],
+)
+def test_plan_mode_allows_session_and_model_control_commands(tmp_path: Path, command: str) -> None:
+    permissions = PermissionManager(str(tmp_path))
+    permissions.enter_plan_mode()
+    permissions.ensure_local_command_allowed(command)
+    assert permissions.is_plan_mode is True
+
+
+def test_plan_mode_allows_planning_helpers_and_readonly_execution_status_but_blocks_reconcile(tmp_path: Path) -> None:
+    permissions = PermissionManager(str(tmp_path))
+    permissions.enter_plan_mode()
+    registry = ToolRegistry(
+        [
+            _tool("load_skill"),
+            _tool("todo_write"),
+            _tool("task_state"),
+            _tool("execution_status"),
+            _tool("save_memory"),
+            _tool("forget_memory"),
+        ]
+    )
+    context = ToolContext(cwd=str(tmp_path), permissions=permissions)
+
+    assert registry.execute("load_skill", {"name": "demo"}, context).ok is True
+    assert registry.execute("todo_write", {"todos": []}, context).ok is True
+    assert registry.execute("task_state", {"action": "inspect"}, context).ok is True
+    assert registry.execute("execution_status", {"action": "inspect"}, context).ok is True
+    assert registry.execute("execution_status", {"action": "observe", "path": "a.py"}, context).ok is True
+
+    reconcile = registry.execute("execution_status", {"action": "reconcile"}, context)
+    assert reconcile.ok is False and "Plan mode denied" in reconcile.output
+    assert registry.execute("save_memory", {"content": "note"}, context).ok is False
+    assert registry.execute("forget_memory", {"id": "m1"}, context).ok is False
+    assert permissions.is_plan_mode is True
 
 
 def test_plan_prompt_contains_hard_boundary_and_plan_path(tmp_path: Path) -> None:

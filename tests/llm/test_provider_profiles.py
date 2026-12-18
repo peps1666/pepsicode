@@ -335,19 +335,21 @@ def test_output_effort_profile_does_not_send_unsupported_thinking_switch(four_pr
     assert "thinking" not in body
 
 
-def test_plan_mode_blocks_terminal_and_desktop_provider_changes(four_providers, tmp_path):
+def test_plan_mode_allows_terminal_and_desktop_provider_changes_without_exiting_plan(four_providers, tmp_path):
     runtime, _, _ = four_providers
     permissions = PermissionManager(str(tmp_path))
     permissions.enter_plan_mode()
     permissions.ensure_local_command_allowed("/provider")
     permissions.ensure_local_command_allowed("/provider list")
-    with pytest.raises(RuntimeError, match="Plan mode"):
-        permissions.ensure_local_command_allowed("/provider kimi same-api-id")
+    permissions.ensure_local_command_allowed("/provider kimi same-api-id")
+    permissions.ensure_local_command_allowed("/provider add")
+    refresh_model_catalog(provider_runtime(runtime, "kimi"))
     session = ClientSession(str(tmp_path))
     session.runtime, session.model, session.permissions = (
         runtime,
         AnthropicModelAdapter(runtime, ToolRegistry([])),
         permissions,
     )
-    with pytest.raises(RuntimeError, match="Plan mode"):
-        session.update_model({"provider": "kimi", "model": "same-api-id"})
+    updated = session.update_model({"provider": "kimi", "model": "same-api-id"})
+    assert updated["provider"] == "kimi" and updated["model"] == "same-api-id"
+    assert permissions.is_plan_mode is True

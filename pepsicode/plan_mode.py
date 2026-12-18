@@ -48,8 +48,9 @@ def normalize_access_mode(mode: PermissionMode | str, *, allow_read_only: bool =
     raise ValueError("Choose ask, auto, or full_access")
 
 
-_PLAN_CONTROL_TOOLS = frozenset({"ask_user", "task", "exit_plan_mode"})
+_PLAN_CONTROL_TOOLS = frozenset({"ask_user", "task", "exit_plan_mode", "load_skill", "todo_write", "task_state"})
 _PLAN_FILE_WRITE_TOOLS = frozenset({"write_file", "edit_file"})
+_PLAN_READ_ONLY_EXECUTION_STATUS_ACTIONS = frozenset({"inspect", "observe"})
 
 # Prefix applied by ``pepsicode.mcp`` to every MCP-backed tool alias.
 MCP_TOOL_PREFIX = "mcp__"
@@ -149,6 +150,15 @@ class PlanModeController:
                     raise RuntimeError("Plan mode only allows read-only sub-agents")
             return
 
+        if tool_name == "execution_status":
+            action = parsed.get("action", "inspect") if isinstance(parsed, dict) else "inspect"
+            if action in _PLAN_READ_ONLY_EXECUTION_STATUS_ACTIONS:
+                return
+            raise RuntimeError(
+                f"Plan mode denied tool '{tool_name}' action '{action}'. "
+                "Only read-only inspection and observation are allowed in Plan mode."
+            )
+
         if is_read_only:
             return
 
@@ -158,12 +168,12 @@ class PlanModeController:
                 return
 
         raise RuntimeError(
-            f"Plan mode denied tool '{tool_name}'. Only read-only tools, explore/plan sub-agents, "
-            "ask_user, exit_plan_mode, and writes to the active plan file are allowed."
+            f"Plan mode denied tool '{tool_name}'. Only read-only tools, planning/session helpers, "
+            "explore/plan sub-agents, ask_user, exit_plan_mode, and writes to the active plan file are allowed."
         )
 
     def ensure_local_command_allowed(self, user_input: str) -> None:
-        """Block local slash-command side doors while Plan mode is active."""
+        """Block workspace-mutating local slash commands while Plan or read-only mode is active."""
         parts = user_input.casefold().split()
         if parts[:2] == ["/skills", "install"]:
             if self.is_plan_mode:
@@ -188,30 +198,15 @@ class PlanModeController:
             return
         text = user_input.strip()
         command_parts = text.casefold().split()
-        is_hook_trust = len(command_parts) >= 2 and command_parts[:2] == ["/hooks", "trust"]
-        blocked = (
-            (
-                bool(command_parts)
-                and command_parts[0] == "/model"
-                and len(command_parts) > 1
-                and command_parts[1:] not in (["list"], ["refresh"])
-            )
-            or (bool(command_parts) and command_parts[0] == "/effort" and len(command_parts) > 1)
-            or (
-                bool(command_parts)
-                and command_parts[0] == "/provider"
-                and len(command_parts) > 1
-                and command_parts[1:] != ["list"]
-            )
-            or text.startswith("/transcript-save")
-            or text.startswith("/resume")
-            or text.startswith("/worktree create")
-            or text.startswith("/worktree enter")
-            or text.startswith("/worktree exit")
-            or text.startswith("/worktree cleanup")
-            or is_hook_trust
+        is_blocked_worktree = len(command_parts) >= 2 and command_parts[:2] in (
+            ["/worktree", "create"],
+            ["/worktree", "enter"],
+            ["/worktree", "exit"],
+            ["/worktree", "cleanup"],
         )
-        if blocked:
+        is_hook_trust = len(command_parts) >= 2 and command_parts[:2] == ["/hooks", "trust"]
+        is_transcript_save = bool(command_parts) and command_parts[0] == "/transcript-save"
+        if is_transcript_save or is_blocked_worktree or is_hook_trust:
             raise RuntimeError(f"Plan mode denied local command: {text}")
 
     def request_plan_approval(self, request_approval: Callable[[ApprovalRequest], ApprovalOutcome]) -> dict[str, str]:

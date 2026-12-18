@@ -165,14 +165,15 @@ def test_custom_model_lists_only_declared_levels(terminal):
     assert [option.value for option in state.settings_picker.options] == ["default", "medium", "xhigh"]
 
 
-def test_plan_mode_picker_cannot_apply_changes(terminal):
+def test_plan_mode_picker_allows_applying_model_settings_without_exiting_plan(terminal):
     args, state = terminal
     args.permissions.mode = PermissionMode.PLAN
     _handle_input(args, state, lambda: None, "/effort")
     key(args, state, "down")
     key(args, state, "return")
-    assert "Plan mode denied" in state.settings_picker.error
-    assert args.runtime["reasoningEffort"] == "high"
+    assert state.settings_picker is None
+    assert args.runtime["reasoningEffort"] == "max"
+    assert args.permissions.is_plan_mode is True
 
 
 @pytest.mark.parametrize("cols,rows", [(32, 8), (40, 12), (110, 24)])

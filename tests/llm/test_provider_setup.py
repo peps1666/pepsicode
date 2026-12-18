@@ -256,23 +256,24 @@ def test_desktop_probe_cancel_and_confirm_bootstrap_initial_mock_without_losing_
     assert draft["apiKey"] not in json.dumps(result)
 
 
-def test_setup_respects_plan_and_busy_session_boundaries(setup_api, tmp_path):
+def test_setup_allows_plan_mode_and_respects_busy_session_boundaries(setup_api, tmp_path):
     draft, seen, _ = setup_api
     session = ClientSession(str(tmp_path))
     session.permissions = PermissionManager(str(tmp_path))
     session.permissions.enter_plan_mode()
 
-    async def reject():
+    async def check():
         server, loop = PepsiCodeServer(), asyncio.get_running_loop()
-        with pytest.raises(RuntimeError, match="Plan mode"):
-            await server._dispatch("provider/probe", {"draft": draft}, session, None, None, loop)
-        session.permissions = None
+        probe = await server._dispatch("provider/probe", {"draft": draft}, session, None, None, loop)
+        assert probe["verified"] is True
+        assert session.permissions.is_plan_mode is True
+        await server._dispatch("provider/cancel", {}, session, None, None, loop)
         session._worker_active.set()
         with pytest.raises(ValueError, match="当前对话"):
             await server._dispatch("provider/probe", {"draft": draft}, session, None, None, loop)
 
-    asyncio.run(reject())
-    assert not seen
+    asyncio.run(check())
+    assert len(seen) == 1
 
 
 def test_first_run_terminal_menu_can_start_and_save_setup(setup_api, tmp_path, monkeypatch):
