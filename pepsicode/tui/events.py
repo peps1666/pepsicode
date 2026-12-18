@@ -145,7 +145,7 @@ def _handle_settings_picker_event(
             if picker.kind == "provider":
                 if option.value == "__add__":
                     state.settings_picker = None
-                    state.provider_wizard = create_provider_wizard("custom")
+                    state.provider_wizard = create_provider_wizard("custom", create_new=True)
                     rerender()
                     return
                 try:
@@ -156,7 +156,13 @@ def _handle_settings_picker_event(
                     state.settings_picker = updated
                 except ValueError:
                     state.settings_picker = None
-                    state.provider_wizard = create_provider_wizard(option.value)
+                    profiles = (args.runtime or {}).get("_providerRuntimes", {})
+                    existing_profile = profiles.get(option.value)
+                    state.provider_wizard = create_provider_wizard(
+                        option.value,
+                        create_new=option.value == "custom" and existing_profile is None,
+                        existing_profile=existing_profile,
+                    )
                 rerender()
                 return
             model = option.value if picker.kind == "model" else args.runtime["model"]

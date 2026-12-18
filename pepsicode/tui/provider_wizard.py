@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 
 from pepsicode.llm.provider_setup import validate_setup_field
-from pepsicode.llm.providers import DEFAULT_PROVIDER, PROVIDERS
+from pepsicode.llm.providers import DEFAULT_PROVIDER, PROVIDERS, is_custom_provider
 from pepsicode.tui.chrome import (
     ACCENT,
     BOLD,
@@ -64,19 +64,32 @@ class ProviderWizard:
         self.error = ""
 
 
-def create_provider_wizard(provider: str = DEFAULT_PROVIDER) -> ProviderWizard:
-    preset = PROVIDERS[provider]
+def create_provider_wizard(
+    provider: str = DEFAULT_PROVIDER,
+    *,
+    create_new: bool | None = None,
+    existing_profile: dict | None = None,
+) -> ProviderWizard:
+    is_new = bool(create_new) if create_new is not None else provider == "custom" and existing_profile is None
+    preset = PROVIDERS.get(provider, PROVIDERS["custom"])
+    profile = existing_profile or {}
+    is_custom = is_new or is_custom_provider(provider)
+    models_url = profile.get("modelsUrl", "")
+    draft = {
+        "provider": "custom" if is_new else provider,
+        "name": "" if is_new else (profile.get("providerName") or preset["name"]),
+        "baseUrl": "" if is_new else (profile.get("baseUrl") or preset["baseUrl"]),
+        "authType": "bearer" if is_new else (profile.get("authType") or "bearer"),
+        "modelsUrl": "" if is_new else (False if models_url is False else (models_url or "")),
+    }
+    if draft["provider"] == "custom":
+        draft["createNew"] = is_new
     wizard = ProviderWizard(
-        draft={
-            "provider": provider,
-            "name": "" if provider == "custom" else preset["name"],
-            "baseUrl": preset["baseUrl"],
-            "authType": "bearer",
-            "modelsUrl": "",
-        }
+        draft=draft,
+        no_catalog=(not is_new and models_url is False),
     )
     # Presets already know their name, address and auth; start at the API Key (Alt+← still edits them).
-    wizard.move(0 if provider == "custom" else FIELDS.index("apiKey"))
+    wizard.move(0 if is_custom else FIELDS.index("apiKey"))
     return wizard
 
 
@@ -156,7 +169,11 @@ def render_provider_wizard(wizard: ProviderWizard, cols: int, rows: int) -> list
     compact = rows < 14 or box_w < 36
     current = wizard.current
     label, hint = LABELS[current]
-    title_name = "添加厂商" if wizard.draft.get("provider") == "custom" else f"配置 {wizard.draft.get('name', '')}"
+    title_name = (
+        "添加厂商"
+        if wizard.draft.get("createNew") or (wizard.draft.get("provider") == "custom" and not wizard.draft.get("name"))
+        else f"配置 {wizard.draft.get('name', '')}"
+    )
 
     dots = " ".join(f"{BRAND_LIME}●{RESET}" if i <= wizard.step else f"{BORDER}○{RESET}" for i in range(len(FIELDS)))
     lines: list[str] = [f"{dots}  {SUBTLE}Anthropic Messages 兼容{RESET}" if not compact else dots]

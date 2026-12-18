@@ -7,14 +7,38 @@ import Button from "../components/Button";
 import Icon from "../components/Icon";
 
 const AUTH_OPTIONS = [{ value: "bearer", label: "Bearer Token", description: "Authorization 请求头" }, { value: "api_key", label: "API Key", description: "x-api-key 请求头" }];
+const NEW_CUSTOM_PROVIDER = "__add__";
 
 export default function ProviderSetup({ initialProvider = "deepseek", onDone, onCancel }: { initialProvider?: string; onDone: () => void; onCancel: () => void }) {
   const { probeProvider, saveProvider, cancelProviderSetup, providers } = useSessionStore(useShallow(state => ({
     probeProvider: state.probeProvider, saveProvider: state.saveProvider, cancelProviderSetup: state.cancelProviderSetup, providers: state.providers,
   })));
-  function newDraft(id: string): ProviderDraft {
+  function isCustomId(id: string): boolean {
+    if (id === NEW_CUSTOM_PROVIDER) return true;
     const preset = providers.find(item => item.id === id);
-    return { provider: id, name: id === "custom" ? "" : preset?.name || id, baseUrl: preset?.baseUrl || "", authType: "bearer", apiKey: "", modelsUrl: "" };
+    if (preset?.custom !== undefined) return preset.custom;
+    return id === "custom" || id.startsWith("custom-");
+  }
+  function resolveSelection(id: string): string {
+    if (id === NEW_CUSTOM_PROVIDER) return NEW_CUSTOM_PROVIDER;
+    if (id === "custom" && !providers.some(item => item.id === "custom")) return NEW_CUSTOM_PROVIDER;
+    return id;
+  }
+  function newDraft(id: string): ProviderDraft {
+    const selection = resolveSelection(id);
+    if (selection === NEW_CUSTOM_PROVIDER) {
+      return { provider: "custom", createNew: true, name: "", baseUrl: "", authType: "bearer", apiKey: "", modelsUrl: "" };
+    }
+    const preset = providers.find(item => item.id === selection);
+    return {
+      provider: selection,
+      createNew: false,
+      name: preset?.name || selection,
+      baseUrl: preset?.baseUrl || "",
+      authType: preset?.authType || "bearer",
+      apiKey: "",
+      modelsUrl: preset?.modelsUrl ?? "",
+    };
   }
   const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<ProviderDraft>(() => newDraft(initialProvider));
@@ -25,7 +49,9 @@ export default function ProviderSetup({ initialProvider = "deepseek", onDone, on
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const providerOptions = useMemo(() => [...providers.filter(item => item.id !== "custom").map(item => ({ value: item.id, label: item.name })), { value: "custom", label: "自定义厂商", separator: true }], [providers]);
+  const selectedProvider = draft.createNew ? NEW_CUSTOM_PROVIDER : draft.provider;
+  const isCustom = Boolean(draft.createNew) || isCustomId(draft.provider);
+  const providerOptions = useMemo(() => [...providers.map(item => ({ value: item.id, label: item.name })), { value: NEW_CUSTOM_PROVIDER, label: "添加自定义厂商", separator: true }], [providers]);
   const modelOptions = useMemo(() => models.map(item => ({ value: item.id, label: item.name || item.id, description: item.name && item.name !== item.id ? item.id : undefined })), [models]);
   const active = useRef(true);
   useEffect(() => {
@@ -84,17 +110,17 @@ export default function ProviderSetup({ initialProvider = "deepseek", onDone, on
     <div className={styles.section}>
     {step === 0 && <>
       <div className={styles.field}><span className={styles.fieldTitle}>服务商</span>
-        <Select label="配置服务商" value={draft.provider} disabled={busy} onChange={value => { setDraft(newDraft(value)); setError(""); }}
+        <Select label="配置服务商" value={selectedProvider} disabled={busy} onChange={value => { setDraft(newDraft(value)); setError(""); }}
           options={providerOptions} />
       </div>
-      {draft.provider === "custom" && <label className={styles.field}>厂商名称
+      {isCustom && <label className={styles.field}>厂商名称
         <input aria-label="厂商名称" required maxLength={60} value={draft.name} disabled={busy} onChange={event => change("name", event.target.value)} />
       </label>}
       <label className={styles.field}>API Key
         <input aria-label="API Key" autoFocus type="password" required autoComplete="new-password" value={draft.apiKey} disabled={busy} onChange={event => change("apiKey", event.target.value)} />
         <span>仅保存在本机配置中，不进入聊天记录。修改已有服务商时，请重新填写 Key。</span>
       </label>
-      <details key={draft.provider} open={draft.provider === "custom" ? true : undefined} className={styles.advanced}>
+      <details key={selectedProvider} open={isCustom ? true : undefined} className={styles.advanced}>
         <summary>API 地址与高级设置</summary>
         <label className={styles.field}>API 地址
           <input aria-label="API 地址" type="url" required value={draft.baseUrl} disabled={busy} onChange={event => change("baseUrl", event.target.value)} />
@@ -120,7 +146,7 @@ export default function ProviderSetup({ initialProvider = "deepseek", onDone, on
     {step === 2 && <>
       <dl className={styles.summary}><dt>服务商</dt><dd>{draft.name}</dd><dt>API 地址</dt><dd>{draft.baseUrl}</dd><dt>鉴权</dt><dd>{draft.authType} · Key 已填写</dd><dt>模型</dt><dd>{model}</dd></dl>
       {!verified && <p>模型可用性尚未验证，首次对话将使用你填写的 ID。</p>}
-      {providers.some(item => item.id === draft.provider && item.configured) && <p>保存后将更新此服务商已有的配置。</p>}
+      {!draft.createNew && providers.some(item => item.id === draft.provider && item.configured) && <p>保存后将更新此服务商已有的配置。</p>}
       <p>配置保存在本机 ~/.pepsi-code/settings.json。环境变量优先于保存的默认设置。</p>
     </>}
     </div>

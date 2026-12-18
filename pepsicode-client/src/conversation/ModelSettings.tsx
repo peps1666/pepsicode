@@ -94,7 +94,7 @@ export default function ModelSettings({ onClose }: { onClose: () => void }) {
             <Select label="服务商" value={draftProvider} disabled={isRunning || modelUpdating} placeholder="选择服务商"
               options={providerOptions}
               onChange={(value) => {
-                if (value === "__add__") { setSetupProvider("custom"); return; }
+                if (value === "__add__") { setSetupProvider("__add__"); return; }
                 const selected = providers.find(item => item.id === value);
                 if (selected && !selected.configured) { setSetupProvider(selected.id); return; }
                 setDraftProvider(value); setDraftModel(""); setEffort("default"); setChoices([]); setCatalogNotice("");

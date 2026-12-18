@@ -369,3 +369,152 @@ def test_unconfigured_preset_opens_its_setup_at_the_api_key_step(tmp_path, monke
     assert state.provider_wizard.draft["provider"] == "kimi"
     _handle_input(args, state, lambda: None, "/provider add")
     assert state.provider_wizard.draft["provider"] == "custom" and state.provider_wizard.current == "name"
+    assert state.provider_wizard.draft["createNew"] is True
+
+
+def test_adding_multiple_custom_providers_preserves_existing_and_allows_editing(setup_api, tmp_path, monkeypatch):
+    draft, _, _ = setup_api
+    session = ClientSession(str(tmp_path))
+    session.model, session.tools = MockModelAdapter(), ToolRegistry([])
+    monkeypatch.setattr("pepsicode.server.app.create_default_tool_registry", lambda *args, **kwargs: ToolRegistry([]))
+
+    first_draft = {**draft, "provider": "custom", "createNew": True, "name": "网关 A", "apiKey": "key-alpha"}
+    second_draft = {
+        **draft,
+        "provider": "custom",
+        "createNew": True,
+        "name": "网关 B",
+        "apiKey": "key-beta",
+        "authType": "api_key",
+    }
+    third_draft = {**draft, "provider": "custom", "name": "网关 C", "apiKey": "key-gamma"}
+
+    async def add_three_and_edit():
+        server, loop = PepsiCodeServer(), asyncio.get_running_loop()
+        p1 = await server._dispatch("provider/probe", {"draft": first_draft}, session, None, None, loop)
+        r1 = await server._dispatch(
+            "provider/save", {"token": p1["token"], "model": "opaque-a"}, session, None, None, loop
+        )
+        p2 = await server._dispatch("provider/probe", {"draft": second_draft}, session, None, None, loop)
+        r2 = await server._dispatch(
+            "provider/save", {"token": p2["token"], "model": "opaque-b"}, session, None, None, loop
+        )
+        p3 = await server._dispatch("provider/probe", {"draft": third_draft}, session, None, None, loop)
+        r3 = await server._dispatch(
+            "provider/save", {"token": p3["token"], "model": "opaque-a"}, session, None, None, loop
+        )
+
+        # Explicitly editing an existing custom provider updates only that ID.
+        edit_first = {
+            **first_draft,
+            "provider": "custom",
+            "createNew": False,
+            "name": "网关 A-新",
+            "apiKey": "key-alpha-2",
+        }
+        pe1 = await server._dispatch("provider/probe", {"draft": edit_first}, session, None, None, loop)
+        re1 = await server._dispatch(
+            "provider/save", {"token": pe1["token"], "model": "opaque-b"}, session, None, None, loop
+        )
+
+        edit_second = {
+            **second_draft,
+            "provider": "custom-2",
+            "createNew": False,
+            "name": "网关 B-新",
+            "apiKey": "key-beta-2",
+        }
+        pe2 = await server._dispatch("provider/probe", {"draft": edit_second}, session, None, None, loop)
+        re2 = await server._dispatch(
+            "provider/save", {"token": pe2["token"], "model": "opaque-a"}, session, None, None, loop
+        )
+        return r1, r2, r3, re1, re2
+
+    r1, r2, r3, re1, re2 = asyncio.run(add_three_and_edit())
+    assert r1["provider"] == "custom"
+    assert r2["provider"] == "custom-2"
+    assert r3["provider"] == "custom-3"
+    assert re1["provider"] == "custom"
+    assert re2["provider"] == "custom-2"
+
+    saved = json.loads(config.PEPSI_CODE_SETTINGS_PATH.read_text())
+    assert set(saved["providers"]) == {"deepseek", "custom", "custom-2", "custom-3"}
+    assert saved["providers"]["deepseek"]["apiKey"] == "keep-existing-key"
+    assert saved["providers"]["custom"]["name"] == "网关 A-新"
+    assert saved["providers"]["custom"]["apiKey"] == "key-alpha-2"
+    assert saved["providers"]["custom-2"]["name"] == "网关 B-新"
+    assert saved["providers"]["custom-2"]["apiKey"] == "key-beta-2"
+    assert saved["providers"]["custom-3"]["name"] == "网关 C"
+    assert saved["providers"]["custom-3"]["apiKey"] == "key-gamma"
+
+    custom_catalog = [item for item in re2["providers"] if item.get("custom")]
+    assert [(item["id"], item["name"], item["configured"]) for item in custom_catalog] == [
+        ("custom", "网关 A-新", True),
+        ("custom-2", "网关 B-新", True),
+        ("custom-3", "网关 C", True),
+    ]
+    assert all("key-" not in json.dumps(item) for item in custom_catalog)
+
+    reloaded = {}
+    configure_providers(reloaded, saved, {})
+    assert reloaded["provider"] == "custom-2"
+    assert reloaded["apiKey"] == "key-beta-2"
+    assert set(reloaded["_providerRuntimes"]) == {"deepseek", "custom", "custom-2", "custom-3"}
+
+
+def test_terminal_add_twice_lists_both_custom_providers_without_overwrite(setup_api, tmp_path, monkeypatch):
+    draft, _, _ = setup_api
+    args = TtyAppArgs(
+        runtime=None,
+        tools=ToolRegistry([]),
+        model=MockModelAdapter(),
+        cwd=str(tmp_path),
+        messages=[],
+        permissions=PermissionManager(str(tmp_path)),
+    )
+    state = ScreenState()
+    monkeypatch.setattr("pepsicode.tui.app.save_history_entries", lambda history: None)
+    monkeypatch.setattr("pepsicode.tui.app.create_default_tool_registry", lambda *args, **kwargs: ToolRegistry([]))
+    enter = KeyEvent(name="return", ctrl=False, meta=False)
+
+    for name, api_key, model_id in [("自定义一", "k-one", "opaque-a"), ("自定义二", "k-two", "opaque-b")]:
+        _handle_input(args, state, lambda: None, "/provider add")
+        assert state.provider_wizard is not None and state.provider_wizard.draft["createNew"] is True
+        current_draft = {**draft, "provider": "custom", "createNew": True, "name": name, "apiKey": api_key}
+        state.provider_wizard.draft.update({**current_draft, "model": model_id})
+        state.provider_wizard.candidate = probe_provider_setup(current_draft)
+        state.provider_wizard.move(6)
+        _handle_normal_mode_event(args, state, enter, lambda: None)
+        assert state.provider_wizard is None
+
+    assert args.runtime["provider"] == "custom-2"
+    _handle_input(args, state, lambda: None, "/provider")
+    values = [option.value for option in state.settings_picker.options]
+    assert values == ["deepseek", "kimi", "glm", "qwen", "custom", "custom-2", "__add__"]
+    labels = {option.value: option.label for option in state.settings_picker.options}
+    assert labels["custom"] == "自定义一" and labels["custom-2"] == "自定义二"
+
+
+def test_custom_provider_id_allocation_and_validation(setup_api):
+    draft, _, _ = setup_api
+    # Existing custom-2 without custom must allocate custom-3 rather than reusing removed custom ID.
+    settings = {
+        "providers": {
+            "deepseek": {"apiKey": "keep-existing-key"},
+            "custom-2": {"name": "现存网关", "baseUrl": draft["baseUrl"], "apiKey": "k2", "model": "opaque-a"},
+        }
+    }
+    config.PEPSI_CODE_SETTINGS_PATH.write_text(json.dumps(settings))
+    candidate = probe_provider_setup(draft)
+    runtime = {}
+    save_provider_setup(runtime, {**draft, "model": "opaque-a"}, candidate)
+    saved = json.loads(config.PEPSI_CODE_SETTINGS_PATH.read_text())
+    assert saved["provider"] == "custom-3"
+    assert set(saved["providers"]) == {"deepseek", "custom-2", "custom-3"}
+
+    with pytest.raises(ValueError, match="createNew"):
+        build_setup_candidate({**draft, "provider": "deepseek", "createNew": True})
+    with pytest.raises(ValueError, match="布尔值"):
+        build_setup_candidate({**draft, "createNew": "yes"})
+    with pytest.raises(ValueError, match="支持的服务商"):
+        build_setup_candidate({**draft, "provider": "custom-bad id"})

@@ -38,13 +38,13 @@ Git worktree 的 `.git` 文件同样标识根目录；非 Git 项目只读取当
 
 ## 模型配置
 
-当前提供 **DeepSeek（默认）、Kimi、GLM（智谱）、千问（百炼）** 四家预设，以及一个可命名的 **自定义厂商** 配置。各家分别使用独立的 API Key。终端与桌面端共用 `~/.pepsi-code/settings.json`，可参考仓库的 [`settings.providers.example.json`](../../settings.providers.example.json)：
+当前提供 **DeepSeek（默认）、Kimi、GLM（智谱）、千问（百炼）** 四家预设，并支持添加多个可命名的 **自定义厂商** 配置（自动分配 `custom`、`custom-2` 等独立 ID）。各家分别使用独立的 API Key。终端与桌面端共用 `~/.pepsi-code/settings.json`，可参考仓库的 [`settings.providers.example.json`](../../settings.providers.example.json)：
 
 终端输入 **`/provider`** 会列出全部四家预设（未配置 Key 的也会显示），默认选中 DeepSeek；选择尚未配置的预设（或直接输入 `/provider deepseek` 等）会打开该厂商的引导，地址已预填，从 API Key 开始填写。没有指定 `provider` 时，已配置的 DeepSeek 优先作为新会话服务商。
 
 无需手写配置即可添加自定义厂商：终端输入 **`/provider add`**，或在 `/provider` 菜单中选择「+ 自定义厂商」；桌面端点击顶部模型按钮，再点「+ 添加自定义厂商」。尚未配置 API 时也能打开引导。当前接口格式为 **Anthropic Messages 兼容**，引导依次填写厂商名称、API Base URL、鉴权方式、API Key、可选的模型列表地址，然后选择模型、检查摘要并确认「保存并使用」。
 
-鉴权支持 `Authorization: Bearer` 和 `x-api-key` 两种方式，Key 输入遮罩且不写入聊天记录或终端输入历史。模型列表直接从接口读取；未提供列表时，可明确选择手动填写服务商给出的模型 ID，并标注未验证可用性。确认前取消不会写入配置或修改当前服务商。终端用 Enter 前进、Alt+← 返回、Esc 取消；模型列表地址步骤可按 Tab 切换「无列表」。最后确认会将凭据写入本机 `~/.pepsi-code/settings.json`，立即启用并设为新会话默认；已有自定义厂商会被更新，其他厂商配置保留。
+鉴权支持 `Authorization: Bearer` 和 `x-api-key` 两种方式，Key 输入遮罩且不写入聊天记录或终端输入历史。模型列表直接从接口读取；未提供列表时，可明确选择手动填写服务商给出的模型 ID，并标注未验证可用性。确认前取消不会写入配置或修改当前服务商。终端用 Enter 前进、Alt+← 返回、Esc 取消；模型列表地址步骤可按 Tab 切换「无列表」。最后确认会将凭据写入本机 `~/.pepsi-code/settings.json`，立即启用并设为新会话默认；新增自定义厂商会保留已有的其他厂商配置，不会覆盖先前添加的自定义厂商。桌面端选中已有自定义厂商后点击「配置 API Key」即可更新该项配置。
 
 ```json
 {
@@ -128,7 +128,7 @@ pepsicode
 | 变量 | 说明 |
 | --- | --- |
 | `PEPSI_CODE_MODEL` | 模型名称（最高优先级，覆盖配置文件） |
-| `PEPSI_CODE_PROVIDER` | 新会话服务商：`kimi`、`glm`、`deepseek`、`qwen`、`custom` |
+| `PEPSI_CODE_PROVIDER` | 新会话服务商：`kimi`、`glm`、`deepseek`、`qwen`、`custom` 或 `custom-*` |
 | `PEPSI_CODE_REASONING_EFFORT` | 思考深度，覆盖配置文件的 `reasoningEffort`；交互切换可覆盖当前会话 |
 | `ANTHROPIC_MODEL` | 模型名称（被 `PEPSI_CODE_MODEL` 和 `settings.json` 覆盖） |
 | `ANTHROPIC_API_KEY` | API Key |

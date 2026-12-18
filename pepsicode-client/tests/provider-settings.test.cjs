@@ -87,6 +87,59 @@ test("custom setup and model discovery failure retain manual model ID entry", as
   await act(async () => renderer.unmount());
 });
 
+test("adding another custom provider creates a new entry while editing an existing one keeps its ID", async () => {
+  const withCustom = [
+    ...presets,
+    { id: "custom", name: "网关 A", configured: true, baseUrl: "https://a.example/anthropic", authType: "api_key", modelsUrl: false, custom: true },
+  ];
+  const calls = [];
+  const store = state({
+    providers: withCustom,
+    provider: "custom",
+    model: "model-a",
+    isMock: false,
+    loadProviderModels: async () => ({ models: [{ id: "model-a", name: "Model A", reasoningMode: "none", reasoningLevels: ["default"] }], catalogError: "" }),
+    probeProvider: async (draft) => {
+      calls.push(draft);
+      return { token: "tok", models: [{ id: "model-b", name: "Model B" }], verified: true, catalogError: "" };
+    },
+    saveProvider: async () => {},
+  });
+
+  // Choosing "添加自定义厂商" from ModelSettings creates a new custom provider instead of overwriting "custom".
+  let renderer;
+  await act(async () => { renderer = create(React.createElement(component("ModelSettings", store), { onClose() {} })); });
+  edit(renderer.root, "服务商", "__add__");
+  assert.equal(renderer.root.findByProps({ label: "配置服务商" }).props.value, "__add__");
+  assert.equal(renderer.root.findByProps({ "aria-label": "厂商名称" }).props.value, "");
+  assert.equal(renderer.root.findByProps({ "aria-label": "API 地址" }).props.value, "");
+  edit(renderer.root, "厂商名称", "网关 B");
+  edit(renderer.root, "API 地址", "https://b.example/anthropic");
+  edit(renderer.root, "API Key", "key-b");
+  await submit(renderer.root);
+  assert.equal(calls[0].provider, "custom");
+  assert.equal(calls[0].createNew, true);
+  edit(renderer.root, "选择模型", "model-b");
+  await submit(renderer.root);
+  assert.ok(!JSON.stringify(renderer.toJSON()).includes("保存后将更新此服务商已有的配置"));
+  await act(async () => renderer.unmount());
+
+  // Editing an existing custom provider prefills its fields and sends createNew: false.
+  await act(async () => { renderer = create(React.createElement(component("ProviderSetup", store), { initialProvider: "custom", onDone() {}, onCancel() {} })); });
+  assert.equal(renderer.root.findByProps({ label: "配置服务商" }).props.value, "custom");
+  assert.equal(renderer.root.findByProps({ "aria-label": "厂商名称" }).props.value, "网关 A");
+  assert.equal(renderer.root.findByProps({ "aria-label": "API 地址" }).props.value, "https://a.example/anthropic");
+  assert.equal(renderer.root.findByProps({ label: "鉴权方式" }).props.value, "api_key");
+  edit(renderer.root, "API Key", "key-a-updated");
+  await submit(renderer.root);
+  assert.equal(calls[1].provider, "custom");
+  assert.equal(calls[1].createNew, false);
+  edit(renderer.root, "选择模型", "model-b");
+  await submit(renderer.root);
+  assert.ok(JSON.stringify(renderer.toJSON()).includes("保存后将更新此服务商已有的配置"));
+  await act(async () => renderer.unmount());
+});
+
 test("changing provider clears the previous key and cancel never saves configuration", async () => {
   let renderer, cancelled = 0, cleaned = 0;
   const store = state({ saveProvider: async () => assert.fail("cancel must not save"), cancelProviderSetup: async () => cleaned++ });

@@ -195,6 +195,7 @@ export interface ProviderDraft {
   authType: string;
   apiKey: string;
   modelsUrl: string | false;
+  createNew?: boolean;
 }
 
 export interface SessionState {
@@ -238,7 +239,15 @@ export interface SessionState {
   cwd: string;
   model: string;
   provider: string;
-  providers: Array<{ id: string; name: string; configured: boolean; baseUrl: string }>;
+  providers: Array<{
+    id: string;
+    name: string;
+    configured: boolean;
+    baseUrl: string;
+    authType?: string;
+    modelsUrl?: string | false;
+    custom?: boolean;
+  }>;
   loadProviderModels: (
     provider: string,
     refresh?: boolean,
