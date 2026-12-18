@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 from typing import Any, cast
 
-# DeepSeek is listed first and is the default when no provider is chosen explicitly.
 PROVIDERS = {
     "deepseek": {"name": "DeepSeek", "baseUrl": "https://api.deepseek.com/anthropic", "keyEnv": "DEEPSEEK_API_KEY"},
     "kimi": {"name": "Kimi", "baseUrl": "https://api.moonshot.cn/anthropic", "keyEnv": "MOONSHOT_API_KEY"},
@@ -18,7 +17,6 @@ PROVIDERS = {
     "custom": {"name": "自定义厂商", "baseUrl": "", "keyEnv": ""},
 }
 DEFAULT_PROVIDER = "deepseek"
-
 CONNECTION_KEYS = {
     "provider",
     "providerName",
@@ -49,7 +47,7 @@ def configure_providers(runtime: dict, settings: dict, env: dict) -> None:
     if entries is None:
         if os.environ.get("PEPSI_CODE_PROVIDER") or settings.get("provider"):
             raise ValueError("请先在 settings.json 的 providers 中配置服务商及独立凭据")
-        return  # Preserve existing single-endpoint installations.
+        return
     if not isinstance(entries, dict) or not entries:
         raise ValueError("providers 必须是包含服务商配置的对象")
     override = env.get("PEPSI_CODE_MAX_OUTPUT_TOKENS")
@@ -65,15 +63,13 @@ def configure_providers(runtime: dict, settings: dict, env: dict) -> None:
         if identifier not in PROVIDERS or not isinstance(entry, dict):
             raise ValueError("支持的服务商为 deepseek、kimi、glm、qwen、custom；每项配置必须为对象")
         preset = PROVIDERS[identifier]
-        key_env = entry.get("apiKeyEnv", preset["keyEnv"])
+        key_env, token_env = entry.get("apiKeyEnv", preset["keyEnv"]), entry.get("authTokenEnv", "")
         if not isinstance(key_env, str):
             raise ValueError(f"{identifier}.apiKeyEnv 必须为环境变量名")
-        token_env = entry.get("authTokenEnv", "")
         if not isinstance(token_env, str):
             raise ValueError(f"{identifier}.authTokenEnv 必须为环境变量名")
-        key = env.get(key_env) or entry.get("apiKey")
-        token = env.get(token_env) or entry.get("authToken")
-        if any(value is not None and not isinstance(value, str) for value in (key, token)):
+        key, token = env.get(key_env) or entry.get("apiKey"), env.get(token_env) or entry.get("authToken")
+        if any(v is not None and not isinstance(v, str) for v in (key, token)):
             raise ValueError(f"{identifier} 的凭据必须为字符串")
         profile = {
             "provider": identifier,
@@ -97,11 +93,7 @@ def configure_providers(runtime: dict, settings: dict, env: dict) -> None:
             raise ValueError(f"{identifier} 的 baseUrl 与 reasoningEffort 必须为字符串")
         if not profile["baseUrl"] or profile["authType"] not in {"bearer", "api_key"}:
             raise ValueError(f"{identifier} 需要 API 地址，authType 应为 bearer 或 api_key")
-        if (
-            profile["modelsUrl"] is not None
-            and profile["modelsUrl"] is not False
-            and not isinstance(profile["modelsUrl"], str)
-        ):
+        if profile["modelsUrl"] not in (None, False) and not isinstance(profile["modelsUrl"], str):
             raise ValueError(f"{identifier}.modelsUrl 必须为同源地址或 false")
         maximum = profile["maxOutputTokens"]
         if maximum is not None and (not isinstance(maximum, int) or isinstance(maximum, bool) or maximum <= 0):
@@ -112,7 +104,6 @@ def configure_providers(runtime: dict, settings: dict, env: dict) -> None:
     if active not in profiles:
         raise ValueError(f"服务商 {active!r} 尚未配置")
     selected = dict(profiles[active])
-    # Top-level model settings are saved by the shared picker with an explicit provider.
     if settings.get("provider") == active:
         for key in ("model", "reasoningEffort"):
             if key in settings:
@@ -121,28 +112,21 @@ def configure_providers(runtime: dict, settings: dict, env: dict) -> None:
         selected["model"] = os.environ["PEPSI_CODE_MODEL"]
     if os.environ.get("PEPSI_CODE_REASONING_EFFORT"):
         selected["reasoningEffort"] = os.environ["PEPSI_CODE_REASONING_EFFORT"]
-    runtime.update(selected)
-    runtime["_providerRuntimes"] = profiles
+    runtime.update(selected, _providerRuntimes=profiles)
 
 
 def provider_catalog(runtime: dict) -> list[dict[str, Any]]:
-    """Every built-in preset, plus the custom provider once it has been set up."""
     profiles = runtime.get("_providerRuntimes", {})
-    entries = []
-    for identifier, preset in PROVIDERS.items():
-        profile = profiles.get(identifier)
-        if identifier == "custom" and profile is None:
-            continue
-        profile = profile or {}
-        entries.append(
-            {
-                "id": identifier,
-                "name": profile.get("providerName") or preset["name"],
-                "configured": bool(profile.get("apiKey") or profile.get("authToken")),
-                "baseUrl": preset["baseUrl"],
-            }
-        )
-    return entries
+    return [
+        {
+            "id": pid,
+            "name": (prof := profiles.get(pid) or {}).get("providerName") or preset["name"],
+            "configured": bool(prof.get("apiKey") or prof.get("authToken")),
+            "baseUrl": preset["baseUrl"],
+        }
+        for pid, preset in PROVIDERS.items()
+        if not (pid == "custom" and profiles.get(pid) is None)
+    ]
 
 
 def provider_runtime(runtime: dict, provider: str | None = None) -> dict:
@@ -159,23 +143,22 @@ def provider_runtime(runtime: dict, provider: str | None = None) -> dict:
 
 
 def commit_provider(runtime: dict, candidate: dict) -> None:
-    """Keep the adapter's runtime identity and replace every connection field atomically."""
     if candidate is runtime:
         return
-    profiles = runtime.get("_providerRuntimes", {})
-    previous = runtime.get("provider")
+    profiles, previous = runtime.get("_providerRuntimes", {}), runtime.get("provider")
     if previous in profiles:
-        profiles[previous] = {key: runtime[key] for key in CONNECTION_KEYS if key in runtime}
-    for key in CONNECTION_KEYS:
-        runtime.pop(key, None)
-    runtime.update({key: candidate[key] for key in CONNECTION_KEYS if key in candidate})
+        profiles[previous] = {k: runtime[k] for k in CONNECTION_KEYS if k in runtime}
+    for k in CONNECTION_KEYS:
+        runtime.pop(k, None)
+    runtime.update({k: candidate[k] for k in CONNECTION_KEYS if k in candidate})
 
 
 def model_settings_snapshot(runtime: dict) -> dict[str, str]:
-    result = {"model": runtime["model"], "reasoningEffort": runtime.get("reasoningEffort", "default")}
-    if runtime.get("provider"):
-        result["provider"] = runtime["provider"]
-    return result
+    return {
+        "model": runtime["model"],
+        "reasoningEffort": runtime.get("reasoningEffort", "default"),
+        **({"provider": runtime["provider"]} if runtime.get("provider") else {}),
+    }
 
 
 def messages_url(runtime: dict) -> str:

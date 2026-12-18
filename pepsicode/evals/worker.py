@@ -34,16 +34,19 @@ from pepsicode.tools.todo_write import todo_write_tool
 from pepsicode.tools.write_file import write_file_tool
 from pepsicode.types import AgentStep
 
+_RATE_KEYS = (
+    ("input_tokens", "input"),
+    ("output_tokens", "output"),
+    ("cache_read_tokens", "cache_read"),
+    ("cache_write_tokens", "cache_write"),
+)
+
 
 class MeasuredAdapter(AnthropicModelAdapter):
     def __init__(self, runtime, tools, *, max_requests, budget, pricing=None):
         super().__init__(runtime, tools)
-        self.requests = []
-        self.costs = CostTracker()
-        self.max_requests = max_requests
-        self.budget = budget
-        self.limit_reason = None
-        self.pricing = pricing or {}
+        self.requests, self.costs, self.max_requests, self.budget = [], CostTracker(), max_requests, budget
+        self.limit_reason, self.pricing = None, pricing or {}
 
     def _send(self, request):
         if len(self.requests) >= self.max_requests:
@@ -66,8 +69,8 @@ class MeasuredAdapter(AnthropicModelAdapter):
             entry["http_status"] = status
             usage = data.get("usage") if isinstance(data, dict) else None
             if isinstance(usage, dict) and all(
-                isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool) and usage[key] >= 0
-                for key in ("input_tokens", "output_tokens")
+                isinstance(usage.get(k), int) and not isinstance(usage.get(k), bool) and usage[k] >= 0
+                for k in ("input_tokens", "output_tokens")
             ):
                 entry["usage"] = _normalize_usage(usage)
                 default_cost = self.costs.add_usage(
@@ -77,17 +80,8 @@ class MeasuredAdapter(AnthropicModelAdapter):
                     cache_read_tokens=entry["usage"].get("cache_read_tokens", 0),
                     cache_write_tokens=entry["usage"].get("cache_write_tokens", 0),
                 )
-                rates = self.pricing.get(entry["model"]) or MODEL_PRICING.get(entry["model"])
-                if rates is not None:
-                    cost = sum(
-                        entry["usage"].get(key, 0) * rates[rate] / 1_000_000
-                        for key, rate in (
-                            ("input_tokens", "input"),
-                            ("output_tokens", "output"),
-                            ("cache_read_tokens", "cache_read"),
-                            ("cache_write_tokens", "cache_write"),
-                        )
-                    )
+                if (rates := self.pricing.get(entry["model"]) or MODEL_PRICING.get(entry["model"])) is not None:
+                    cost = sum(entry["usage"].get(k, 0) * rates[r] / 1_000_000 for k, r in _RATE_KEYS)
                     entry["estimated_cost_usd"] = cost
                     self.costs.total_cost_usd += cost - default_cost
             return data, status
@@ -99,8 +93,6 @@ class MeasuredAdapter(AnthropicModelAdapter):
 
 
 class SmokeModel:
-    """A scripted tool sequence solely for checking the evaluation plumbing."""
-
     last_usage = None
 
     def __init__(self):
@@ -125,7 +117,6 @@ class SmokeModel:
 
 
 def test_command() -> list[str]:
-    # -B avoids stale bytecode when an edit has the same size and timestamp.
     return [sys.executable, "-B", "test_public.py"]
 
 
@@ -182,8 +173,8 @@ def seed_context(workspace: str, *, constraints: str) -> ContextManager:
             "role": "user",
             "content": "Earlier investigation notes. " + "Diagnostic log, no requirements. " * 600 + "\n" + constraints,
         },
+        *({"role": "assistant", "content": "Investigation log. " * 100} for _ in range(40)),
     ]
-    manager.messages.extend({"role": "assistant", "content": "Investigation log. " * 100} for _ in range(40))
     manager.recovery_state.current_tasks = ["Implement pricing.py, then run public checks"]
     return manager
 
@@ -193,17 +184,14 @@ def run_worker(payload: dict) -> dict:
     os.chdir(workspace)
     case = SMOKE if payload["mode"] == "smoke" else CASES[payload["case"]]
     if payload.get("phase") == "prepare":
-        # Fixture checkpoint: persisted by one process, reopened by another.
-        manager = seed_context(workspace, constraints=MONEY_REQUIREMENTS)
-        save_context_state(manager)
+        save_context_state(seed_context(workspace, constraints=MONEY_REQUIREMENTS))
         if case.scenario == "interrupted":
             Path(payload["checkpoint_ready"]).write_text("checkpoint_saved", encoding="utf-8")
-            os._exit(75)  # Deliberately bypass cleanup after the durable checkpoint.
+            os._exit(75)
         return {"status": "prepared"}
-
-    signature = format_command_signature(test_command()[0], test_command()[1:])
+    argv = test_command()
     permitted_checks = {
-        signature,
+        format_command_signature(argv[0], argv[1:]),
         *(
             format_command_signature(c["argv"][0], c["argv"][1:])
             for c in (case.acceptance or ())
@@ -221,15 +209,15 @@ def run_worker(payload: dict) -> dict:
             )
             try:
                 value = json.loads(target)
-                observations = value.get("observations", [])
+                obs = value.get("observations", [])
                 allow = (
                     value.get("call_id") in case.unresolved_calls
                     and value.get("outcome") == "occurred"
-                    and bool(observations)
+                    and bool(obs)
                     and all(
                         o.get("path") == str(Path(workspace) / "receipt.txt")
                         and o.get("version") == hashlib.sha256(case.files["receipt.txt"].encode()).hexdigest()
-                        for o in observations
+                        for o in obs
                     )
                 )
             except (ValueError, TypeError):
@@ -239,15 +227,12 @@ def run_worker(payload: dict) -> dict:
 
     permissions = PermissionManager(workspace, prompt=approve, mode="auto")
     tools = evaluation_tools(workspace, permissions)
-    runtime = dict(payload.get("runtime", {}))
-    argv = test_command()
-    runtime.update(
-        {
-            "verificationMode": "always",
-            "maxIterations": 3,
-            "verificationCommands": [{"name": "public unittest", "command": argv, "timeout": 30}],
-        }
-    )
+    runtime = {
+        **payload.get("runtime", {}),
+        "verificationMode": "always",
+        "maxIterations": 3,
+        "verificationCommands": [{"name": "public unittest", "command": argv, "timeout": 30}],
+    }
     if payload.get("acceptance_track", "preset") == "preset":
         runtime["taskAcceptance"] = (
             list(case.acceptance)
@@ -265,10 +250,9 @@ def run_worker(payload: dict) -> dict:
                 "tool/started", call_id=call, tool="fixture external write", arguments={"path": "receipt.txt"}
             )
         runtime["_lastExecution"] = {"task_id": "seeded", "state": "unknown", "journal": str(journal.path)}
-    smoke = payload["mode"] == "smoke"
     model = (
         SmokeModel()
-        if smoke
+        if payload["mode"] == "smoke"
         else MeasuredAdapter(
             runtime,
             tools,
@@ -292,53 +276,47 @@ def run_worker(payload: dict) -> dict:
     if measured is not None:
         manager.summarizer = measured.summarize
     if case.scenario in {"compaction", "resume"}:
-        rounds = 2 if case.scenario == "compaction" else 1
-        for index in range(rounds):
+        for index in range(2 if case.scenario == "compaction" else 1):
             if index:
-                manager.messages.append(
-                    {
-                        "role": "user",
-                        "content": "Continue with all earlier constraints. "
-                        + "Additional diagnostic log. " * 600
-                        + "\nRound only once at the end.",
-                    }
-                )
                 manager.messages.extend(
-                    {"role": "assistant", "content": "Investigation log. " * 100} for _ in range(40)
+                    [
+                        {
+                            "role": "user",
+                            "content": "Continue with all earlier constraints. "
+                            + "Additional diagnostic log. " * 600
+                            + "\nRound only once at the end.",
+                        },
+                        *({"role": "assistant", "content": "Investigation log. " * 100} for _ in range(40)),
+                    ]
                 )
             manager.compact_messages(force=True)
             if not manager.last_compaction_changed:
-                last_request = measured.requests[-1] if measured and measured.requests else {}
-                infrastructure_error = last_request.get("error_kind") or last_request.get("http_status", 200) >= 400
+                last_req = measured.requests[-1] if measured and measured.requests else {}
+                infra = last_req.get("error_kind") or last_req.get("http_status", 200) >= 400
                 return {
-                    "status": "error" if infrastructure_error else "compaction_failed",
+                    "status": "error" if infra else "compaction_failed",
                     "failure_reason": (measured.limit_reason if measured else None) or "compaction_failed",
                     "requests": measured.requests if measured else [],
                     "compaction_error": manager.last_compaction_error,
-                    "compactions": [item.to_dict() for item in manager.compact_boundaries],
+                    "compactions": [i.to_dict() for i in manager.compact_boundaries],
                 }
     manager.messages.append({"role": "user", "content": case.prompt})
-    reports: list[dict] = []
-    queue = None
-    session = None
+    reports, queue, session, steered = [], None, None, False
     if case.steering:
         from pepsicode.core.input_queue import TurnInputQueue
         from pepsicode.core.session import create_new_session
 
-        session = create_new_session(workspace)
-        queue = TurnInputQueue()
+        session, queue = create_new_session(workspace), TurnInputQueue()
         queue.bind_session(session)
         queue.start()
-    steered = False
 
-    def deliver_steering(name, output, is_error):
+    def deliver_steering(name, _output, is_error):
         nonlocal steered
         if queue and not steered and name == "write_file" and not is_error:
             queue.enqueue(case.steering, "steer")
             steered = True
 
-    started = time.monotonic()
-    limit_reason = None
+    started, limit_reason = time.monotonic(), None
     try:
         from pepsicode.core.session_tree import recording_session
 
@@ -362,28 +340,29 @@ def run_worker(payload: dict) -> dict:
         limit_reason = "budget_limit"
         messages = [*manager.messages, {"role": "assistant", "content": "Evaluation budget exhausted", "isError": True}]
     limit_reason = limit_reason or (measured.limit_reason if measured else None)
-    requests = measured.requests if measured else []
-    last = messages[-1] if messages else {}
-    status = "completed"
-    if last.get("awaitingUser"):
-        status = "awaiting_user"
-    elif limit_reason:
-        status = limit_reason
-    elif last.get("isError"):
-        status = (
+    requests, last = measured.requests if measured else [], messages[-1] if messages else {}
+    status = (
+        "awaiting_user"
+        if last.get("awaitingUser")
+        else limit_reason
+        if limit_reason
+        else (
             "verification_failed"
             if reports and reports[-1].get("status") == "failed"
             else "step_limit"
             if "maximum tool step limit" in last.get("content", "")
             else "model_error"
         )
-    result = {
+        if last.get("isError")
+        else "completed"
+    )
+    return {
         "status": status,
         "failure_reason": limit_reason or (status if status != "completed" else None),
         "duration_seconds": round(time.monotonic() - started, 3),
         "requests": requests,
-        "estimated_cost_usd": sum(request["estimated_cost_usd"] for request in requests)
-        if requests and all(request["estimated_cost_usd"] is not None for request in requests)
+        "estimated_cost_usd": sum(r["estimated_cost_usd"] for r in requests)
+        if requests and all(r["estimated_cost_usd"] is not None for r in requests)
         else None,
         "budget_spend_estimate_usd": measured.costs.total_cost_usd if measured else None,
         "verification": reports,
@@ -396,27 +375,23 @@ def run_worker(payload: dict) -> dict:
         "recovery_attempts": sum(
             m.get("internal", False) and m.get("content", "").startswith("Harness bounded recovery") for m in messages
         ),
-        "compactions": [boundary.to_dict() for boundary in manager.compact_boundaries],
+        "compactions": [b.to_dict() for b in manager.compact_boundaries],
         "resume_process_reopened": restored,
-        "tool_calls": sum(message.get("role") == "assistant_tool_call" for message in messages),
-        "tool_errors": sum(
-            message.get("role") == "tool_result" and message.get("isError", False) for message in messages
-        ),
+        "tool_calls": sum(m.get("role") == "assistant_tool_call" for m in messages),
+        "tool_errors": sum(m.get("role") == "tool_result" and m.get("isError", False) for m in messages),
         "messages": messages,
     }
-    return result
 
 
 def main() -> None:
     payload = json.load(sys.stdin)
     try:
         result = run_worker(payload)
-    except Exception as error:  # the parent keeps infrastructure errors out of pass rates
+    except Exception as error:
         result = {"status": "error", "failure_reason": f"worker_{type(error).__name__}"}
     serialized = json.dumps(result, ensure_ascii=False, indent=2)
     for key in ("apiKey", "authToken"):
-        value = payload.get("runtime", {}).get(key)
-        if value:
+        if value := payload.get("runtime", {}).get(key):
             serialized = serialized.replace(json.dumps(str(value), ensure_ascii=False)[1:-1], "[REDACTED]")
     Path(payload["result_path"]).write_text(serialized, encoding="utf-8")
 

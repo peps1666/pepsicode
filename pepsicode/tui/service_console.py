@@ -1,19 +1,4 @@
-"""Attach console for the resident service (M3 §19.1).
-
-A line-based terminal console that attaches a control connection to a
-resident service session over the existing WebSocket protocol. It is an
-interaction entry point only — it does not own sessions and never touches
-``service/shutdown``:
-
-- exiting the console detaches the control connection; running turns keep
-  going (B08) and approvals fall back to the service policy backend;
-- starting a new turn (``turn/run``) still requires an effective unattended
-  policy server-side; steering (``turn/enqueue``) and ``turn/cancel`` do not.
-
-The console shares no state with the in-process TUI (:mod:`pepsicode.tui.app`);
-it deliberately avoids raw-mode screen ownership so it can run alongside the
-service from any terminal.
-"""
+"""Attach console for the resident service (M3 §19.1)."""
 
 from __future__ import annotations
 
@@ -26,16 +11,8 @@ from typing import Callable, TextIO
 from pepsicode.logging_config import get_logger
 
 logger = get_logger("service-console")
-
-REQUEST_TIMEOUT = 30.0
-AUTH_TIMEOUT = 10.0
-READY_TIMEOUT = 10.0
-_MAX_PRINT_CHARS = 4000
-_HISTORY_TAIL = 5
-_REPLAY_SUMMARY_CHARS = 160
-
-# Events replayed from the journal after attach (bounded summary only).
-_REPLAY_EVENT_NAMES = ("message/end", "turn/end", "service/notice", "notification", "error")
+REQUEST_TIMEOUT, AUTH_TIMEOUT, READY_TIMEOUT = 30.0, 10.0, 10.0
+_MAX_PRINT_CHARS, _HISTORY_TAIL, _REPLAY_SUMMARY_CHARS = 4000, 5, 160
 
 
 class ServiceConsoleError(RuntimeError):
@@ -51,31 +28,23 @@ class ServiceRequestError(ServiceConsoleError):
 
 
 class ServiceConnection:
-    """Synchronous protocol connection with a demuxing reader thread.
-
-    Responses are matched to ``request`` callers by frame id; events are
-    forwarded to ``event_handler``. The reader thread is registered and joined
-    on close — no daemon threads carry delivery.
-    """
-
     def __init__(self, url: str, token: str, open_timeout: float = 5.0) -> None:
         self._lock = threading.Lock()
         self._pending: dict[int, queue.SimpleQueue] = {}
         self._closed = threading.Event()
         self._early_events: list[tuple[str, dict]] = []
         self._event_handler: Callable[[str, dict], None] | None = None
+        self._frame_id = 0
         try:
             from websockets.sync.client import connect
         except ImportError as error:
             raise ServiceConsoleError("The 'websockets' package is required for the attach console") from error
         try:
             self._ws = connect(url, open_timeout=open_timeout, close_timeout=5)
-        except Exception as error:  # noqa: BLE001 — surface any transport failure as console error
+        except Exception as error:  # noqa: BLE001
             raise ServiceConsoleError(f"Cannot connect to {url}: {error}") from error
         self._reader = threading.Thread(target=self._read_loop, name="service-console-reader")
         self._reader.start()
-
-    # -- event handler -----------------------------------------------------
 
     @property
     def event_handler(self) -> Callable[[str, dict], None] | None:
@@ -90,37 +59,37 @@ class ServiceConnection:
             for name, data in buffered:
                 handler(name, data)
 
-    # -- frames ------------------------------------------------------------
-
     def authenticate(self, token: str) -> None:
-        result = self.request("connection/auth", {"token": token, "orchestration": 1}, timeout=AUTH_TIMEOUT)
-        if not result.get("authenticated"):
+        if not self.request("connection/auth", {"token": token, "orchestration": 1}, timeout=AUTH_TIMEOUT).get(
+            "authenticated"
+        ):
             raise ServiceConsoleError("Authentication failed")
 
     def request(self, method: str, params: dict | None = None, timeout: float | None = REQUEST_TIMEOUT) -> dict:
         with self._lock:
             if self._closed.is_set():
                 raise ConsoleClosedError("connection closed")
-            frame_id = self._next_id()
+            self._frame_id += 1
+            frame_id = self._frame_id
             waiter: queue.SimpleQueue = queue.SimpleQueue()
             self._pending[frame_id] = waiter
-        frame = {"kind": "request", "id": frame_id, "method": method, "params": params or {}}
         try:
-            self._ws.send(json.dumps(frame))
+            self._ws.send(json.dumps({"kind": "request", "id": frame_id, "method": method, "params": params or {}}))
         except Exception as error:  # noqa: BLE001
-            self._drop_waiter(frame_id)
+            with self._lock:
+                self._pending.pop(frame_id, None)
             raise ConsoleClosedError(f"send failed: {error}") from error
         try:
             response = waiter.get(timeout=timeout) if timeout is not None else waiter.get()
         except queue.Empty as error:
-            self._drop_waiter(frame_id)
+            with self._lock:
+                self._pending.pop(frame_id, None)
             raise ServiceConsoleError(f"{method} timed out") from error
         if isinstance(response, Exception):
             raise response
         if "error" in response:
-            response_error = response.get("error")
-            message = response_error.get("message") if isinstance(response_error, dict) else str(response_error)
-            raise ServiceRequestError(message or f"{method} failed")
+            err = response.get("error")
+            raise ServiceRequestError((err.get("message") if isinstance(err, dict) else str(err)) or f"{method} failed")
         result = response.get("result")
         return result if isinstance(result, dict) else {}
 
@@ -134,17 +103,6 @@ class ServiceConnection:
             logger.debug("Service WebSocket cleanup failed (%s)", type(error).__name__)
         self._reader.join(timeout=5)
 
-    # -- internals ---------------------------------------------------------
-
-    def _next_id(self) -> int:
-        frame_id = getattr(self, "_frame_id", 0) + 1
-        self._frame_id = frame_id
-        return frame_id
-
-    def _drop_waiter(self, frame_id: int) -> None:
-        with self._lock:
-            self._pending.pop(frame_id, None)
-
     def _read_loop(self) -> None:
         try:
             while not self._closed.is_set():
@@ -152,10 +110,9 @@ class ServiceConnection:
                     raw = self._ws.recv(timeout=0.5)
                 except TimeoutError:
                     continue
-                if raw is None:
-                    continue
-                self._dispatch_frame(json.loads(raw))
-        except Exception as error:  # noqa: BLE001 — reader exits on any transport failure
+                if raw is not None:
+                    self._dispatch_frame(json.loads(raw))
+        except Exception as error:  # noqa: BLE001
             logger.debug("Service console reader exited: %s", error)
         finally:
             with self._lock:
@@ -169,35 +126,30 @@ class ServiceConnection:
         kind = frame.get("kind")
         if kind == "response":
             with self._lock:
-                response_id = frame.get("id")
-                waiter = self._pending.pop(response_id, None) if isinstance(response_id, int) else None
+                rid = frame.get("id")
+                waiter = self._pending.pop(rid, None) if isinstance(rid, int) else None
             if waiter is not None:
                 waiter.put(frame)
-            return
-        if kind == "event":
+        elif kind == "event":
             name = str(frame.get("event", ""))
-            data = frame.get("data")
+            payload = frame.get("data") if isinstance(frame.get("data"), dict) else {}
             with self._lock:
                 handler = self._event_handler
                 if handler is None:
-                    self._early_events.append((name, data if isinstance(data, dict) else {}))
+                    self._early_events.append((name, payload))
                     return
             try:
-                handler(name, data if isinstance(data, dict) else {})
-            except Exception:  # noqa: BLE001 — a display bug must not kill the reader
+                handler(name, payload)
+            except Exception:  # noqa: BLE001
                 logger.exception("Service console event handler failed for %s", name)
 
 
 def _clip(text: str, limit: int) -> str:
     text = str(text)
-    if len(text) <= limit:
-        return text
-    return text[:limit] + f"…（截断，共 {len(text)} 字符）"
+    return text if len(text) <= limit else f"{text[:limit]}…（截断，共 {len(text)} 字符）"
 
 
 class ServiceConsole:
-    """Line-based interaction loop against an attached resident session."""
-
     def __init__(
         self,
         connection: ServiceConnection,
@@ -208,9 +160,7 @@ class ServiceConsole:
     ) -> None:
         self.connection = connection
         self.connection.event_handler = self.handle_event
-        self.input_stream = input_stream
-        self.output = output
-        self.session_id: str | None = session_id
+        self.input_stream, self.output, self.session_id = input_stream, output, session_id
         self.turn_running = False
         self.pending_prompt: dict | None = None
         self.banner: dict = {}
@@ -218,71 +168,44 @@ class ServiceConsole:
         self._output_lock = threading.Lock()
         self._turn_threads: list[threading.Thread] = []
 
-    # -- output helpers ----------------------------------------------------
-
-    def _out(self) -> TextIO:
-        return self.output if self.output is not None else sys.stdout
-
-    def _in(self) -> TextIO:
-        return self.input_stream if self.input_stream is not None else sys.stdin
-
     def _print(self, text: str = "") -> None:
         with self._output_lock:
-            print(text, file=self._out(), flush=True)
+            print(text, file=self.output if self.output is not None else sys.stdout, flush=True)
 
-    def _write_prompt(self, text: str) -> None:
-        with self._output_lock:
-            self._out().write(text)
-            self._out().flush()
-
-    # -- event handling ----------------------------------------------------
+    def _request(self, method: str, params: dict, fail_prefix: str) -> dict | None:
+        try:
+            return self.connection.request(method, params)
+        except ServiceConsoleError as error:
+            self._print(f"{fail_prefix}：{error}")
+            return None
 
     def handle_event(self, name: str, data: dict) -> None:
         if name == "connection/ready":
             self.banner = data
             self._ready.set()
-            return
-        if name == "message/end":
-            role = data.get("role")
+        elif name == "message/end":
             content = _clip(str(data.get("content", "")), _MAX_PRINT_CHARS)
-            if data.get("is_error"):
-                self._print(f"[错误回复] {content}")
-            elif role == "progress":
-                self._print(f"[进度] {content}")
-            else:
-                self._print(f"[助手] {content}")
-            return
-        if name == "turn/end":
+            tag = "[错误回复]" if data.get("is_error") else "[进度]" if data.get("role") == "progress" else "[助手]"
+            self._print(f"{tag} {content}")
+        elif name == "turn/end":
             self.turn_running = False
             status = data.get("status", "ok")
-            if status == "error":
-                self._print(f"[轮次结束] status=error: {data.get('error', '')}")
-            else:
-                self._print(f"[轮次结束] status={status}")
-            return
-        if name == "service/notice":
+            suffix = f": {data.get('error', '')}" if status == "error" else ""
+            self._print(f"[轮次结束] status={status}{suffix}")
+        elif name == "service/notice":
             self._print(f"[服务] {data.get('kind', '')} {data.get('session_id', '')}".rstrip())
-            return
-        if name == "notification":
+        elif name == "notification":
             self._print(f"[通知] {data.get('title', '')} — {data.get('body', '')}")
-            return
-        if name == "permission/request":
+        elif name == "permission/request":
             self.pending_prompt = data
-            summary = _clip(str(data.get("summary", "")), 200)
-            self._print(f"[待审批] ({data.get('kind', 'unknown')}) {summary}")
+            self._print(f"[待审批] ({data.get('kind', 'unknown')}) {_clip(str(data.get('summary', '')), 200)}")
             self._print("[待审批] 输入 y 允许一次 / n 拒绝")
-            return
-        if name == "permission/withdrawn":
+        elif name == "permission/withdrawn":
             if self.pending_prompt is not None and self.pending_prompt.get("prompt_id") == data.get("prompt_id"):
                 self.pending_prompt = None
                 self._print("[审批已撤回]")
-            return
-        if name == "error":
+        elif name == "error":
             self._print(f"[服务错误] {data.get('message', data)}")
-            return
-        # deltas, agent/update, usage/queue updates are intentionally not printed
-
-    # -- main loop ---------------------------------------------------------
 
     def run(self) -> int:
         if not self._ready.wait(READY_TIMEOUT):
@@ -298,44 +221,35 @@ class ServiceConsole:
             return 1
         while True:
             try:
-                line = self._read_line()
+                out = self.output if self.output is not None else sys.stdout
+                with self._output_lock:
+                    out.write(f"{self.session_id or 'no-session'}> ")
+                    out.flush()
+                raw_line = (self.input_stream if self.input_stream is not None else sys.stdin).readline()
+                if raw_line == "":
+                    raise EOFError
+                line = raw_line.rstrip("\r\n").strip()
             except EOFError:
                 break
             except KeyboardInterrupt:
-                if not self._on_interrupt():
+                if self.pending_prompt is not None:
+                    self._handle_prompt_answer("n")
+                elif self.turn_running:
+                    self._cancel_turn()
+                else:
                     break
                 continue
-            line = line.strip()
             if not line:
                 continue
             if self.pending_prompt is not None:
                 self._handle_prompt_answer(line)
-                continue
-            if line.startswith("/"):
+            elif line.startswith("/"):
                 if not self._dispatch_command(line):
                     break
             else:
                 self._submit_text(line)
         self._shutdown()
         return 0
-
-    def _read_line(self) -> str:
-        label = self.session_id or "no-session"
-        self._write_prompt(f"{label}> ")
-        line = self._in().readline()
-        if line == "":
-            raise EOFError
-        return line.rstrip("\r\n")
-
-    def _on_interrupt(self) -> bool:
-        """Ctrl+C: cancel the running turn / deny the pending approval / exit."""
-        if self.pending_prompt is not None:
-            self._handle_prompt_answer("n")
-            return True
-        if self.turn_running:
-            self._cancel_turn()
-            return True
-        return False
 
     def _shutdown(self) -> None:
         if self.session_id is not None:
@@ -348,44 +262,40 @@ class ServiceConsole:
         for thread in list(self._turn_threads):
             thread.join(timeout=2.0)
 
-    # -- commands ----------------------------------------------------------
-
     def _dispatch_command(self, line: str) -> bool:
-        """Handle one ``/`` command; returns False when the console should exit."""
         parts = line.split(maxsplit=1)
-        command = parts[0].lower()
-        argument = parts[1].strip() if len(parts) > 1 else ""
-        if command in ("/detach", "/quit", "/exit"):
+        cmd, arg = parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "")
+        if cmd in ("/detach", "/quit", "/exit"):
             return False
-        if command == "/help":
-            self._print(
+        handlers: dict[str, Callable[[], object]] = {
+            "/help": lambda: self._print(
                 "命令：/sessions 列出会话 · /attach <id|latest> 接管会话 · /status 服务状态 · "
                 "/notifications 待处理通知 · /cancel 取消当前轮次 · /detach 断开（不停止任务） · /help"
-            )
-        elif command == "/sessions":
-            self._list_sessions()
-        elif command == "/attach":
-            self._attach(argument or "latest")
-        elif command == "/status":
-            self._print_status()
-        elif command == "/notifications":
-            self._print_notifications()
-        elif command == "/cancel":
-            self._cancel_turn()
+            ),
+            "/sessions": self._list_sessions,
+            "/attach": lambda: self._attach(arg or "latest"),
+            "/status": self._print_status,
+            "/notifications": self._print_notifications,
+            "/cancel": self._cancel_turn,
+        }
+        if fn := handlers.get(cmd):
+            fn()
         else:
-            self._print(f"未知命令 {command}；/help 查看可用命令")
+            self._print(f"未知命令 {cmd}；/help 查看可用命令")
         return True
 
-    def _list_sessions(self) -> None:
-        try:
-            sessions = self.connection.request("session/list", {}).get("sessions", [])
-        except ServiceConsoleError as error:
-            self._print(f"会话列表获取失败：{error}")
-            return
+    def _fetch_sessions(self) -> list[dict] | None:
+        res = self._request("session/list", {}, "会话列表获取失败")
+        if res is None:
+            return None
+        sessions = res.get("sessions", [])
         if not sessions:
             self._print("服务没有已保存的会话")
-            return
-        for item in sessions:
+            return None
+        return sessions
+
+    def _list_sessions(self) -> None:
+        for item in self._fetch_sessions() or ():
             marker = "*" if item.get("session_id") == self.session_id else " "
             self._print(
                 f"{marker} {item.get('session_id')} · 更新 {item.get('updated_at', '')} · "
@@ -395,154 +305,107 @@ class ServiceConsole:
     def _attach(self, target: str) -> bool:
         session_id = target
         if target in ("", "latest"):
-            try:
-                sessions = self.connection.request("session/list", {}).get("sessions", [])
-            except ServiceConsoleError as error:
-                self._print(f"会话列表获取失败：{error}")
-                return False
+            sessions = self._fetch_sessions()
             if not sessions:
-                self._print("服务没有已保存的会话")
                 return False
-            session_id = max(sessions, key=lambda item: str(item.get("updated_at", "")))["session_id"]
-        try:
-            view = self.connection.request("session/resume", {"session_id": session_id})
-        except ServiceConsoleError as error:
-            self._print(f"attach 失败：{error}")
+            session_id = max(sessions, key=lambda it: str(it.get("updated_at", "")))["session_id"]
+        view = self._request("session/resume", {"session_id": session_id}, "attach 失败")
+        if view is None:
             return False
         self.session_id = str(view.get("session_id", session_id))
-        history = view.get("history", [])
-        cursor = view.get("event_cursor", 0)
+        history, cursor = view.get("history", []), view.get("event_cursor", 0)
         self._print(f"已 attach 会话 {self.session_id}（消息 {len(history)} 条，事件游标 {cursor}）")
-        self._print_history_tail(history)
+        for item in history[-_HISTORY_TAIL:]:
+            self._print(f"[历史·{item.get('role', '')}] {_clip(str(item.get('content', '')), 200)}")
         self._replay_events(int(cursor) if isinstance(cursor, (int, float)) else 0)
         return True
 
-    def _print_history_tail(self, history: list) -> None:
-        for item in history[-_HISTORY_TAIL:]:
-            role = item.get("role", "")
-            content = _clip(str(item.get("content", "")), 200)
-            self._print(f"[历史·{role}] {content}")
-
     def _replay_events(self, cursor: int) -> None:
-        """Summarize events journaled while no client was attached (bounded)."""
-        try:
-            page = self.connection.request("session/events", {"cursor": cursor, "limit": 200})
-        except ServiceConsoleError as error:
-            self._print(f"离线事件补放失败：{error}")
+        page = self._request("session/events", {"cursor": cursor, "limit": 200}, "离线事件补放失败")
+        if page is None:
             return
-        events = page.get("events", [])
         counts: dict[str, int] = {}
-        for item in events:
+        for item in page.get("events", []):
             name = str(item.get("event", ""))
             counts[name] = counts.get(name, 0) + 1
             if name in ("service/notice", "notification", "error"):
-                data = item.get("data", {}) or {}
-                self._print(f"[补放·{name}] {_clip(json.dumps(data, ensure_ascii=False), _REPLAY_SUMMARY_CHARS)}")
-        summary = ", ".join(f"{name}×{count}" for name, count in sorted(counts.items()))
-        if summary:
-            self._print(f"离线期间事件：{summary}")
+                self._print(
+                    f"[补放·{name}] {_clip(json.dumps(item.get('data') or {}, ensure_ascii=False), _REPLAY_SUMMARY_CHARS)}"
+                )
+        if counts:
+            self._print("离线期间事件：" + ", ".join(f"{n}×{c}" for n, c in sorted(counts.items())))
 
     def _print_status(self) -> None:
         for method in ("service/status", "service/health"):
-            try:
-                payload = self.connection.request(method, {})
-            except ServiceConsoleError as error:
-                self._print(f"{method} 失败：{error}")
-                continue
-            self._print(json.dumps(payload, ensure_ascii=False, indent=2))
+            if (payload := self._request(method, {}, f"{method} 失败")) is not None:
+                self._print(json.dumps(payload, ensure_ascii=False, indent=2))
 
     def _print_notifications(self) -> None:
-        try:
-            page = self.connection.request("notifications/fetch", {"cursor": 0})
-        except ServiceConsoleError as error:
-            self._print(f"通知获取失败：{error}")
+        if (page := self._request("notifications/fetch", {"cursor": 0}, "通知获取失败")) is None:
             return
         items = page.get("notifications", [])
         self._print(f"待处理通知 {len(items)} 条")
-        for item in items:
-            self._print(f"  [{item.get('status', '')}] {item.get('title', '')} — {item.get('body', '')}")
+        for it in items:
+            self._print(f"  [{it.get('status', '')}] {it.get('title', '')} — {it.get('body', '')}")
 
     def _cancel_turn(self) -> None:
         if self.session_id is None:
             self._print("尚未 attach 会话")
-            return
-        try:
-            self.connection.request("turn/cancel", {})
+        elif self._request("turn/cancel", {}, "取消失败") is not None:
             self._print("已请求取消当前轮次")
-        except ServiceConsoleError as error:
-            self._print(f"取消失败：{error}")
-
-    # -- text input --------------------------------------------------------
 
     def _submit_text(self, text: str) -> None:
         if self.session_id is None:
             self._print("尚未 attach 会话：先使用 /attach <session_id|latest>")
-            return
-        if self.turn_running:
+        elif self.turn_running:
             self._enqueue(text)
         else:
-            self._run_turn(text)
-
-    def _run_turn(self, text: str) -> None:
-        self.turn_running = True
-        thread = threading.Thread(target=self._run_turn_request, args=(text,), name="service-console-turn")
-        self._turn_threads.append(thread)
-        thread.start()
+            self.turn_running = True
+            t = threading.Thread(target=self._run_turn_request, args=(text,), name="service-console-turn")
+            self._turn_threads.append(t)
+            t.start()
 
     def _run_turn_request(self, text: str) -> None:
         try:
-            # The response for turn/run arrives when the turn finishes; the
-            # turn/end event reports status first, so the result is not printed.
             self.connection.request("turn/run", {"input": text}, timeout=None)
         except ServiceRequestError as error:
             self.turn_running = False
-            message = str(error)
-            if "previous turn is still finishing" in message:
+            msg = str(error)
+            if "previous turn is still finishing" in msg:
                 self._print("服务端报告上一轮次仍在收尾；已转为排队输入。")
                 self._enqueue(text)
-                return
-            if "policy" in message.lower():
-                self._print(f"无法开始新轮次：{message}")
+            elif "policy" in msg.lower():
+                self._print(f"无法开始新轮次：{msg}")
                 self._print("service 模式下 turn/run 需要有效的预授权策略；排队输入与取消不受影响。")
-                return
-            self._print(f"轮次失败：{message}")
+            else:
+                self._print(f"轮次失败：{msg}")
         except ServiceConsoleError:
             self.turn_running = False
 
     def _enqueue(self, text: str) -> None:
-        try:
-            item = self.connection.request("turn/enqueue", {"input": text, "mode": "steer"})
+        if (item := self._request("turn/enqueue", {"input": text, "mode": "steer"}, "排队失败")) is not None:
             self._print(f"已排队输入（id={item.get('id', '')}，mode={item.get('mode', '')}）")
-        except ServiceConsoleError as error:
-            self._print(f"排队失败：{error}")
 
     def _handle_prompt_answer(self, line: str) -> None:
-        prompt = self.pending_prompt
-        if prompt is None:
+        if (prompt := self.pending_prompt) is None:
             return
-        answer = line.strip().lower()
-        if answer in ("y", "yes"):
-            decision = "allow_once"
-        elif answer in ("n", "no"):
-            decision = "deny_once"
-        else:
+        ans = line.strip().lower()
+        decision = "allow_once" if ans in ("y", "yes") else "deny_once" if ans in ("n", "no") else None
+        if decision is None:
             self._print("请输入 y（允许一次）或 n（拒绝）")
             return
-        try:
-            result = self.connection.request(
-                "tool/approve", {"prompt_id": prompt.get("prompt_id", ""), "decision": decision}
+        if (
+            res := self._request(
+                "tool/approve", {"prompt_id": prompt.get("prompt_id", ""), "decision": decision}, "审批提交失败"
             )
-            self._print(f"已提交审批（{decision}，resolved={result.get('resolved')}）")
-        except ServiceConsoleError as error:
-            self._print(f"审批提交失败：{error}")
+        ) is not None:
+            self._print(f"已提交审批（{decision}，resolved={res.get('resolved')}）")
         self.pending_prompt = None
 
-    # -- banner ------------------------------------------------------------
-
     def _print_banner(self) -> None:
-        generation = self.banner.get("generation", "")
-        mode = self.banner.get("execution_mode", "service")
-        self._print(f"常驻服务已连接 · 代次 {generation} · 执行模式 {mode}")
+        self._print(
+            f"常驻服务已连接 · 代次 {self.banner.get('generation', '')} · 执行模式 {self.banner.get('execution_mode', 'service')}"
+        )
         try:
             page = self.connection.request("notifications/fetch", {"cursor": 0})
         except ServiceConsoleError:
@@ -560,7 +423,6 @@ def run_service_console(
     input_stream: TextIO | None = None,
     output: TextIO | None = None,
 ) -> int:
-    """Connect, authenticate and run the attach console; returns exit code."""
     try:
         connection = ServiceConnection(url, token)
     except ServiceConsoleError as error:

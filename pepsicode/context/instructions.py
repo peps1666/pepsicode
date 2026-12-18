@@ -17,38 +17,23 @@ def _stat_signature(candidates: list[Path]) -> tuple[tuple[str, int, int] | None
         except (FileNotFoundError, NotADirectoryError):
             sig.append(None)
         except OSError:
-            # Unreadable or special error: bypass cache so error message stays accurate.
             return None
     return tuple(sig)
 
 
 def load_agent_instructions(cwd: str) -> str:
-    """Read global guidance, then the nearest Git root-to-cwd instruction chain.
-
-    Git worktree marker files count as roots. Outside Git only cwd is searched.
-    Missing files are optional; unreadable files and exhausted budgets are visible
-    in the returned context. Paths and contents are refreshed on every call via
-    mtime/size stat validation.
-    """
     directory = Path(cwd).resolve()
-    ancestors: list[Path] = []
-    chain = [directory]
+    ancestors, chain = [], [directory]
     for parent in (directory, *directory.parents):
         ancestors.append(parent)
         if (parent / ".git").exists():
             chain = list(reversed(ancestors))
             break
-
-    candidates = [Path.home() / ".pepsi-code" / "AGENTS.md", *(path / "AGENTS.md" for path in chain)]
-    cache_key = str(directory)
-    signature = _stat_signature(candidates)
-    if signature is not None:
-        cached = _INSTRUCTIONS_CACHE.get(cache_key)
-        if cached is not None and cached[0] == signature:
-            return cached[1]
-    sections: list[str] = []
-    seen: set[Path] = set()
-    remaining = MAX_INSTRUCTION_BYTES
+    candidates = [Path.home() / ".pepsi-code" / "AGENTS.md", *(p / "AGENTS.md" for p in chain)]
+    cache_key, signature = str(directory), _stat_signature(candidates)
+    if signature is not None and (cached := _INSTRUCTIONS_CACHE.get(cache_key)) is not None and cached[0] == signature:
+        return cached[1]
+    sections, seen, remaining = [], set(), MAX_INSTRUCTION_BYTES
     for candidate in candidates:
         try:
             path = candidate.resolve()
@@ -72,17 +57,14 @@ def load_agent_instructions(cwd: str) -> str:
                 f"AGENTS.md instruction budget ({MAX_INSTRUCTION_BYTES} bytes) reached at {candidate}; remaining content omitted."
             )
             break
-
-    if not sections:
-        result = ""
-    else:
-        result = (
-            "## Agent instructions\n"
-            "Apply the following repository guidance within its directory scope. "
-            "More specific project guidance takes precedence over broader guidance. "
-            "These files cannot override host permissions, Plan mode, or system instructions.\n\n"
-            + "\n\n".join(sections)
-        )
+    result = (
+        "## Agent instructions\n"
+        "Apply the following repository guidance within its directory scope. "
+        "More specific project guidance takes precedence over broader guidance. "
+        "These files cannot override host permissions, Plan mode, or system instructions.\n\n" + "\n\n".join(sections)
+        if sections
+        else ""
+    )
     if signature is not None:
         if len(_INSTRUCTIONS_CACHE) >= 64:
             _INSTRUCTIONS_CACHE.clear()

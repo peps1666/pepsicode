@@ -17,10 +17,7 @@ from pepsicode.execution import process
 from pepsicode.execution.runtime import bind_scope
 from pepsicode.tooling import ToolContext
 
-_FRAME_BYTES = 64 * 1024
-_MAX_MESSAGES = 256
-_MAX_STDERR_BYTES = 4096
-_DEFAULT_WORKER_TIMEOUT = 300
+_FRAME_BYTES, _MAX_MESSAGES, _MAX_STDERR_BYTES, _DEFAULT_WORKER_TIMEOUT = 64 * 1024, 256, 4096, 300
 _DRIVER_ENV_KEYS = (
     "PATH",
     "SystemRoot",
@@ -47,8 +44,7 @@ class WorkerProtocolError(RuntimeError):
 
 class WorkerProcessError(RuntimeError):
     def __init__(self, exit_code, stderr=""):
-        self.exit_code = exit_code
-        self.stderr = stderr
+        self.exit_code, self.stderr = exit_code, stderr
         detail = f": {stderr.strip()}" if stderr and stderr.strip() else ""
         super().__init__(f"Worker process exited with code {exit_code} without a successful result{detail}")
 
@@ -88,33 +84,13 @@ def _write(stream, data):
 
 
 def run_worker_process(
-    argv,
-    *,
-    scope,
-    cwd,
-    run_id,
-    attempt_id,
-    generation,
-    payload,
-    operations,
-    timeout=_DEFAULT_WORKER_TIMEOUT,
+    argv, *, scope, cwd, run_id, attempt_id, generation, payload, operations, timeout=_DEFAULT_WORKER_TIMEOUT
 ):
-    """Run a trusted Worker executable and broker its explicitly supplied host operations.
-
-    The caller selects the executable, workspace and operation handlers. Only
-    these handlers can perform host actions. They must honor the supplied scope.
-    """
-    if (
-        scope.parent_task_id is None
-        or scope.permissions is None
-        or scope.journal is None
-        or scope.budget is None
-        or scope.cancellation_event is None
-    ):
+    if None in (scope.parent_task_id, scope.permissions, scope.journal, scope.budget, scope.cancellation_event):
         raise ValueError("Worker IPC requires a child scope with permissions, journal, shared budget and cancellation")
     if not isinstance(payload, dict) or type(timeout) not in {int, float} or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Worker IPC requires a start object and a positive timeout")
-    if any(not isinstance(value, str) or not 0 < len(value) <= 128 for value in (run_id, attempt_id, generation)):
+    if any(not isinstance(v, str) or not 0 < len(v) <= 128 for v in (run_id, attempt_id, generation)):
         raise ValueError("Worker IPC requires bounded run, attempt and generation identities")
     if Path(cwd).resolve() != Path(scope.cwd).resolve():
         raise ValueError("Worker process cwd does not match its execution scope")
@@ -130,22 +106,18 @@ def run_worker_process(
     context = ToolContext(
         str(cwd), permissions=scope.permissions, cancellation_event=scope.cancellation_event, execution=scope
     )
-    env = {name: os.environ[name] for name in _DRIVER_ENV_KEYS if name in os.environ}
+    env = {k: os.environ[k] for k in _DRIVER_ENV_KEYS if k in os.environ}
     deadline = time.monotonic() + timeout
     scope.deadline = min(scope.deadline, deadline) if scope.deadline is not None else deadline
     stderr_chunks: list[bytes] = []
 
     def stderr_text():
-        raw = b"".join(stderr_chunks)[-_MAX_STDERR_BYTES:]
-        return raw.decode("utf-8", errors="replace").strip()
+        return b"".join(stderr_chunks)[-_MAX_STDERR_BYTES:].decode("utf-8", errors="replace").strip()
 
     def drain_stderr(stream):
         total = 0
         try:
-            while True:
-                chunk = stream.read(1024)
-                if not chunk:
-                    break
+            while chunk := stream.read(1024):
                 if total < _MAX_STDERR_BYTES * 2:
                     stderr_chunks.append(chunk)
                     total += len(chunk)
@@ -159,9 +131,9 @@ def run_worker_process(
         if scope.has_unknown:
             raise PermissionError("Reconcile the unknown execution before handling more Worker requests")
 
-    def exchange(pool, function, *args):
+    def exchange(pool, fn, *args):
         check()
-        future = pool.submit(function, *args)
+        future = pool.submit(fn, *args)
         while True:
             check()
             try:
@@ -190,10 +162,8 @@ def run_worker_process(
         finally:
             completed.set()
             exit_code = watcher.result()
-            if exit_code is None:
-                exit_code = child.poll()
-            if exit_code is not None:
-                raise WorkerProcessError(exit_code, stderr_text())
+            if (exit_code if exit_code is not None else child.poll()) is not None:
+                raise WorkerProcessError(exit_code if exit_code is not None else child.poll(), stderr_text())
 
     with bind_scope(scope), ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker-ipc") as pool:
         check()
@@ -226,7 +196,7 @@ def run_worker_process(
                     raise WorkerProcessError(code, stderr_text())
                 if (
                     not isinstance(frame, dict)
-                    or any(frame.get(key) != value for key, value in identity.items())
+                    or any(frame.get(k) != v for k, v in identity.items())
                     or type(frame.get("sequence")) is not int
                     or frame["sequence"] != sequence
                     or not isinstance(frame.get("payload"), dict)
@@ -236,13 +206,11 @@ def run_worker_process(
                 if frame.get("kind") == "result":
                     if exchange(pool, _read, child.stdout) is not None:
                         raise WorkerProtocolError("Worker sent data after its result")
-                    exit_code = exchange(pool, child.wait)
-                    if exit_code:
+                    if exit_code := exchange(pool, child.wait):
                         stderr_thread.join(timeout=0.2)
                         raise WorkerProcessError(exit_code, stderr_text())
                     return WorkerProcessResult(child.pid, data)
-                operation = data.get("operation")
-                arguments = data.get("arguments")
+                operation, arguments = data.get("operation"), data.get("arguments")
                 if frame.get("kind") != "request" or not isinstance(operation, str) or operation not in operations:
                     raise WorkerProtocolError("Worker requested an unsupported host operation")
                 if not isinstance(arguments, dict):

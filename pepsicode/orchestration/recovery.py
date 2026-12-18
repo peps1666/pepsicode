@@ -4,8 +4,8 @@
 def recover_dispatch_receipts(session, scope, task_id):
     state = session.task_control.get("orchestration") or {}
     receipts = state.get("dispatch_receipts", {})
-    work = {item["attempt_id"]: item for item in state.get("work", [])}
-    effects = {effect["attempt_id"]: effect for effect in state.get("effects", [])}
+    work = {i["attempt_id"]: i for i in state.get("work", [])}
+    effects = {e["attempt_id"]: e for e in state.get("effects", [])}
     for call_id, call in list(scope.unresolved.items()):
         if (
             call.get("event") != "tool/started"

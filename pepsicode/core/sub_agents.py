@@ -1,55 +1,35 @@
-"""Lightweight sub-agent system for pepsicode Python.
-
-Inspired by Claude Code's AgentTool and coordinator/ system.
-Provides specialized agents for different task types:
-- Explore: Read-only, fast, for codebase exploration
-- Plan: Read-only, thorough, for context gathering
-- General-purpose: Full tools, for complex multi-step tasks
-
-Each agent runs in isolation with its own context window,
-preventing main conversation context from bloating.
-"""
+"""Lightweight sub-agent definitions."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
 
-# ---------------------------------------------------------------------------
-# Agent types
-# ---------------------------------------------------------------------------
-
 
 class AgentType(str, Enum):
-    """Sub-agent types (inspired by Claude Code's built-in agents)."""
+    EXPLORE = "explore"
+    PLAN = "plan"
+    GENERAL = "general"
 
-    EXPLORE = "explore"  # Read-only, fast (like Haiku)
-    PLAN = "plan"  # Read-only, thorough (like Sonnet in plan mode)
-    GENERAL = "general"  # Full tools, complex tasks
+
+_RO_TOOLS = ["read_file", "list_files", "grep_files", "agent_report"]
 
 
 @dataclass
 class AgentDefinition:
-    """Sub-agent definition.
-
-    Inspired by Claude Code's agent definitions with custom system prompts,
-    tool whitelists, and model selection.
-    """
-
     type: AgentType
     name: str
     description: str
     system_prompt_template: str
     allowed_tools: list[str] = field(default_factory=list)
     disallowed_tools: list[str] = field(default_factory=list)
-    model: str = "inherit"  # inherit from parent or specific model
+    model: str = "inherit"
     max_turns: int = 10
     is_read_only: bool = False
     source: str = "built-in fallback"
 
     @classmethod
     def explore_agent(cls) -> AgentDefinition:
-        """Create Explore agent - fast, read-only exploration."""
         return cls(
             type=AgentType.EXPLORE,
             name="Explore",
@@ -60,14 +40,13 @@ class AgentDefinition:
                 "relevant files and understanding structure. "
                 "You can only use read-only tools."
             ),
-            allowed_tools=["read_file", "list_files", "grep_files", "agent_report"],
+            allowed_tools=list(_RO_TOOLS),
             is_read_only=True,
             max_turns=5,
         )
 
     @classmethod
     def plan_agent(cls) -> AgentDefinition:
-        """Create Plan agent - thorough context gathering."""
         return cls(
             type=AgentType.PLAN,
             name="Plan",
@@ -78,14 +57,13 @@ class AgentDefinition:
                 "code paths, and build a complete mental model. "
                 "You can only use read-only tools."
             ),
-            allowed_tools=["read_file", "list_files", "grep_files", "agent_report"],
+            allowed_tools=list(_RO_TOOLS),
             is_read_only=True,
             max_turns=8,
         )
 
     @classmethod
     def general_agent(cls) -> AgentDefinition:
-        """Create General-purpose agent - full capabilities."""
         return cls(
             type=AgentType.GENERAL,
             name="General",
@@ -101,7 +79,6 @@ class AgentDefinition:
 
     @classmethod
     def verification_agent(cls) -> AgentDefinition:
-        """Create Verification agent - executes checks without editing files."""
         return cls(
             type=AgentType.GENERAL,
             name="Verification",
@@ -111,14 +88,7 @@ class AgentDefinition:
                 "and type-check commands. Do not modify project files. Report each command, "
                 "its observed result, and finish with VERDICT: PASS, FAIL, or PARTIAL."
             ),
-            disallowed_tools=[
-                "write_file",
-                "edit_file",
-                "patch_file",
-                "modify_file",
-                "multi_edit",
-                "notebook_edit",
-            ],
+            disallowed_tools=["write_file", "edit_file", "patch_file", "modify_file", "multi_edit", "notebook_edit"],
             is_read_only=False,
             max_turns=12,
         )

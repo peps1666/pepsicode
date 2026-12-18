@@ -1,5 +1,3 @@
-"""Runtime assembly and conversation lifecycle shared by frontends."""
-
 from __future__ import annotations
 
 import os
@@ -11,7 +9,7 @@ from typing import Any, Protocol
 from pepsicode.agents.trace import TraceManager
 from pepsicode.config import load_runtime_config
 from pepsicode.context.context_manager import ContextManager
-from pepsicode.context.memory import MemoryManager
+from pepsicode.context.memory import MemoryManager, create_memory_manager
 from pepsicode.core.session import SessionData
 from pepsicode.core.session_tree import checkout_entry, copy_session, prepare_regeneration, record_messages
 from pepsicode.core.verification import restore_verification_state, snapshot_verification_state
@@ -68,8 +66,7 @@ def create_context_manager(
         return None
     context = make_context(model=runtime.get("model", "default"))
     update_context_window(runtime, context)
-    summarize = getattr(model, "summarize", None)
-    if summarize is not None:
+    if (summarize := getattr(model, "summarize", None)) is not None:
         context.summarizer = summarize
     return context
 
@@ -82,21 +79,17 @@ def assemble_runtime(
     prepare_permissions: Callable[[PermissionManager], None] | None = None,
     config_failed: Callable[[Exception], None] | None = None,
 ) -> RuntimeServices:
-    from pepsicode.context.memory import create_memory_manager
-
     factories = factories or RuntimeFactories()
     try:
         runtime = factories.load_config(cwd)
-    except Exception as error:  # noqa: BLE001 - unconfigured frontends fall back to the mock adapter
+    except Exception as error:  # noqa: BLE001
         if config_failed is not None:
             config_failed(error)
         runtime = None
-
     use_mock = os.environ.get("PEPSI_CODE_MODEL_MODE") == "mock"
     if runtime is not None and not use_mock:
         factories.refresh_catalog(runtime)
-    cost_tracker = factories.make_cost_tracker()
-    trace_manager = factories.make_trace_manager()
+    cost_tracker, trace_manager = factories.make_cost_tracker(), factories.make_trace_manager()
     with ExitStack() as cleanup:
         tools = factories.make_tools(cwd, runtime=runtime, cost_tracker=cost_tracker, trace_manager=trace_manager)
         cleanup.callback(tools.dispose)
@@ -112,10 +105,8 @@ def assemble_runtime(
         hook_engine = factories.make_hooks(cwd, permissions)
         cleanup.callback(hook_engine.close)
         emit_runtime_hook(hook_engine, HookEvent.STARTUP, cwd, permissions)
-
         model = factories.make_mock_model() if runtime is None or use_mock else factories.make_model(runtime, tools)
         context_manager = create_context_manager(runtime, model, make_context=factories.make_context)
-
         memory_manager = (factories.make_memory or create_memory_manager)(cwd)
         cleanup.pop_all()
     return RuntimeServices(
@@ -171,11 +162,10 @@ def swap_provider_runtime(
         except Exception:
             new_tools.dispose()
             raise
-        target.tools = new_tools
-        target.model = new_model
+        target.tools, target.model = new_tools, new_model
         if old_tools:
             old_tools.dispose()
-    target.messages[:] = [message for message in target.messages if message.get("role") != "assistant_thinking"]
+    target.messages[:] = [m for m in target.messages if m.get("role") != "assistant_thinking"]
     if target.context_manager is None:
         target.context_manager = factories.make_context(model=runtime["model"])
     apply_settings(runtime, runtime["model"], "default", context_manager=target.context_manager)
@@ -196,7 +186,6 @@ def capture_session_snapshot(
     record: Callable = record_messages,
     model_snapshot: Callable = model_settings_snapshot,
 ) -> None:
-    """Capture runtime state before saving, optionally without advancing the branch leaf."""
     if record_tree:
         record(data, messages)
     else:
@@ -217,12 +206,14 @@ def parse_branch_command(text: str, *, include_retry: bool = False, usage: str |
     parts = text.split()
     command = parts[0]
     if len(parts) > (1 if command in {"/clone", "/retry"} else 2):
-        usage = usage or (
-            "Usage: /tree [id], /fork [user-id], /clone, /retry"
-            if include_retry
-            else "Usage: /tree [entry-id], /fork [user-entry-id], /clone"
+        raise ValueError(
+            usage
+            or (
+                "Usage: /tree [id], /fork [user-id], /clone, /retry"
+                if include_retry
+                else "Usage: /tree [entry-id], /fork [user-entry-id], /clone"
+            )
         )
-        raise ValueError(usage)
     return command, parts[1] if len(parts) > 1 else None
 
 

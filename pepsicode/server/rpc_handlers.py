@@ -11,18 +11,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 from pepsicode.agents.status import session_trace_view
 from pepsicode.cli.cli_commands import expand_prompt_command, get_slash_commands, prompt_catalog
-from pepsicode.core.session import (
-    list_sessions,
-    load_session,
-    normalize_workspace,
-    same_workspace,
-    save_session,
-)
-from pepsicode.core.session_tree import (
-    branch_path,
-    record_messages,
-    tree_view,
-)
+from pepsicode.core.session import list_sessions, load_session, normalize_workspace, same_workspace, save_session
+from pepsicode.core.session_tree import branch_path, record_messages, tree_view
 from pepsicode.core.verification import restore_verification_state, snapshot_verification_state
 from pepsicode.hooks import create_hook_engine
 from pepsicode.llm.mock_model import MockModelAdapter
@@ -67,9 +57,6 @@ class RpcCall:
 
 
 Handler = Callable[[RpcCall], Awaitable[Any]]
-
-# Methods that can be served before any session is attached (service mode
-# starts connections with no session at all).
 _SESSIONLESS_METHODS = frozenset(
     {
         "session/create",
@@ -84,21 +71,30 @@ _SESSIONLESS_METHODS = frozenset(
 )
 
 
+def _perm_fields(session: ClientSession) -> dict[str, Any]:
+    p = session.permissions
+    return {
+        "permission_mode": p.mode.value if p else "default",
+        "access_mode": p.access_mode.value if p else "auto",
+        "plan_file": p.plan_file_path if p else None,
+    }
+
+
+def _check_idle(session: ClientSession | None, msg: str) -> None:
+    if session is not None and (session._turn_lock.locked() or session._worker_active.is_set()):
+        raise ValueError(msg)
+
+
 async def _status(call: RpcCall) -> Any:
-    session = call.attachment.session
-    if session is None:
-        return {"status": "ok", "cwd": str(Path.cwd())}
-    return {"status": "ok", "cwd": session.cwd}
+    return {"status": "ok", "cwd": call.attachment.session.cwd if call.attachment.session else str(Path.cwd())}
 
 
 async def _service_health(call: RpcCall) -> Any:
-    server = call.server
-    return server._require_service_host().health_snapshot()
+    return call.server._require_service_host().health_snapshot()
 
 
 async def _service_status(call: RpcCall) -> Any:
-    server = call.server
-    host = server._require_service_host()
+    host = call.server._require_service_host()
     return {
         "generation": host.generation,
         "execution_mode": host.execution_mode,
@@ -110,83 +106,67 @@ async def _service_status(call: RpcCall) -> Any:
 
 
 async def _service_rotate_token(call: RpcCall) -> Any:
-    server = call.server
-    params = call.params
-    host = server._require_service_host()
-    result = host.rotate_token(params.get("new_token", ""))
-    server.token = host.token
+    host = call.server._require_service_host()
+    result = host.rotate_token(call.params.get("new_token", ""))
+    call.server.token = host.token
     return result
 
 
 async def _service_shutdown(call: RpcCall) -> Any:
-    server = call.server
-    params = call.params
-    # Explicit service stop: persists the manual-stop marker (blocking
-    # watchdog restarts), then drains gracefully in the background.
-    host = server._require_service_host()
-    reason = params.get("reason", "shutdown")
-    server._shutdown_task = asyncio.create_task(server._graceful_shutdown(reason=str(reason)))
+    host = call.server._require_service_host()
+    call.server._shutdown_task = asyncio.create_task(
+        call.server._graceful_shutdown(reason=str(call.params.get("reason", "shutdown")))
+    )
     return {"status": "shutting_down", "generation": host.generation}
 
 
 async def _notifications_fetch(call: RpcCall) -> Any:
-    server = call.server
-    params = call.params
-    host = server._require_service_host()
-    items, next_cursor = host.outbox.fetch_after(params.get("cursor", 0), limit=int(params.get("limit", 100)))
-    return {"notifications": items, "cursor": next_cursor}
+    host = call.server._require_service_host()
+    items, cursor = host.outbox.fetch_after(call.params.get("cursor", 0), limit=int(call.params.get("limit", 100)))
+    return {"notifications": items, "cursor": cursor}
 
 
 async def _session_events(call: RpcCall) -> Any:
-    server = call.server
-    params = call.params
-    session = call.attachment.session
-    host = server._require_service_host()
+    host, session = call.server._require_service_host(), call.attachment.session
     if session is None or session.session_data is None:
         raise ValueError("Create or resume a session first")
-    cursor = params.get("cursor", 0)
+    cursor = call.params.get("cursor", 0)
     if type(cursor) is not int or cursor < 0:
         raise ValueError("cursor must be a non-negative integer")
     events, next_cursor = host.journal.for_session(session.session_data.session_id).read_from(
-        cursor, limit=int(params.get("limit", 200))
+        cursor, limit=int(call.params.get("limit", 200))
     )
     return {"events": events, "cursor": next_cursor}
 
 
 async def _session_detach(call: RpcCall) -> Any:
-    session = call.attachment.session
-    if session is None or session.session_data is None:
-        return {"detached": False}
-    return {"detached": True, "session_id": session.session_data.session_id}
+    s = call.attachment.session
+    return (
+        {"detached": False}
+        if s is None or s.session_data is None
+        else {"detached": True, "session_id": s.session_data.session_id}
+    )
 
 
 async def _session_list(call: RpcCall) -> Any:
-    params = call.params
-    session = call.attachment.session
-    workspace = params.get("workspace") or (session.cwd if session else str(Path.cwd()))
-    sessions = app_attr("list_sessions", list_sessions)(workspace=workspace)
+    s = call.attachment.session
+    workspace = call.params.get("workspace") or (s.cwd if s else str(Path.cwd()))
     return {
         "sessions": [
             {
-                "session_id": s.session_id,
-                "created_at": s.created_at,
-                "updated_at": s.updated_at,
-                "first_message": s.first_message,
-                "message_count": s.message_count,
-                "workspace": s.workspace,
+                k: getattr(item, k)
+                for k in ("session_id", "created_at", "updated_at", "first_message", "message_count", "workspace")
             }
-            for s in sessions
+            for item in app_attr("list_sessions", list_sessions)(workspace=workspace)
         ]
     }
 
 
 async def _agent_snapshot(call: RpcCall) -> Any:
-    params = call.params
-    session = call.require_session()
-    data = session.session_data
-    if data is None or params.get("session_id", data.session_id) != data.session_id:
+    data = call.require_session().session_data
+    if data is None or call.params.get("session_id", data.session_id) != data.session_id:
         raise ValueError("Agent status is available for the active session only")
-    offset, trace_id = params.get("offset", 0), params.get("trace_id")
+    offset, trace_id = call.params.get("offset", 0), call.params.get("trace_id")
     if type(offset) is not int or offset < 0:
         raise ValueError("offset must be a non-negative integer")
     if trace_id is not None and (not isinstance(trace_id, str) or not 0 < len(trace_id) <= 64):
@@ -201,16 +181,13 @@ async def _agent_snapshot(call: RpcCall) -> Any:
 
 
 async def _agent_cancel(call: RpcCall) -> Any:
-    params = call.params
     session = call.require_session()
-    data = session.session_data
-    trace_id = params.get("trace_id")
-    if data is None or params.get("session_id", data.session_id) != data.session_id:
+    data, trace_id = session.session_data, call.params.get("trace_id")
+    if data is None or call.params.get("session_id", data.session_id) != data.session_id:
         raise ValueError("Worker cancellation is available for the active session only")
     if not isinstance(trace_id, str) or not 0 < len(trace_id) <= 64:
         raise ValueError("Invalid trace_id")
-    state = await asyncio.to_thread(session.input_queue.stop_worker, trace_id)
-    return {"trace_id": trace_id, "state": state}
+    return {"trace_id": trace_id, "state": await asyncio.to_thread(session.input_queue.stop_worker, trace_id)}
 
 
 async def _session_tree(call: RpcCall) -> Any:
@@ -222,32 +199,20 @@ async def _session_tree(call: RpcCall) -> Any:
 
 
 async def _session_change_branch(call: RpcCall) -> Any:
-    server = call.server
-    method = call.method
-    params = call.params
     session = call.require_session()
-    emit = call.emit
     if session._turn_lock.locked() or session._worker_active.is_set() or session._background_tasks:
         raise ValueError("Wait for the current turn to finish before changing branches")
     async with session._turn_lock:
-        return await server._change_branch(method, params, session, emit)
+        return await call.server._change_branch(call.method, call.params, session, call.emit)
 
 
 async def _session_create(call: RpcCall) -> Any:
-    server = call.server
-    params = call.params
-    attachment = call.attachment
-    session = call.attachment.session
-    bridge = call.bridge
-    emit = call.emit
-    loop = call.loop
-    if session is not None and (session._turn_lock.locked() or session._worker_active.is_set()):
-        raise ValueError("Wait for the current turn to finish before creating a session")
+    server, params, session, host = call.server, call.params, call.attachment.session, call.server.service_host
+    _check_idle(session, "Wait for the current turn to finish before creating a session")
     profile = params.get("profile", "default")
-    app_attr("profile_prompt", profile_prompt)(profile)  # Validate before changing the current session.
-    host = server.service_host
+    app_attr("profile_prompt", profile_prompt)(profile)
     cwd = app_attr("normalize_workspace", normalize_workspace)(
-        params.get("cwd", host.workspace if host is not None else str(Path.cwd()))
+        params.get("cwd", host.workspace if host else str(Path.cwd()))
     )
     if host is not None and not app_attr("same_workspace", same_workspace)(cwd, host.workspace):
         raise ValueError("Create a session in the workspace owned by this service")
@@ -258,9 +223,9 @@ async def _session_create(call: RpcCall) -> Any:
     session.initialize(force=session.tools is not None)
     if host is not None:
         if previous is not None:
-            await server._detach_session(previous, bridge)
-        attachment.session = session
-    server._bind_control_connection(session, bridge)
+            await server._detach_session(previous, call.bridge)
+        call.attachment.session = session
+    server._bind_control_connection(session, call.bridge)
     data = session.require_session_data()
     data.profile = profile
     session._rebuild_system_prompt()
@@ -268,7 +233,7 @@ async def _session_create(call: RpcCall) -> Any:
         session.snapshot()
     if host is not None:
         server._register_service_session(session)
-        server._maybe_service_resume(session, emit, loop)
+        server._maybe_service_resume(session, call.emit, call.loop)
     return {
         "session_id": data.session_id,
         "agents": app_attr("session_trace_view", session_trace_view)(data, live_first=True),
@@ -292,72 +257,55 @@ async def _session_create(call: RpcCall) -> Any:
 
 
 async def _session_resume(call: RpcCall) -> Any:
-    server = call.server
-    params = call.params
-    attachment = call.attachment
-    session = call.attachment.session
-    bridge = call.bridge
-    emit = call.emit
-    loop = call.loop
+    server, params, session, host = call.server, call.params, call.attachment.session, call.server.service_host
     session_id = params.get("session_id", "")
-    host = server.service_host
-    if host is not None:
-        resident: ClientSession | None = host.get_session(session_id)
-        if resident is not None:
-            # Re-attach to a live resident session.  This is the
-            # reconnect path: it must work even while a turn runs.
-            if host.attached(session_id) > 0:
-                raise PermissionError("Another control client is attached to this session")
-            attachment.session = resident
-            server._bind_control_connection(resident, bridge)
-            host.attach(session_id)
-            host.flush_pending_external(session_id)
-            server._maybe_service_resume(resident, emit, loop)
-            resident_data = resident.require_session_data()
-            return {
-                "session_id": session_id,
-                **resident.conversation_view(),
-                "workspace": resident.cwd,
-                "profile": resident_data.profile,
-                **resident.model_settings(),
-                "permission_mode": resident.permissions.mode.value if resident.permissions else "default",
-                "access_mode": resident.permissions.access_mode.value if resident.permissions else "auto",
-                "plan_file": resident.permissions.plan_file_path if resident.permissions else None,
-                "event_cursor": server._session_event_cursor(resident),
-                "service": True,
-            }
-    if session is not None and (session._turn_lock.locked() or session._worker_active.is_set()):
-        raise ValueError("Wait for the current turn to finish before resuming a session")
-    loaded = app_attr("load_session", load_session)(session_id)
-    if loaded is None:
+    if host is not None and (resident := host.get_session(session_id)) is not None:
+        if host.attached(session_id) > 0:
+            raise PermissionError("Another control client is attached to this session")
+        call.attachment.session = resident
+        server._bind_control_connection(resident, call.bridge)
+        host.attach(session_id)
+        host.flush_pending_external(session_id)
+        server._maybe_service_resume(resident, call.emit, call.loop)
+        return {
+            "session_id": session_id,
+            **resident.conversation_view(),
+            "workspace": resident.cwd,
+            "profile": resident.require_session_data().profile,
+            **resident.model_settings(),
+            **_perm_fields(resident),
+            "event_cursor": server._session_event_cursor(resident),
+            "service": True,
+        }
+    _check_idle(session, "Wait for the current turn to finish before resuming a session")
+    if (loaded := app_attr("load_session", load_session)(session_id)) is None:
         raise ValueError(f"Session not found: {session_id}")
     app_attr("profile_prompt", profile_prompt)(loaded.profile)
-    expected_workspace = params.get("workspace")
-    if expected_workspace and not app_attr("same_workspace", same_workspace)(loaded.workspace, expected_workspace):
+    if (expected := params.get("workspace")) and not app_attr("same_workspace", same_workspace)(
+        loaded.workspace, expected
+    ):
         raise ValueError("Session does not belong to the current workspace")
-    loaded_workspace = app_attr("normalize_workspace", normalize_workspace)(
+    workspace = app_attr("normalize_workspace", normalize_workspace)(
         loaded.workspace or (session.cwd if session else str(Path.cwd()))
     )
     if host is not None:
         if session is not None:
             raise ValueError("This connection already controls a session; detach first")
-        session = app_attr("ClientSession", ClientSession)(loaded_workspace)
-        attachment.session = session
+        session = call.attachment.session = app_attr("ClientSession", ClientSession)(workspace)
         host.register_session(loaded.session_id, session)
     elif session is None:
-        session = app_attr("ClientSession", ClientSession)(loaded_workspace)
-        attachment.session = session
-    session.cwd = loaded_workspace
-    server._hydrate_loaded_session(session, loaded, bridge)
+        session = call.attachment.session = app_attr("ClientSession", ClientSession)(workspace)
+    session.cwd = workspace
+    server._hydrate_loaded_session(session, loaded, call.bridge)
     if host is not None:
         server._register_service_session(session)
-        server._maybe_service_resume(session, emit, loop)
+        server._maybe_service_resume(session, call.emit, call.loop)
     return {
         "session_id": loaded.session_id,
         "messages": len(session.messages),
         "message_count": len(session.messages),
         "history": protocol.serialize_session_history(
-            [node["message"] for node in app_attr("branch_path", branch_path)(loaded)]
+            [n["message"] for n in app_attr("branch_path", branch_path)(loaded)]
         ),
         "tree": app_attr("tree_view", tree_view)(loaded),
         "verification": (session.runtime or {}).get("_lastVerification"),
@@ -367,45 +315,39 @@ async def _session_resume(call: RpcCall) -> Any:
         "workspace": session.cwd,
         "profile": loaded.profile,
         **session.model_settings(),
-        "permission_mode": session.permissions.mode.value if session.permissions else "default",
-        "access_mode": session.permissions.access_mode.value if session.permissions else "auto",
-        "plan_file": session.permissions.plan_file_path if session.permissions else None,
+        **_perm_fields(session),
         **({"event_cursor": server._session_event_cursor(session)} if host is not None else {}),
     }
 
 
 async def _permissions_set_workspace_default(call: RpcCall) -> Any:
-    params = call.params
     session = call.require_session()
-    if session._turn_lock.locked() or session._worker_active.is_set():
-        raise ValueError("Wait for the current turn to finish before changing permissions")
+    _check_idle(session, "Wait for the current turn to finish before changing permissions")
     from pepsicode.workspace_permissions import set_workspace_default
 
-    mode = params.get("mode", "")
+    mode = call.params.get("mode", "")
     set_workspace_default(session.cwd, mode)
     return {"workspace_default": mode}
 
 
 async def _permissions_set(call: RpcCall) -> Any:
-    params = call.params
     session = call.require_session()
-    if session._turn_lock.locked() or session._worker_active.is_set():
-        raise ValueError("Wait for the current turn to finish before changing permissions")
-    permissions = session.require_permissions()
-    data = session.require_session_data()
-    permissions.set_access_mode(params.get("mode", ""))
-    data.access_mode = permissions.access_mode.value
-    data.permission_mode = permissions.mode.value
-    data.plan_file_path = permissions.plan_file_path
+    _check_idle(session, "Wait for the current turn to finish before changing permissions")
+    perms, data = session.require_permissions(), session.require_session_data()
+    perms.set_access_mode(call.params.get("mode", ""))
+    data.access_mode, data.permission_mode, data.plan_file_path = (
+        perms.access_mode.value,
+        perms.mode.value,
+        perms.plan_file_path,
+    )
     session._rebuild_system_prompt()
     data.messages = list(cast(list[dict[str, Any]], session.messages))
     app_attr("save_session", save_session)(data)
-    return {"access_mode": permissions.access_mode.value}
+    return {"access_mode": perms.access_mode.value}
 
 
 async def _model_settings(call: RpcCall) -> Any:
-    params = call.params
-    session = call.require_session()
+    params, session = call.params, call.require_session()
     candidate = app_attr("provider_runtime", provider_runtime)(
         session.runtime or {"model": "mock"}, params.get("provider")
     )
@@ -420,39 +362,33 @@ async def _model_settings(call: RpcCall) -> Any:
         if candidate is session.runtime:
             app_attr("update_context_window", update_context_window)(candidate, session.context_manager)
     settings = session.model_settings(params.get("provider"))
-    model = params.get("model")
-    if model is not None:
+    if (model := params.get("model")) is not None:
         app_attr("validate_model_settings", validate_model_settings)(candidate, model, "default")
         settings["capabilities"] = app_attr("model_capabilities", model_capabilities)(candidate, model)
     return settings
 
 
 async def _model_update(call: RpcCall) -> Any:
-    params = call.params
     session = call.require_session()
-    if params.get("provider") and session.runtime:
+    if call.params.get("provider") and session.runtime:
         await asyncio.to_thread(
             app_attr("refresh_model_catalog", refresh_model_catalog),
-            app_attr("provider_runtime", provider_runtime)(session.runtime, params["provider"]),
+            app_attr("provider_runtime", provider_runtime)(session.runtime, call.params["provider"]),
         )
-    return session.update_model(params)
+    return session.update_model(call.params)
 
 
 async def _provider_setup(call: RpcCall) -> Any:
-    method = call.method
-    params = call.params
-    session = call.require_session()
-    if session._turn_lock.locked() or session._worker_active.is_set():
-        raise ValueError("请等待当前对话结束后再配置厂商")
+    session, params = call.require_session(), call.params
+    _check_idle(session, "请等待当前对话结束后再配置厂商")
     if session.permissions:
         session.permissions.ensure_local_command_allowed("/provider add")
-    if method == "provider/cancel":
+    if call.method == "provider/cancel":
         session._provider_setup = None
         return {"cancelled": True}
-    if method == "provider/probe":
+    if call.method == "provider/probe":
         session._provider_setup = None
-        draft = params.get("draft")
-        if not isinstance(draft, dict):
+        if not isinstance(draft := params.get("draft"), dict):
             raise ValueError("配置内容必须为对象")
         candidate = await asyncio.to_thread(app_attr("probe_provider_setup", probe_provider_setup), dict(draft))
         token = uuid.uuid4().hex
@@ -461,10 +397,9 @@ async def _provider_setup(call: RpcCall) -> Any:
     pending = session._provider_setup
     if not pending or params.get("token") != pending["token"]:
         raise ValueError("请先读取模型列表，再确认保存")
-    draft = {**pending["draft"], "model": params.get("model")}
     swap_provider_runtime(
         session,
-        draft,
+        {**pending["draft"], "model": params.get("model")},
         pending["candidate"],
         session_data=session.session_data,
         factories=server_runtime_factories(),
@@ -480,44 +415,32 @@ async def _provider_setup(call: RpcCall) -> Any:
 
 
 async def _session_delete(call: RpcCall) -> Any:
-    params = call.params
     from pepsicode.core.session import delete_session
 
-    session_id = params.get("session_id", "")
-    deleted = delete_session(session_id)
-    return {"deleted": deleted}
+    return {"deleted": delete_session(call.params.get("session_id", ""))}
 
 
 async def _turn_run(call: RpcCall) -> Any:
-    server = call.server
-    params = call.params
-    session = call.require_session()
-    emit = call.emit
-    loop = call.loop
-    return await server._run_turn(params, session, emit, loop)
+    return await call.server._run_turn(call.params, call.require_session(), call.emit, call.loop)
 
 
 async def _turn_cancel(call: RpcCall) -> Any:
     session = call.require_session()
-    bridge = call.bridge
     if session._background_tasks or (session._current_turn_task and not session._current_turn_task.done()):
         session._cancellation_event.set()
-        handler = session._bridge or bridge
-        if handler is not None:
+        if (handler := session._bridge or call.bridge) is not None:
             handler.cancel_pending()
         return {"cancelled": True}
     return {"cancelled": False}
 
 
 async def _turn_enqueue(call: RpcCall) -> Any:
-    params = call.params
-    session = call.require_session()
+    session, params = call.require_session(), call.params
     if session.session_data is None:
         raise ValueError("Session is still initializing; input has not been accepted")
     if session._closing or session._cancellation_event.is_set():
         raise ValueError("The task is stopping; keep this input for the next task")
-    raw_input = params.get("input", "")
-    if not isinstance(raw_input, str):
+    if not isinstance(raw_input := params.get("input", ""), str):
         raise ValueError("Input must contain text")
     expanded = app_attr("expand_prompt_command", expand_prompt_command)(raw_input.strip(), session.cwd)
     item = session.input_queue.enqueue(
@@ -533,140 +456,102 @@ async def _turn_enqueue(call: RpcCall) -> Any:
 
 
 async def _turn_dequeue(call: RpcCall) -> Any:
-    params = call.params
-    session = call.require_session()
-    return {"removed": session.input_queue.remove(params.get("id", ""))}
+    return {"removed": call.require_session().input_queue.remove(call.params.get("id", ""))}
 
 
 async def _tool_approve(call: RpcCall) -> Any:
-    params = call.params
-    bridge = call.bridge
-    prompt_id = params.get("prompt_id", "")
-    decision = params.get("decision", "deny_once")
-    feedback = params.get("feedback", "")
-    result = {"decision": decision}
-    if feedback:
+    result = {"decision": call.params.get("decision", "deny_once")}
+    if feedback := call.params.get("feedback", ""):
         result["feedback"] = feedback
-    resolved = bridge.resolve(prompt_id, result)
-    return {"resolved": resolved}
+    return {"resolved": call.bridge.resolve(call.params.get("prompt_id", ""), result)}
 
 
 async def _hooks_list(call: RpcCall) -> Any:
-    session = call.require_session()
-    if session.hook_engine is None:
-        return {"hooks": []}
-    return {"hooks": session.hook_engine.list_hooks() if hasattr(session.hook_engine, "list_hooks") else []}
+    h = call.require_session().hook_engine
+    return {"hooks": h.list_hooks() if h is not None and hasattr(h, "list_hooks") else []}
 
 
 async def _hooks_reload(call: RpcCall) -> Any:
     session = call.require_session()
     if session.hook_engine is None:
         return {"reloaded": False}
-    # Re-create hook engine
-
     session.hook_engine = app_attr("create_hook_engine", create_hook_engine)(session.cwd, session.permissions)
     return {"reloaded": True}
 
 
-async def _plan_enter(call: RpcCall) -> Any:
+async def _plan_action(call: RpcCall) -> Any:
     session = call.require_session()
     assert session.permissions is not None
-    plan_path = session.permissions.enter_plan_mode()
+    if call.method == "plan/enter":
+        res: Any = {"plan_file": session.permissions.enter_plan_mode()}
+    elif call.method == "plan/exit":
+        session.permissions.leave_plan_mode()
+        res = {"mode": session.permissions.mode.value}
+    else:
+        res = session.permissions.request_plan_approval()
     session._rebuild_system_prompt()
-    return {"plan_file": plan_path}
-
-
-async def _plan_exit(call: RpcCall) -> Any:
-    session = call.require_session()
-    assert session.permissions is not None
-    session.permissions.leave_plan_mode()
-    session._rebuild_system_prompt()
-    return {"mode": session.permissions.mode.value}
-
-
-async def _plan_approve(call: RpcCall) -> Any:
-    session = call.require_session()
-    assert session.permissions is not None
-    result = session.permissions.request_plan_approval()
-    session._rebuild_system_prompt()
-    return result
+    return res
 
 
 async def _cost_query(call: RpcCall) -> Any:
-    session = call.require_session()
-    return session.cost_snapshot()
+    return call.require_session().cost_snapshot()
 
 
 async def _context_query(call: RpcCall) -> Any:
     session = call.require_session()
     if session.context_manager is None:
         return {"total_tokens": 0, "usage_percentage": 0, "messages_count": len(session.messages)}
-    # During a turn the worker owns the current (possibly compacted)
-    # message list; session.messages still contains the pre-turn copy.
     if not session._worker_active.is_set() and not session._turn_lock.locked():
         session.context_manager.messages = list(cast(list[dict[str, Any]], session.messages))
-    stats = session.context_manager.get_stats()
+    s = session.context_manager.get_stats()
     return {
-        "total_tokens": stats.total_tokens,
-        "usage_percentage": stats.usage_percentage,
-        "messages_count": stats.messages_count,
-        "max_tokens": stats.context_window,
-        "context_window": stats.context_window,
-        "tool_calls_count": stats.tool_calls_count,
-        "is_near_limit": stats.is_near_limit,
-        "should_compact": stats.should_compact,
+        "total_tokens": s.total_tokens,
+        "usage_percentage": s.usage_percentage,
+        "messages_count": s.messages_count,
+        "max_tokens": s.context_window,
+        "context_window": s.context_window,
+        "tool_calls_count": s.tool_calls_count,
+        "is_near_limit": s.is_near_limit,
+        "should_compact": s.should_compact,
         **(app_attr("usage_snapshot", usage_snapshot)(session.context_manager, None)["context"] or {}),
     }
 
 
 async def _tools_list(call: RpcCall) -> Any:
-    session = call.require_session()
-    if session.tools is None:
-        return {"tools": []}
+    tools = call.require_session().tools
     return {
-        "tools": [
-            {"name": t.name, "description": t.description, "is_read_only": t.is_read_only} for t in session.tools.list()
-        ]
+        "tools": [{"name": t.name, "description": t.description, "is_read_only": t.is_read_only} for t in tools.list()]
+        if tools
+        else []
     }
 
 
 async def _commands_list(call: RpcCall) -> Any:
-    params = call.params
-    session = call.require_session()
-    catalog = app_attr("prompt_catalog", prompt_catalog)(session.cwd, refresh=bool(params.get("refresh")))
+    cwd = call.require_session().cwd
+    catalog = app_attr("prompt_catalog", prompt_catalog)(cwd, refresh=bool(call.params.get("refresh")))
     return {
         "commands": [
-            {
-                "name": command.name,
-                "usage": command.usage,
-                "description": command.description,
-                "source": command.source,
-            }
-            for command in app_attr("get_slash_commands", get_slash_commands)(session.cwd)
+            {"name": c.name, "usage": c.usage, "description": c.description, "source": c.source}
+            for c in app_attr("get_slash_commands", get_slash_commands)(cwd)
         ],
         "diagnostics": list(catalog.diagnostics),
     }
 
 
 async def _config_validate(call: RpcCall) -> Any:
-    session = call.require_session()
     from pepsicode.config import validate_config
 
-    valid, messages = validate_config(session.cwd)
+    valid, messages = validate_config(call.require_session().cwd)
     return {"valid": valid, "messages": messages}
 
 
 HANDLERS: dict[str, Handler] = {
-    # Status
     "status": _status,
-    # Service
     "service/health": _service_health,
     "service/status": _service_status,
     "service/rotate_token": _service_rotate_token,
     "service/shutdown": _service_shutdown,
-    # Notifications
     "notifications/fetch": _notifications_fetch,
-    # Session
     "session/events": _session_events,
     "session/detach": _session_detach,
     "session/list": _session_list,
@@ -677,42 +562,29 @@ HANDLERS: dict[str, Handler] = {
     "session/create": _session_create,
     "session/resume": _session_resume,
     "session/delete": _session_delete,
-    # Agent
     "agent/snapshot": _agent_snapshot,
     "agent/cancel": _agent_cancel,
-    # Permissions
     "permissions/set_workspace_default": _permissions_set_workspace_default,
     "permissions/set": _permissions_set,
-    # Model
     "model/settings": _model_settings,
     "model/update": _model_update,
-    # Provider
     "provider/probe": _provider_setup,
     "provider/save": _provider_setup,
     "provider/cancel": _provider_setup,
-    # Turn
     "turn/run": _turn_run,
     "turn/cancel": _turn_cancel,
     "turn/enqueue": _turn_enqueue,
     "turn/dequeue": _turn_dequeue,
-    # Tool
     "tool/approve": _tool_approve,
-    # Hooks
     "hooks/list": _hooks_list,
     "hooks/reload": _hooks_reload,
-    # Plan
-    "plan/enter": _plan_enter,
-    "plan/exit": _plan_exit,
-    "plan/approve": _plan_approve,
-    # Cost
+    "plan/enter": _plan_action,
+    "plan/exit": _plan_action,
+    "plan/approve": _plan_action,
     "cost/query": _cost_query,
-    # Context
     "context/query": _context_query,
-    # Tools
     "tools/list": _tools_list,
-    # Commands
     "commands/list": _commands_list,
-    # Config
     "config/validate": _config_validate,
 }
 
@@ -727,11 +599,8 @@ async def dispatch(
     loop: asyncio.AbstractEventLoop,
 ) -> Any:
     attachment = target if isinstance(target, ConnectionSession) else ConnectionSession(target)
-    session: ClientSession | None = attachment.session
-    if session is None and method not in _SESSIONLESS_METHODS:
+    if attachment.session is None and method not in _SESSIONLESS_METHODS:
         raise ValueError("Create or resume a session first")
-
-    handler = HANDLERS.get(method)
-    if handler is None:
+    if (handler := HANDLERS.get(method)) is None:
         raise ValueError(f"Unknown method: {method}")
     return await handler(RpcCall(server, method, params, attachment, bridge, emit, loop))

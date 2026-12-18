@@ -25,66 +25,38 @@ from pepsicode.tui.transcript import render_transcript
 from .commands import _get_visible_commands
 from .state import ScreenState, TtyAppArgs, _flush_stream_fragments, _get_session_stats
 
+_LEGACY_CHROME_OVERHEAD = 27
+_IDLE_TIPS = (
+    "💡 Tip: Use /skills to see available workflows",
+    "💡 Tip: Try 'analyze this project' to get started",
+    "💡 Tip: Use Tab to autocomplete commands",
+    "💡 Tip: Type /help for all commands",
+    "💡 Tip: Use Ctrl+R to search history",
+)
+_banner_cache: tuple[tuple, str] = ((), "")
+_footer_cache: tuple[tuple, str] = ((), "")
+
 
 def _get_contextual_help(state: ScreenState, args: TtyAppArgs) -> str | None:
-    """Return a contextual help hint relevant to the current screen state."""
-    # Idle state - show a random quick tip
     if not state.is_busy and not state.pending_approval:
-        tips = [
-            "💡 Tip: Use /skills to see available workflows",
-            "💡 Tip: Try 'analyze this project' to get started",
-            "💡 Tip: Use Tab to autocomplete commands",
-            "💡 Tip: Type /help for all commands",
-            "💡 Tip: Use Ctrl+R to search history",
-        ]
-        return random.choice(tips)
-
-    # Tool running - show a cancel hint
+        return random.choice(_IDLE_TIPS)
     if state.is_busy and state.active_tool:
         return f"⏳ Running {state.active_tool}... Press Ctrl+C to cancel"
-
-    # Permission approval pending
     if state.pending_approval:
         return "🔒 Permission required. Use arrow keys and Enter to choose"
-
     return None
-
-
-_HEADER_LINES_ESTIMATE = 10  # banner panel: top/title/divider + 5 body lines + bottom
-
-
-_PROMPT_LINES_ESTIMATE = 7  # prompt panel: top border + title + divider + 3 body + bottom border
-
-
-_FOOTER_LINES = 2  # status line plus optional contextual help
-
-
-_GAPS = 4
-
-
-_TRANSCRIPT_FRAME_LINES = 4  # top/bottom border + title + empty
 
 
 def _get_transcript_body_lines(args: TtyAppArgs, state: ScreenState) -> int:
     from . import app
 
-    _, rows = app._get_terminal_size()
-    rows = max(12, rows)
-    # Use cached estimates instead of re-rendering header/prompt just to count lines
-    chrome_overhead = _HEADER_LINES_ESTIMATE + _PROMPT_LINES_ESTIMATE + _FOOTER_LINES + _GAPS + _TRANSCRIPT_FRAME_LINES
-    return max(1, rows - chrome_overhead)
-
-
-_banner_cache: dict[str, tuple[tuple, str]] = {"key": ((), "")}
+    return max(1, max(12, app._get_terminal_size()[1]) - _LEGACY_CHROME_OVERHEAD)
 
 
 def _render_header_panel(args: TtyAppArgs, state: ScreenState) -> str:
-    """Render the top banner panel with model info, cwd, and session stats.
-
-    The result is cached to avoid re-rendering when stats haven't changed.
-    """
+    global _banner_cache
     stats = _get_session_stats(args, state)
-    cache_key = (
+    key = (
         args.cwd,
         id(args.runtime),
         stats.get("transcriptCount"),
@@ -93,20 +65,9 @@ def _render_header_panel(args: TtyAppArgs, state: ScreenState) -> str:
         stats.get("mcpCount"),
         _cached_terminal_size(),
     )
-    cached = _banner_cache.get("key")
-    if cached and cached[0] == cache_key:
-        return cached[1]
-    result = render_banner(
-        args.runtime,
-        args.cwd,
-        args.permissions.get_summary(),
-        stats,
-    )
-    _banner_cache["key"] = (cache_key, result)
-    return result
-
-
-_footer_cache: dict[str, tuple[tuple, str]] = {"key": ((), "")}
+    if _banner_cache[0] != key:
+        _banner_cache = (key, render_banner(args.runtime, args.cwd, args.permissions.get_summary(), stats))
+    return _banner_cache[1]
 
 
 def _render_footer_cached(
@@ -117,25 +78,11 @@ def _render_footer_cached(
     mode: str = "auto",
     plan: bool = False,
 ) -> str:
-    """Render the bottom status bar with caching to reduce flicker.
-
-    Shows current operation status, tool/skill availability, and background tasks.
-    """
-    cache_key = (
-        status,
-        tools_enabled,
-        skills_enabled,
-        len(background_tasks),
-        mode,
-        plan,
-        _cached_terminal_size(),
-    )
-    cached = _footer_cache.get("key")
-    if cached and cached[0] == cache_key:
-        return cached[1]
-    result = render_footer_bar(status, tools_enabled, skills_enabled, background_tasks, mode, plan)
-    _footer_cache["key"] = (cache_key, result)
-    return result
+    global _footer_cache
+    key = (status, tools_enabled, skills_enabled, len(background_tasks), mode, plan, _cached_terminal_size())
+    if _footer_cache[0] != key:
+        _footer_cache = (key, render_footer_bar(status, tools_enabled, skills_enabled, background_tasks, mode, plan))
+    return _footer_cache[1]
 
 
 def _render_prompt_panel(state: ScreenState, cwd: str | None = None) -> str:
@@ -143,16 +90,12 @@ def _render_prompt_panel(state: ScreenState, cwd: str | None = None) -> str:
 
     commands = _get_visible_commands(state.input, cwd)
     cols, _ = app._get_terminal_size()
-    prompt_body = render_input_prompt(state.input, state.cursor_offset, width=max(5, cols - 4))
-    pending_image_count = len(getattr(state, "pending_images", []))
-    if pending_image_count:
-        prompt_body += f"\n  [图片 ×{pending_image_count}] · Ctrl+G 删除最近一张"
+    body = render_input_prompt(state.input, state.cursor_offset, width=max(5, cols - 4))
+    if pending_image_count := len(getattr(state, "pending_images", [])):
+        body += f"\n  [图片 ×{pending_image_count}] · Ctrl+G 删除最近一张"
     if commands:
-        prompt_body += "\n" + render_slash_menu(
-            commands,
-            min(state.selected_slash_index, len(commands) - 1),
-        )
-    return render_panel("prompt", prompt_body)
+        body += "\n" + render_slash_menu(commands, min(state.selected_slash_index, len(commands) - 1))
+    return render_panel("prompt", body)
 
 
 def _render_screen(args: TtyAppArgs, state: ScreenState) -> None:
@@ -166,98 +109,51 @@ def _render_screen(args: TtyAppArgs, state: ScreenState) -> None:
     ):
         app._render_stream_screen(args, state)
         return
-
-    _render_legacy_screen(args, state)
-
-
-def _render_legacy_screen(args: TtyAppArgs, state: ScreenState) -> None:
-    from . import app
-
     _flush_stream_fragments(state)
-    background_tasks = list_background_tasks()
-
-    # Get contextual help text
-    contextual_help = _get_contextual_help(state, args)
-
-    # Build the entire frame into a buffer, then write once
-    buf: list[str] = []
+    bg_tasks = list_background_tasks()
     cols, rows = app._get_terminal_size()
-
-    # Header
-    buf.append(_render_header_panel(args, state))
-    buf.append("\n\n")
-
-    has_skills = len(args.tools.get_skills()) > 0
-
-    if state.pending_approval:
-        # Permission approval overlay
-        buf.append(
-            render_permission_prompt(
-                state.pending_approval.request,
-                expanded=state.pending_approval.details_expanded,
-                scroll_offset=state.pending_approval.details_scroll_offset,
-                selected_choice_index=state.pending_approval.selected_choice_index,
-                feedback_mode=state.pending_approval.feedback_mode,
-                feedback_input=state.pending_approval.feedback_input,
-            )
+    footer = _render_footer_cached(
+        state.status,
+        True,
+        bool(args.tools.get_skills()),
+        bg_tasks,
+        args.permissions.access_mode.value,
+        args.permissions.is_plan_mode,
+    )
+    sections = [_render_header_panel(args, state)]
+    if pa := state.pending_approval:
+        sections.extend(
+            [
+                render_permission_prompt(
+                    pa.request,
+                    expanded=pa.details_expanded,
+                    scroll_offset=pa.details_scroll_offset,
+                    selected_choice_index=pa.selected_choice_index,
+                    feedback_mode=pa.feedback_mode,
+                    feedback_input=pa.feedback_input,
+                ),
+                render_panel("activity", render_tool_panel(state.active_tool, state.recent_tools, bg_tasks)),
+                footer,
+            ]
         )
-        buf.append("\n\n")
-        buf.append(
-            render_panel(
-                "activity",
-                render_tool_panel(state.active_tool, state.recent_tools, background_tasks),
-            )
-        )
-        buf.append("\n\n")
-        buf.append(
-            _render_footer_cached(
-                state.status,
-                True,
-                has_skills,
-                background_tasks,
-                args.permissions.access_mode.value,
-                args.permissions.is_plan_mode,
-            )
-        )
-        state.frame_renderer.draw("".join(buf).splitlines(), cols, rows)
+        state.frame_renderer.draw("\n\n".join(sections).splitlines(), cols, rows)
         return
-
     body_lines = _get_transcript_body_lines(args, state)
     with state.stream_lock:
-        transcript_count = len(state.transcript)
-        transcript_body = (
+        count = len(state.transcript)
+        body = (
             render_transcript(state.transcript, state.transcript_scroll_offset, body_lines)
-            if transcript_count
+            if count
             else f"{render_status_line(None)}\n\nType /help for commands."
         )
-    buf.append(
-        render_panel(
-            "session feed",
-            transcript_body,
-            right_title=f"{transcript_count} events",
-            min_body_lines=body_lines,
-        )
+    sections.extend(
+        [
+            render_panel("session feed", body, right_title=f"{count} events", min_body_lines=body_lines),
+            _render_prompt_panel(state, args.cwd),
+            footer,
+        ]
     )
-    buf.append("\n\n")
-
-    # Prompt
-    buf.append(_render_prompt_panel(state, args.cwd))
-    buf.append("\n\n")
-
-    # Footer (cached)
-    buf.append(
-        _render_footer_cached(
-            state.status,
-            True,
-            has_skills,
-            background_tasks,
-            args.permissions.access_mode.value,
-            args.permissions.is_plan_mode,
-        )
-    )
-
-    # Contextual help line
-    if contextual_help:
-        buf.append(f"\n{SUBTLE}{contextual_help}{RESET}")
-
-    state.frame_renderer.draw("".join(buf).splitlines(), cols, rows)
+    frame_text = "\n\n".join(sections)
+    if help_text := _get_contextual_help(state, args):
+        frame_text += f"\n{SUBTLE}{help_text}{RESET}"
+    state.frame_renderer.draw(frame_text.splitlines(), cols, rows)

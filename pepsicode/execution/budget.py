@@ -57,31 +57,14 @@ class RequestBudget:
 
     @contextmanager
     def request(self, scope: ExecutionScope, body: dict):
-        if self.limit is None:
-            # With no money cap there is no in-flight balance to reserve.
-            # Allocate the request slot atomically, then release for transport.
-            while not self._lock.acquire(timeout=0.05):
-                scope.check_cancelled()
-            try:
-                scope.check_cancelled()
-                (self.check_worker if scope.parent_task_id is not None else self.check)()
-                self._allocate_child(scope)
-                self.requests += 1
-            finally:
-                self._lock.release()
-            yield
-            return
-        # Serialize priced requests, including children and summaries, so no
-        # sibling can spend against an unaccounted in-flight response.
         while not self._lock.acquire(timeout=0.05):
             scope.check_cancelled()
+        released = False
         try:
             scope.check_cancelled()
             (self.check_worker if scope.parent_task_id is not None else self.check)()
             if self.limit is not None:
                 pricing = MODEL_PRICING.get(body["model"], MODEL_PRICING["default"])
-                # Conservative preflight estimate; vendor tokenizers/prices
-                # still determine the actual bill, not this local guard.
                 projected = (
                     len(json.dumps(body, ensure_ascii=False).encode("utf-8")) * pricing["input"]
                     + body.get("max_tokens", 4096) * pricing["output"]
@@ -90,9 +73,13 @@ class RequestBudget:
                     raise BudgetExceededError(self.limit, self.tracker.total_cost_usd + projected)
             self._allocate_child(scope)
             self.requests += 1
+            if self.limit is None:
+                self._lock.release()
+                released = True
             yield
         finally:
-            self._lock.release()
+            if not released:
+                self._lock.release()
 
     def record(self, model: str, usage: dict | None):
         with self._lock:
@@ -100,8 +87,8 @@ class RequestBudget:
 
     def _record(self, model: str, usage: dict | None):
         if not isinstance(usage, dict) or not all(
-            isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool) and usage[key] >= 0
-            for key in ("input_tokens", "output_tokens")
+            isinstance(usage.get(k), int) and not isinstance(usage.get(k), bool) and usage[k] >= 0
+            for k in ("input_tokens", "output_tokens")
         ):
             self.unmetered = True
             return

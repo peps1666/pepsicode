@@ -12,7 +12,6 @@ from pepsicode.llm.cost_tracker import BudgetExceededError
 from pepsicode.tooling_types import ToolContext, ToolResult, ToolStatus
 
 logger = logging.getLogger("pepsicode.tooling")
-
 _JOURNAL_OUTPUT_MAX_CHARS = 65_536
 _FILE_MUTATION_TOOLS = frozenset(
     {
@@ -31,18 +30,17 @@ _FILE_MUTATION_TOOLS = frozenset(
 def _extract_mutated_paths(tool_name: str, parsed: Any) -> list[str | None]:
     if tool_name not in _FILE_MUTATION_TOOLS or not isinstance(parsed, dict):
         return [None]
-    paths: list[str | None] = []
-    for key in ("path", "file_path", "notebook_path"):
-        value = parsed.get(key)
-        if isinstance(value, str) and value.strip():
-            paths.append(value)
-    edits = parsed.get("edits")
-    if isinstance(edits, list):
+    paths: list[str | None] = [
+        v for k in ("path", "file_path", "notebook_path") if isinstance(v := parsed.get(k), str) and v.strip()
+    ]
+    if isinstance(edits := parsed.get("edits"), list):
         for item in edits:
-            if isinstance(item, dict):
-                value = item.get("path") or item.get("file_path")
-                if isinstance(value, str) and value.strip():
-                    paths.append(value)
+            if (
+                isinstance(item, dict)
+                and isinstance(v := (item.get("path") or item.get("file_path")), str)
+                and v.strip()
+            ):
+                paths.append(v)
     return paths or [None]
 
 
@@ -63,30 +61,29 @@ class ToolExecutor:
             if (
                 context.effect_state == "unknown" or (not result.ok and context.effect_state == "committed")
             ) and result.status not in {"cancelled", "timed_out"}:
-                result.status = ToolStatus.UNKNOWN
-                result.ok = False
+                result.status, result.ok = ToolStatus.UNKNOWN, False
             result.execution_id = context.tool_use_id
             if scope:
                 from pepsicode.core.task_control import task_peek
 
                 task = task_peek(context) or {}
-                fingerprint = json.dumps(
+                fp = json.dumps(
                     [task.get("id"), task.get("revision"), tool_name, input_data, result.output],
                     sort_keys=True,
                     ensure_ascii=False,
                     default=str,
                 )
                 with self._lock:
-                    count = scope.repetitions.get("count", 0) + 1 if scope.repetitions.get("key") == fingerprint else 1
-                    scope.repetitions.update(key=fingerprint, count=count)
+                    count = scope.repetitions.get("count", 0) + 1 if scope.repetitions.get("key") == fp else 1
+                    scope.repetitions.update(key=fp, count=count)
                 if count in scope.repeat_thresholds:
                     result.output += f"\n[Harness: {count} identical calls produced the same result. Inspect the result and choose a different approach; do not bypass permission denial or cancellation.]"
                 if result.status == "unknown" or context.effect_state == "unknown":
                     scope.mark_unknown(context.tool_use_id, tool=tool_name, arguments=input_data)
-                journal_output = result.output
-                if len(journal_output) > _JOURNAL_OUTPUT_MAX_CHARS:
-                    journal_output = (
-                        journal_output[:_JOURNAL_OUTPUT_MAX_CHARS]
+                j_out = result.output
+                if len(j_out) > _JOURNAL_OUTPUT_MAX_CHARS:
+                    j_out = (
+                        j_out[:_JOURNAL_OUTPUT_MAX_CHARS]
                         + f"\n... [journal output truncated from {len(result.output)} chars]"
                     )
                 try:
@@ -96,7 +93,7 @@ class ToolExecutor:
                         tool=tool_name,
                         state=result.status or ("succeeded" if result.ok else "failed"),
                         effect_state=context.effect_state,
-                        output=journal_output,
+                        output=j_out,
                     )
                 except OSError as error:
                     scope.mark_unknown(context.tool_use_id, tool=tool_name, arguments=input_data)
@@ -108,11 +105,25 @@ class ToolExecutor:
                     )
             return result
 
+    def _emit_hook_safe(
+        self, context: ToolContext, event_name: str, tool_name: str, data: dict[str, Any], label: str
+    ) -> None:
+        if context.hooks is None or context.suppress_hooks:
+            return
+        from pepsicode.hooks import HookContext, HookEvent
+
+        event = getattr(HookEvent, event_name)
+        try:
+            context.hooks.emit(
+                event, HookContext(event=event, cwd=context.cwd, data=data, metadata=self._hook_metadata(context))
+            )
+        except Exception as hook_error:  # noqa: BLE001
+            logger.warning("%s hook failed for %s: %s", label, tool_name, hook_error)
+
     def _execute(self, tool_name: str, input_data: Any, context: ToolContext) -> ToolResult:
         if context.cancellation_event is not None and context.cancellation_event.is_set():
             return ToolResult(ok=False, output="Task stopped by user; tool was not executed.", status="cancelled")
-        tool = self.find(tool_name)
-        if tool is None:
+        if (tool := self.find(tool_name)) is None:
             return ToolResult(ok=False, output=f"Unknown tool: {tool_name}")
 
         dispatched = False
@@ -121,7 +132,8 @@ class ToolExecutor:
             from pepsicode.core.task_control import artifact_requirements, edit_control, task_peek
 
             task = task_peek(context)
-            if task and not context.for_verification and tool.modifies_workspace(parsed):
+            affects_workspace = tool.modifies_workspace(parsed)
+            if task and not context.for_verification and affects_workspace:
                 if task["read_only_request"]:
                     return ToolResult(
                         False, "User requested explanation only; mutation was not executed", status="blocked"
@@ -133,20 +145,20 @@ class ToolExecutor:
                     and tool_name not in {"save_memory", "enter_plan_mode", "exit_plan_mode"}
                 ):
                     with edit_control(context) as control:
-                        current = control["task"]
-                        current.update(kind="change", status="active", evidence=[])
-                        current["classification"] = {
-                            **current.get("classification", {}),
+                        cur = control["task"]
+                        cur.update(kind="change", status="active", evidence=[])
+                        cur["classification"] = {
+                            **cur.get("classification", {}),
                             "kind": "change",
                             "source": "host_tool_effect",
                             "locked": True,
                         }
-                        current["delivered_intent"] = dict(current["classification"])
-                        current["revision"] += 1
-                        current["admitted_revision"] = current["revision"]
-                        current["required_artifacts"] = artifact_requirements(current["objective"])
-                        current.setdefault("classification_history", []).append(
-                            {"source": "host_tool_effect", "tool": tool_name, "revision": current["revision"]}
+                        cur["delivered_intent"] = dict(cur["classification"])
+                        cur["revision"] += 1
+                        cur["admitted_revision"] = cur["revision"]
+                        cur["required_artifacts"] = artifact_requirements(cur["objective"])
+                        cur.setdefault("classification_history", []).append(
+                            {"source": "host_tool_effect", "tool": tool_name, "revision": cur["revision"]}
                         )
             if context.hooks is not None and not context.suppress_hooks:
                 from pepsicode.hooks import HookContext, HookEvent
@@ -160,19 +172,18 @@ class ToolExecutor:
                     )
                 )
                 if not decision.allowed:
-                    reason = decision.reason or "blocked by a pre-tool hook"
                     return ToolResult(
-                        ok=False, output=f"Hook '{decision.hook_id}' denied {tool_name}: {reason}", status="blocked"
+                        ok=False,
+                        output=f"Hook '{decision.hook_id}' denied {tool_name}: {decision.reason or 'blocked by a pre-tool hook'}",
+                        status="blocked",
                     )
 
-            permissions = context.permissions
-            if permissions is not None and hasattr(permissions, "ensure_tool_allowed"):
-                decision = permissions.ensure_tool_allowed(tool, parsed)
+            if (perms := context.permissions) is not None and hasattr(perms, "ensure_tool_allowed"):
+                decision = perms.ensure_tool_allowed(tool, parsed)
                 if tool_name.startswith("mcp__") and not tool.is_read_only and getattr(decision, "is_allowed", False):
                     context.external_grant = (tool_name, json.dumps(parsed, sort_keys=True, ensure_ascii=False))
             if context.cancellation_event is not None and context.cancellation_event.is_set():
                 return ToolResult(ok=False, output="Task stopped by user; tool was not executed.", status="cancelled")
-            affects_workspace = tool.modifies_workspace(parsed)
             if context.execution and context.execution.has_unknown and affects_workspace:
                 return ToolResult(
                     False, "Inspect the previous unknown operation before further changes", status="blocked"
@@ -189,79 +200,58 @@ class ToolExecutor:
                     arguments=parsed,
                     mutating=affects_workspace,
                 )
-            # Count before execution: an integration can write and then raise.
             if affects_workspace:
                 self.record_mutations(1, _extract_mutated_paths(tool_name, parsed))
             dispatched = True
             result = tool.run(parsed, context)
-            if context.hooks is not None and not context.suppress_hooks:
-                from pepsicode.hooks import HookContext, HookEvent
-
-                try:
-                    context.hooks.emit(
-                        HookEvent.POST_TOOL_USE,
-                        HookContext(
-                            event=HookEvent.POST_TOOL_USE,
-                            cwd=context.cwd,
-                            data={
-                                "tool_name": tool_name,
-                                "tool_input": parsed,
-                                "tool_output": result.output,
-                                "result": {"ok": result.ok, "output": result.output},
-                                "is_error": not result.ok,
-                            },
-                            metadata=self._hook_metadata(context),
-                        ),
-                    )
-                except Exception as hook_error:  # noqa: BLE001 - preserve a completed tool result
-                    logger.warning("Post-tool hook failed for %s: %s", tool_name, hook_error)
+            self._emit_hook_safe(
+                context,
+                "POST_TOOL_USE",
+                tool_name,
+                {
+                    "tool_name": tool_name,
+                    "tool_input": parsed,
+                    "tool_output": result.output,
+                    "result": {"ok": result.ok, "output": result.output},
+                    "is_error": not result.ok,
+                },
+                "Post-tool",
+            )
             return result
-        except (KeyboardInterrupt, SystemExit):
-            # 这些异常应该向上传播，不应该被捕获
-            raise
-        except BudgetExceededError:
+        except (KeyboardInterrupt, SystemExit, BudgetExceededError):
             raise
         except TurnCancelledError as error:
             return ToolResult(False, str(error), status="cancelled")
         except Exception as error:  # noqa: BLE001
             from pepsicode.execution.filesystem import StaleFileError
 
-            if context.hooks is not None and not context.suppress_hooks:
-                from pepsicode.hooks import HookContext, HookEvent
-
-                try:
-                    context.hooks.emit(
-                        HookEvent.ERROR,
-                        HookContext(
-                            event=HookEvent.ERROR,
-                            cwd=context.cwd,
-                            data={
-                                "error": str(error),
-                                "error_type": type(error).__name__,
-                                "tool_name": tool_name,
-                                "tool_input": input_data,
-                            },
-                            metadata=self._hook_metadata(context),
-                        ),
-                    )
-                except Exception as hook_error:  # noqa: BLE001 - preserve the original tool failure
-                    logger.warning("Error hook failed for %s: %s", tool_name, hook_error)
-            return ToolResult(
-                ok=False,
-                output=f"{type(tool).__name__} error: {error}"
-                + (
-                    "; earlier file changes may already have committed; inspect state before retrying"
-                    if context.effect_state == "committed"
-                    else ""
-                ),
-                status="unknown"
+            self._emit_hook_safe(
+                context,
+                "ERROR",
+                tool_name,
+                {
+                    "error": str(error),
+                    "error_type": type(error).__name__,
+                    "tool_name": tool_name,
+                    "tool_input": input_data,
+                },
+                "Error",
+            )
+            suffix = (
+                "; earlier file changes may already have committed; inspect state before retrying"
+                if context.effect_state == "committed"
+                else ""
+            )
+            status = (
+                "unknown"
                 if context.effect_state == "committed"
                 else "blocked"
                 if isinstance(error, (PermissionError, StaleFileError))
                 else "unknown"
                 if dispatched and not tool.is_read_only
-                else "error",
+                else "error"
             )
+            return ToolResult(ok=False, output=f"{type(tool).__name__} error: {error}{suffix}", status=status)
 
     @staticmethod
     def _hook_metadata(context: ToolContext) -> dict[str, Any]:

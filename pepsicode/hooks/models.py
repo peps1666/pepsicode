@@ -53,8 +53,7 @@ class HookContext:
 
     @property
     def tool_name(self) -> str | None:
-        value = self.data.get("tool_name")
-        return str(value) if value else None
+        return str(v) if (v := self.data.get("tool_name")) else None
 
     @property
     def tool_input(self) -> Any:
@@ -62,8 +61,7 @@ class HookContext:
 
     @property
     def tool_output(self) -> str | None:
-        value = self.data.get("tool_output")
-        return str(value) if value is not None else None
+        return str(v) if (v := self.data.get("tool_output")) is not None else None
 
     @property
     def is_error(self) -> bool:
@@ -71,23 +69,20 @@ class HookContext:
 
     @property
     def session_id(self) -> str | None:
-        value = self.data.get("session_id")
-        return str(value) if value else None
+        return str(v) if (v := self.data.get("session_id")) else None
 
     @property
     def user_input(self) -> str | None:
-        value = self.data.get("user_input")
-        return str(value) if value is not None else None
+        return str(v) if (v := self.data.get("user_input")) is not None else None
 
     @property
     def assistant_output(self) -> str | None:
-        value = self.data.get("assistant_output")
-        return str(value) if value is not None else None
+        return str(v) if (v := self.data.get("assistant_output")) is not None else None
 
     @property
     def file_path(self) -> str:
-        value = self.data.get("file_path") or self._lookup("tool_input.path") or self._lookup("tool_input.file_path")
-        return str(value) if value else ""
+        v = self.data.get("file_path") or self._lookup("tool_input.path") or self._lookup("tool_input.file_path")
+        return str(v) if v else ""
 
     @property
     def permission_mode(self) -> str:
@@ -105,42 +100,40 @@ class HookContext:
             return 0
 
     def _lookup(self, dotted: str) -> Any:
-        value: Any = {"data": self.data, "metadata": self.metadata}
+        if dotted in {"tool", "tool_name"}:
+            return self.tool_name or ""
+        if dotted in {"path", "file_path"}:
+            return self.file_path
+        if dotted == "event":
+            return self.event.value
+        if dotted == "permission_mode":
+            return self.permission_mode
+        if dotted == "agent_scope":
+            return self.agent_scope
         if dotted.startswith("args."):
             dotted = "data.tool_input." + dotted[5:]
         elif dotted == "args":
             dotted = "data.tool_input"
         elif dotted.startswith("result."):
             dotted = "data.result." + dotted[7:]
-        elif dotted in {"tool", "tool_name"}:
-            return self.tool_name or ""
-        elif dotted in {"path", "file_path"}:
-            return self.file_path
-        elif dotted == "event":
-            return self.event.value
-        elif dotted == "permission_mode":
-            return self.permission_mode
-        elif dotted == "agent_scope":
-            return self.agent_scope
         elif dotted in self.data:
             return self.data[dotted]
         elif dotted in self.metadata:
             return self.metadata[dotted]
         elif not dotted.startswith(("data.", "metadata.")):
             dotted = "data." + dotted
-
+        value: Any = {"data": self.data, "metadata": self.metadata}
         for part in dotted.split("."):
-            if isinstance(value, dict):
-                value = value.get(part)
-            else:
+            if not isinstance(value, dict):
                 return None
+            value = value.get(part)
         return value
 
     def get_field(self, name: str) -> Any:
         return self._lookup(name)
 
     def expand(self, template: str) -> str:
-        replacements = {
+        repl = {
             "event": self.event.value,
             "tool": self.tool_name or "",
             "tool_name": self.tool_name or "",
@@ -155,11 +148,11 @@ class HookContext:
             "status": str(self.data.get("status", "")),
         }
         output = template
-        for key, value in replacements.items():
-            output = output.replace("{" + key + "}", str(value))
-        tool_input = self.tool_input if isinstance(self.tool_input, dict) else {}
-        for key, value in tool_input.items():
-            output = output.replace("{args." + str(key) + "}", str(value))
+        for k, v in repl.items():
+            output = output.replace("{" + k + "}", str(v))
+        if isinstance(self.tool_input, dict):
+            for k, v in self.tool_input.items():
+                output = output.replace("{args." + str(k) + "}", str(v))
         return output
 
 

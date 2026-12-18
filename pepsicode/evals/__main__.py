@@ -46,10 +46,9 @@ def main() -> int:
         from pepsicode.evals.comparison import compare_reports
 
         try:
-            comparison = compare_reports(*args.compare)
+            rendered = json.dumps(compare_reports(*args.compare), ensure_ascii=False, indent=2)
         except (ValueError, KeyError, OSError) as error:
             parser.error(str(error))
-        rendered = json.dumps(comparison, ensure_ascii=False, indent=2)
         if args.output:
             with args.output.open("x", encoding="utf-8") as stream:
                 stream.write(rendered)

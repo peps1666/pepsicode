@@ -1,5 +1,3 @@
-"""Atomic publication for trusted application state."""
-
 from __future__ import annotations
 
 import json
@@ -13,9 +11,7 @@ from typing import Any
 def atomic_write_text(
     path: str | Path, content: str, *, encoding: str = "utf-8", newline: str | None = None, fsync: bool = False
 ) -> None:
-    """Write beside the destination and publish only after the file is closed."""
-    target = Path(path)
-    temporary = None
+    target, temporary = Path(path), None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w", encoding=encoding, newline=newline, dir=target.parent, delete=False
@@ -42,5 +38,8 @@ def atomic_write_json(
     trailing_newline: bool = True,
     fsync: bool = False,
 ) -> None:
-    content = json.dumps(payload, indent=indent, ensure_ascii=ensure_ascii)
-    atomic_write_text(path, content + ("\n" if trailing_newline else ""), fsync=fsync)
+    atomic_write_text(
+        path,
+        json.dumps(payload, indent=indent, ensure_ascii=ensure_ascii) + ("\n" if trailing_newline else ""),
+        fsync=fsync,
+    )

@@ -6,8 +6,6 @@ from datetime import datetime
 
 @dataclass
 class Worktree:
-    """A single git worktree entry tracked by the manager."""
-
     name: str
     path: str
     branch: str
@@ -18,13 +16,6 @@ class Worktree:
 
 @dataclass
 class WorktreeSession:
-    """Persists the user's "currently inside worktree X" state across restarts.
-
-    Stored in ``<repo>/.pepsi-code/worktree-session.json`` so that resuming
-    pepsicode in the same repo can detect an active worktree session and
-    restore the working directory / branch context.
-    """
-
     original_cwd: str
     worktree_path: str
     worktree_name: str

@@ -36,9 +36,7 @@ _DIR_EXCLUDED_NAMES = frozenset(
         ".ruff_cache",
     }
 )
-_DIR_MAX_FILES = 5000
-_DIR_MAX_BYTES = 128 * 1024 * 1024
-_DEFAULT_WORKER_TIMEOUT = 300
+_DIR_MAX_FILES, _DIR_MAX_BYTES, _DEFAULT_WORKER_TIMEOUT = 5000, 128 * 1024 * 1024, 300
 _LOCKFILES = (
     "pyproject.toml",
     "uv.lock",
@@ -49,16 +47,28 @@ _LOCKFILES = (
     "pnpm-lock.yaml",
     "Cargo.lock",
 )
-_PORT_BASE = 40000
-_PORT_SPAN = 10
-_PORT_SLOTS = 2000
+_PORT_BASE, _PORT_SPAN, _PORT_SLOTS = 40000, 10, 2000
 
 
 def own_dependency_cache(repo):
-    """Serialize shared dependency-cache access across managed Worker environments."""
     lock_dir = Path(repo).resolve() / ".pepsi-code" / "m2"
     FILES.mkdir(lock_dir)
     return own_workspace(lock_dir / "cache.lock")
+
+
+def worker_runtime_env(directories, port_range=None):
+    env = {
+        "TMP": directories["tmp"],
+        "TEMP": directories["tmp"],
+        "TMPDIR": directories["tmp"],
+        "PIP_CACHE_DIR": str(Path(directories["dependencies"]) / "pip-cache"),
+        "npm_config_cache": str(Path(directories["dependencies"]) / "npm-cache"),
+        "PYTHONPYCACHEPREFIX": str(Path(directories["build"]) / "python-cache"),
+        "PEPSI_TEST_DATA_DIR": str(directories.get("test-data", "")),
+    }
+    if isinstance(port_range, dict) and "start" in port_range and "end" in port_range:
+        env.update(PEPSI_WORKER_PORT_START=str(port_range["start"]), PEPSI_WORKER_PORT_END=str(port_range["end"]))
+    return env
 
 
 def _lockfile_digests(context, repo, base_sha):
@@ -75,13 +85,13 @@ def _lockfile_digests(context, repo, base_sha):
 
 
 def _allocate_port_range(session, work_id):
-    environments = (session.task_control.get("orchestration") or {}).get("environments") or {}
-    existing = environments.get(work_id)
+    envs = (session.task_control.get("orchestration") or {}).get("environments") or {}
+    existing = envs.get(work_id)
     if isinstance(existing, dict) and isinstance(existing.get("port_range"), dict):
         return dict(existing["port_range"])
     used = {
         env["port_range"].get("start")
-        for wid, env in environments.items()
+        for wid, env in envs.items()
         if wid != work_id
         and isinstance(env, dict)
         and env.get("state") != "pruned"
@@ -96,15 +106,10 @@ def _allocate_port_range(session, work_id):
 
 
 def snapshot_directory_files(root: Path, *, max_files=_DIR_MAX_FILES, max_bytes=_DIR_MAX_BYTES) -> dict[str, str]:
-    """Snapshot regular files under ``root`` as ``{posix_rel_path: sha256}``."""
-    base = Path(root).resolve()
-    files: dict[str, str] = {}
-    total_bytes = 0
+    base, files, total_bytes = Path(root).resolve(), {}, 0
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
         dirnames[:] = sorted(
-            name
-            for name in dirnames
-            if name not in _DIR_EXCLUDED_NAMES and (Path(dirpath) / name).resolve() == Path(dirpath) / name
+            n for n in dirnames if n not in _DIR_EXCLUDED_NAMES and (Path(dirpath) / n).resolve() == Path(dirpath) / n
         )
         for name in sorted(filenames):
             if name in _DIR_EXCLUDED_NAMES:
@@ -118,13 +123,11 @@ def snapshot_directory_files(root: Path, *, max_files=_DIR_MAX_FILES, max_bytes=
             total_bytes += len(data)
             if total_bytes > max_bytes:
                 raise ValueError(f"Directory workspace snapshot exceeds {max_bytes // (1024 * 1024)} MiB")
-            rel = path.relative_to(base).as_posix()
-            files[rel] = hashlib.sha256(data).hexdigest()
+            files[path.relative_to(base).as_posix()] = hashlib.sha256(data).hexdigest()
     return files
 
 
 def directory_digest(files: dict[str, str]) -> str:
-    """Deterministic SHA-256 digest of a directory file-hash map."""
     payload = json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
@@ -134,19 +137,20 @@ def is_directory_environment(environment: dict | None) -> bool:
 
 
 def _resource_limits(isolation, worker_timeout=_DEFAULT_WORKER_TIMEOUT):
+    hardened = isolation == "hardened"
     return {
         "wall_time_seconds": {"limit": worker_timeout, "enforcement": "enforced"},
         "ipc_frame_bytes": {"limit": 65536, "enforcement": "enforced"},
         "ipc_messages": {"limit": 256, "enforcement": "enforced"},
         "process_tree": {"limit": "owned_group_or_job", "enforcement": "enforced"},
         "tmpfs_bytes": {
-            "limit": 67108864 if isolation == "hardened" else None,
-            "enforcement": "enforced" if isolation == "hardened" else "unsupported",
+            "limit": 67108864 if hardened else None,
+            "enforcement": "enforced" if hardened else "unsupported",
         },
-        "cpu": {"limit": None, "enforcement": "unsupported"},
-        "memory_bytes": {"limit": None, "enforcement": "unsupported"},
-        "max_processes": {"limit": None, "enforcement": "unsupported"},
-        "disk_bytes": {"limit": None, "enforcement": "unsupported"},
+        **{
+            k: {"limit": None, "enforcement": "unsupported"}
+            for k in ("cpu", "memory_bytes", "max_processes", "disk_bytes")
+        },
     }
 
 
@@ -163,8 +167,7 @@ def _save_environment(session, work_id, environment):
 
 def _verify_checkout(context, environment):
     checkout = _literal(Path(environment["worktree"]))
-    top = run_git(context, checkout, "rev-parse", "--show-toplevel").stdout.strip()
-    if Path(top).resolve() != checkout:
+    if Path(run_git(context, checkout, "rev-parse", "--show-toplevel").stdout.strip()).resolve() != checkout:
         raise ValueError("Managed checkout no longer has its own Git worktree")
     common = run_git(context, checkout, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
     branch, head = checkout_head(context, checkout)
@@ -174,10 +177,14 @@ def _verify_checkout(context, environment):
     expected_current = (
         (updates[-1].get("to") if isinstance(updates[-1], dict) else None) if updates else environment["expected_head"]
     )
-    if not isinstance(expected_current, str) or not _SHA.fullmatch(expected_current) or head != expected_current:
-        raise ValueError("Managed worktree repository, branch or HEAD changed")
-    if expected_current != environment["expected_head"] and not _continues_from(
-        context, checkout, head, environment["expected_head"]
+    if (
+        not isinstance(expected_current, str)
+        or not _SHA.fullmatch(expected_current)
+        or head != expected_current
+        or (
+            expected_current != environment["expected_head"]
+            and not _continues_from(context, checkout, head, environment["expected_head"])
+        )
     ):
         raise ValueError("Managed worktree repository, branch or HEAD changed")
     for name in (".venv", "node_modules"):
@@ -185,52 +192,38 @@ def _verify_checkout(context, environment):
 
 
 def _continues_from(context, checkout, head, expected_head):
-    """True when ``head`` sits on top of the recorded baseline (attribution check).
-
-    Commits that continue linearly from ``expected_head`` on the managed branch
-    belong to this work item's attempts. A rewritten, rewound or unrelated head
-    is not attributable and must be reviewed before any Worker reuses the
-    checkout.
-    """
-    if not _SHA.fullmatch(head) or not _SHA.fullmatch(expected_head):
-        return False
-    return (
-        run_git(context, checkout, "merge-base", "--is-ancestor", expected_head, head, allowed=(0, 1)).returncode == 0
+    return bool(
+        _SHA.fullmatch(head)
+        and _SHA.fullmatch(expected_head)
+        and run_git(context, checkout, "merge-base", "--is-ancestor", expected_head, head, allowed=(0, 1)).returncode
+        == 0
     )
 
 
 def attribute_managed_output(session, item, scope):
-    """Record one settled attempt's committed output as managed-work provenance.
-
-    Called after an attempt settles, while the host still owns the session.
-    Only linear continuations of the recorded baseline are attributable; the
-    manifest keeps the bounded attempt→head history and ``expected_head`` stays
-    the prepared baseline so later candidates and integrations compare against
-    the same recorded identity.
-    """
-    environment = session.task_control.get("orchestration", {}).get("environments", {}).get(item["work_id"])
-    if not environment or environment.get("state") != "prepared" or is_directory_environment(environment):
+    env = session.task_control.get("orchestration", {}).get("environments", {}).get(item["work_id"])
+    if not env or env.get("state") != "prepared" or is_directory_environment(env):
         return None
-    checkout = Path(environment["worktree"])
+    checkout = Path(env["worktree"])
     context = ToolContext(str(Path(session.workspace).resolve()), permissions=scope.permissions, execution=scope)
     branch, head = checkout_head(context, checkout)
-    expected = environment["expected_head"]
-    if branch != environment["branch"] or head == expected or not _SHA.fullmatch(head):
+    expected = env["expected_head"]
+    if branch != env["branch"] or head == expected or not _continues_from(context, checkout, head, expected):
         return None
-    if not _continues_from(context, checkout, head, expected):
-        return None
-    updated = dict(environment)
-    updates = [dict(row) for row in updated.get("head_updates", [])][-7:]
-    updates.append({"attempt_id": item["attempt_id"], "from": expected, "to": head, "at": time.time()})
-    updated["head_updates"] = updates
+    updated = {
+        **env,
+        "head_updates": [
+            *(dict(row) for row in env.get("head_updates", [])[-7:]),
+            {"attempt_id": item["attempt_id"], "from": expected, "to": head, "at": time.time()},
+        ],
+    }
     _save_environment(session, item["work_id"], updated)
     return updated
 
 
 def environment_paths(repo, work_id):
     root = _literal(repo / ".pepsi-code" / "m2" / work_id)
-    checkout = _literal(root / "checkout")
-    support = _literal(root / "runtime")
+    checkout, support = _literal(root / "checkout"), _literal(root / "runtime")
     return root, checkout, {name: str(_literal(support / name)) for name in _ENV_DIRS}
 
 
@@ -281,32 +274,15 @@ def install_dependencies(item, context, repo, checkout, manifest):
     install_cmd = (item.get("specification") or {}).get("install_command")
     if install_cmd is None:
         return False
-    if (
-        not isinstance(install_cmd, list)
-        or not install_cmd
-        or not all(isinstance(part, str) and part for part in install_cmd)
-    ):
+    if not isinstance(install_cmd, list) or not install_cmd or not all(isinstance(p, str) and p for p in install_cmd):
         raise ValueError("Worker install_command must be a non-empty list of strings")
-    paths, port_range = manifest["directories"], manifest["port_range"]
+    paths = manifest["directories"]
     install_env = {
-        name: os.environ[name]
-        for name in ("PATH", "SystemRoot", "WINDIR", "SystemDrive", "PATHEXT", "COMSPEC")
-        if name in os.environ
+        k: os.environ[k]
+        for k in ("PATH", "SystemRoot", "WINDIR", "SystemDrive", "PATHEXT", "COMSPEC")
+        if k in os.environ
     }
-    # Give either checkout strategy a usable home without inheriting the
-    # operator's package-manager configuration.
-    install_env.update(
-        HOME=paths["tmp"],
-        TMP=paths["tmp"],
-        TEMP=paths["tmp"],
-        TMPDIR=paths["tmp"],
-        PIP_CACHE_DIR=str(Path(paths["dependencies"]) / "pip-cache"),
-        npm_config_cache=str(Path(paths["dependencies"]) / "npm-cache"),
-        PYTHONPYCACHEPREFIX=str(Path(paths["build"]) / "python-cache"),
-        PEPSI_WORKER_PORT_START=str(port_range["start"]),
-        PEPSI_WORKER_PORT_END=str(port_range["end"]),
-        PEPSI_TEST_DATA_DIR=str(paths["test-data"]),
-    )
+    install_env.update(HOME=paths["tmp"], **worker_runtime_env(paths, manifest["port_range"]))
     if os.name == "nt":
         install_env["USERPROFILE"] = paths["tmp"]
     with own_dependency_cache(repo):
@@ -325,17 +301,15 @@ def install_dependencies(item, context, repo, checkout, manifest):
 
 @contextmanager
 def journal_preparation(session, item, context, manifest, root, checkout, *, checkout_started=lambda: False):
-    work_id = item["work_id"]
-    directory = is_directory_environment(manifest)
-    isolation = manifest["isolation_requested"]
+    work_id, directory, isolation = item["work_id"], is_directory_environment(manifest), manifest["isolation_requested"]
     manifest.update(state="prepare_pending", steps=[], isolation_effective=None)
     _save_environment(session, work_id, manifest)
     manifest["state"] = "preparing"
     _save_environment(session, work_id, manifest)
-    scope = context.execution
-    call_id = f"m2-prepare:{work_id}"
-    details = {"workspace_kind": "directory"} if directory else {}
-    scope.record("orchestration/environment_preparing", work_id=work_id, **details)
+    scope, call_id = context.execution, f"m2-prepare:{work_id}"
+    scope.record(
+        "orchestration/environment_preparing", work_id=work_id, **({"workspace_kind": "directory"} if directory else {})
+    )
     checkpoint_execution(scope.snapshot())
     scope.record("tool/started", call_id=call_id, tool="m2_prepare_environment", mutating=True)
     context.effect_state = "none"
@@ -345,12 +319,11 @@ def journal_preparation(session, item, context, manifest, root, checkout, *, che
         manifest.update(state="prepared", steps=steps, isolation_effective=isolation)
         _save_environment(session, work_id, manifest)
     except Exception as error:
-        # Directory preparation is a single filesystem operation. Git creates
-        # shared metadata before it creates the support directories.
-        if directory:
-            unknown = context.effect_state != "none"
-        else:
-            unknown = checkout_started() or context.effect_state in {"started", "completed", "unknown"}
+        unknown = (
+            context.effect_state != "none"
+            if directory
+            else checkout_started() or context.effect_state in {"started", "completed", "unknown"}
+        )
         if unknown:
             scope.mark_unknown(call_id, tool="m2_prepare_environment", work_id=work_id)
         scope.record(

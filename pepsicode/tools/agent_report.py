@@ -8,6 +8,7 @@ from pepsicode.agents.trace import REPORT_LIMIT, REPORT_STATES, SUMMARY_LIMIT, A
 from pepsicode.core.task_control import _fallback_lock, edit_control, owner
 from pepsicode.execution.runtime import current_scope
 from pepsicode.tooling import ToolCapability, ToolDefinition, ToolResult
+from pepsicode.tools._schema import obj_schema, prop
 from pepsicode.tools.ask_user import _validate as validate_question
 
 
@@ -29,18 +30,17 @@ def create_agent_report(manager, trace_id, parent_context):
         return status, summary.strip(), question
 
     def result(report):
-        question = next((q for q in control.get("questions", []) if q["id"] == report.question_id), None)
-        waiting = bool(question and question["required"] and question["status"] == "pending")
+        q = next((q for q in control.get("questions", []) if q["id"] == report.question_id), None)
+        waiting = bool(q and q["required"] and q["status"] == "pending")
         return ToolResult(
             True,
-            question["question"] if waiting else "Agent report saved.",
+            q["question"] if waiting else "Agent report saved.",
             awaitUser=waiting,
             details={"trace_id": trace_id, "report_id": report.id, "question_id": report.question_id},
         )
 
     def run(data, context):
-        scope = current_scope()
-        if scope.trace_id != trace_id:
+        if current_scope().trace_id != trace_id:
             return ToolResult(False, "Agent report is bound to a different execution.", status="blocked")
         status, summary, question = data
         call_id = context.tool_use_id or uuid.uuid4().hex
@@ -48,22 +48,21 @@ def create_agent_report(manager, trace_id, parent_context):
             node = manager.get(trace_id)
             if node.ended_at is not None:
                 return ToolResult(False, "Agent execution has ended.", status="blocked")
-            previous = next((item for item in node.reports if item.id == call_id), None)
-            if previous:
-                return result(previous)
+            if prev := next((item for item in node.reports if item.id == call_id), None):
+                return result(prev)
             if len(node.reports) >= REPORT_LIMIT:
                 return ToolResult(False, "Agent report limit reached for this execution.", status="blocked")
             task = control.get("task") or {}
             stale = (task.get("id"), task.get("revision")) != (node.parent_task_id, node.spawn_revision)
-            question_id = f"agent:{trace_id}:{call_id}" if question and not stale else None
-            report = AgentReport(call_id, status, summary, node.spawn_revision, stale, question_id)
+            qid = f"agent:{trace_id}:{call_id}" if question and not stale else None
+            report = AgentReport(call_id, status, summary, node.spawn_revision, stale, qid)
             manager.record_report(trace_id, report)
             try:
                 with edit_control(parent_context, session=session) as parent_control:
-                    if question_id:
+                    if qid:
                         parent_control.setdefault("questions", []).append(
                             {
-                                "id": question_id,
+                                "id": qid,
                                 "task_id": node.parent_task_id,
                                 "revision": node.spawn_revision,
                                 "trace_id": trace_id,
@@ -77,20 +76,20 @@ def create_agent_report(manager, trace_id, parent_context):
                 return ToolResult(False, "Agent report could not be saved.", status="failed")
             return result(report)
 
+    schema = obj_schema(
+        {
+            "status": prop("string", enum=sorted(REPORT_STATES)),
+            "summary": prop("string", maxLength=SUMMARY_LIMIT),
+            "question": prop("string", maxLength=SUMMARY_LIMIT),
+            "required": prop("boolean"),
+        },
+        ["status", "summary"],
+    )
+    schema["additionalProperties"] = False
     return ToolDefinition(
         name="agent_report",
         description="Report a phase change, result, blocker or question for your current assignment.",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "status": {"type": "string", "enum": sorted(REPORT_STATES)},
-                "summary": {"type": "string", "maxLength": SUMMARY_LIMIT},
-                "question": {"type": "string", "maxLength": SUMMARY_LIMIT},
-                "required": {"type": "boolean"},
-            },
-            "required": ["status", "summary"],
-            "additionalProperties": False,
-        },
+        input_schema=schema,
         validator=validate,
         run=run,
         capabilities={ToolCapability.SESSION_METADATA},

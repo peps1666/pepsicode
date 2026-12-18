@@ -10,20 +10,50 @@ from pepsicode.agents.trace import TRACE_VERSION, Activity, TraceNode
 
 PAGE_SIZE = 20
 SUBAGENT_TOOLS = frozenset({"task", "task_dispatch", "task_retry"})
+STEP_LIMIT_MESSAGE = "Reached the maximum tool step limit for this turn."
+STAGE_LABELS = {
+    "queued": "排队中",
+    "stop_requested": "正在停止",
+    "starting": "正在启动",
+    "idle": "等待下一步",
+    "running": "运行中",
+    "completed": "已返回",
+    "waiting_user": "等待你回复",
+    "awaiting_continuation": "等待继续",
+    "waiting_approval": "等待审批",
+    "pending_verification": "结果待核验",
+    "verified": "父任务验收通过",
+    "reported_blocked": "报告受阻",
+    "reported_failed": "报告失败",
+    "reported_dropped": "报告放弃",
+    "stale_result": "旧版本结果",
+    "recovery_pending": "中断待核对",
+    "unknown": "结果未知",
+    "cancelled": "已停止",
+    "timed_out": "超时",
+    "failed": "执行失败",
+    "blocked": "执行受阻",
+    "budget_exhausted": "达到执行限制",
+}
+_ACTIVITY_SUMMARIES = {
+    "model": "Waiting for model",
+    "approval": "Waiting for approval",
+    "retry": "Waiting to retry model request",
+}
 
 
 def extract_trace_id(tool: str, output: str) -> str | None:
     if tool == "task":
-        match = re.search(r"^Trace: ([\w-]{1,64})(?:[ \t]|$)", output, re.MULTILINE)
-        return match[1] if match else None
+        m = re.search(r"^Trace: ([\w-]{1,64})(?:[ \t]|$)", output, re.MULTILINE)
+        return m[1] if m else None
     if tool not in SUBAGENT_TOOLS:
         return None
     try:
         receipt = json.loads(output)
     except ValueError:
         return None
-    trace_id = receipt.get("trace_id") if isinstance(receipt, dict) else None
-    return trace_id if isinstance(trace_id, str) and 0 < len(trace_id) <= 64 else None
+    tid = receipt.get("trace_id") if isinstance(receipt, dict) else None
+    return tid if isinstance(tid, str) and 0 < len(tid) <= 64 else None
 
 
 def is_agent_active(row: dict) -> bool:
@@ -34,34 +64,23 @@ def tool_summary(tool: str, arguments: dict) -> str:
     if tool == "run_command":
         return f"Running {arguments.get('command', 'command')}"[:240]
     path = arguments.get("path") or arguments.get("file_path")
-    if tool == "read_file":
-        return f"Reading {path or 'file'}"[:240]
-    return f"{tool} {path or ''}".strip()[:240]
+    return (f"Reading {path or 'file'}" if tool == "read_file" else f"{tool} {path or ''}".strip())[:240]
 
 
 def observe_activity(manager, trace_id, event, data):
     if event in {"tool/call", "tool/result"}:
-        call_id = data["call_id"]
-        tool = data["tool"]
-        if event == "tool/call":
-            manager.record_tool_call(trace_id)
-            activity = Activity(
-                call_id,
-                "tool",
-                tool_summary(tool, data["input"]),
-                tool=tool,
-                input_preview=json.dumps(data["input"], ensure_ascii=False)[:500],
-            )
-        else:
-            manager.finish_tool(
-                trace_id,
-                call_id,
-                tool,
-                data["status"],
-                data["output"],
-                data["duration_ms"],
-            )
+        call_id, tool = data["call_id"], data["tool"]
+        if event == "tool/result":
+            manager.finish_tool(trace_id, call_id, tool, data["status"], data["output"], data["duration_ms"])
             return
+        manager.record_tool_call(trace_id)
+        activity = Activity(
+            call_id,
+            "tool",
+            tool_summary(tool, data["input"]),
+            tool=tool,
+            input_preview=json.dumps(data["input"], ensure_ascii=False)[:500],
+        )
     elif event.startswith("model/") and "request_id" in data:
         call_id = data["request_id"]
         if usage := data.get("usage"):
@@ -77,14 +96,8 @@ def observe_activity(manager, trace_id, event, data):
             else None
         )
     elif "activity_id" in data:
-        call_id = data["activity_id"]
-        kind = event.split("/", 1)[0]
-        summary = {
-            "model": "Waiting for model",
-            "approval": "Waiting for approval",
-            "retry": "Waiting to retry model request",
-        }[kind]
-        activity = Activity(call_id, kind, summary) if event.endswith("/start") else None
+        call_id, kind = data["activity_id"], event.split("/", 1)[0]
+        activity = Activity(call_id, kind, _ACTIVITY_SUMMARIES[kind]) if event.endswith("/start") else None
     else:
         return
     manager.activity(trace_id, call_id, activity)
@@ -96,7 +109,7 @@ def project(
     matching_task = (node.parent_task_id, node.spawn_revision) == (task.get("id"), task.get("revision"))
     stale = not active_branch or not matching_task
     report = node.reports[-1] if node.reports else None
-    applicable_report = report if report and not report.stale and not stale else None
+    applicable = report if report and not report.stale and not stale else None
     questions = [q for q in questions if q.get("trace_id") == node.trace_id]
     pending = [
         q for q in questions if q["status"] == "pending" and active_branch and q.get("task_id") == task.get("id")
@@ -105,24 +118,19 @@ def project(
     activities = node.activities[-12:]
     criteria = task.get("criteria", []) if not stale else []
     proof = task.get("acceptance") or {}
-    run_id = proof.get("acceptance_run_id")
-    workspace_digest = proof.get("workspace", {}).get("digest")
+    run_id, ws_digest = proof.get("acceptance_run_id"), proof.get("workspace", {}).get("digest")
     current_proof = (
-        not stale
-        and proof.get("valid")
-        and proof.get("task_revision") == node.spawn_revision
-        and run_id
-        and workspace_digest
+        not stale and proof.get("valid") and proof.get("task_revision") == node.spawn_revision and run_id and ws_digest
     )
     passed = {
-        item.get("criterion_id")
-        for item in task.get("evidence", [])
+        i.get("criterion_id")
+        for i in task.get("evidence", [])
         if current_proof
-        and item.get("status") == "satisfied"
-        and item.get("task_revision") == node.spawn_revision
-        and item.get("acceptance_run_id") == run_id
-        and item.get("workspace_digest") == workspace_digest
-    } & {item["id"] for item in criteria}
+        and i.get("status") == "satisfied"
+        and i.get("task_revision") == node.spawn_revision
+        and i.get("acceptance_run_id") == run_id
+        and i.get("workspace_digest") == ws_digest
+    } & {i["id"] for i in criteria}
     verified = task.get("status") == "complete" and current_proof and len(passed) == len(criteria)
     collected = (
         not stale
@@ -130,7 +138,7 @@ def project(
         and proof.get("kind") == "worker_reports"
         and proof.get("valid")
         and proof.get("task_revision") == node.spawn_revision
-        and any(worker["trace_id"] == node.trace_id for worker in proof.get("workers", []))
+        and any(w["trace_id"] == node.trace_id for w in proof.get("workers", []))
     )
     if recovery or node.status == "interrupted":
         stage = "recovery_pending"
@@ -138,14 +146,14 @@ def project(
         stage = "budget_exhausted" if node.end_reason == STEP_LIMIT_MESSAGE else node.status
     elif required:
         stage = "waiting_user"
-    elif any(item.kind == "approval" for item in activities):
+    elif any(i.kind == "approval" for i in activities):
         stage = "waiting_approval"
     elif activities:
         stage = "running"
-    elif applicable_report and applicable_report.status == "ready":
+    elif applicable and applicable.status == "ready":
         stage = "verified" if verified else "completed" if collected else "pending_verification"
-    elif applicable_report and applicable_report.status in {"blocked", "failed", "dropped"}:
-        stage = f"reported_{applicable_report.status}"
+    elif applicable and applicable.status in {"blocked", "failed", "dropped"}:
+        stage = f"reported_{applicable.status}"
     elif node.status == "awaiting_user" and not required:
         stage = "awaiting_continuation" if active_branch else "stale_result"
     elif node.status == "completed" and stale:
@@ -176,20 +184,20 @@ def project(
         "result_summary": node.result_summary if detail else node.result_summary[:600],
         "activities": [
             {
-                "id": item.id,
-                "kind": item.kind,
-                "summary": item.summary,
-                "started_at": item.started_at,
-                "tool": item.tool,
-                **({"input_preview": item.input_preview} if detail else {}),
+                "id": i.id,
+                "kind": i.kind,
+                "summary": i.summary,
+                "started_at": i.started_at,
+                "tool": i.tool,
+                **({"input_preview": i.input_preview} if detail else {}),
             }
-            for item in activities
+            for i in activities
         ],
         "report": {**asdict(report), "summary": report.summary if detail else report.summary[:600]} if report else None,
-        **({"reports": [asdict(item) for item in node.reports]} if detail else {}),
+        **({"reports": [asdict(i) for i in node.reports]} if detail else {}),
         "questions": [
             {
-                **{key: q.get(key) for key in ("id", "required", "status", "answer_input_id")},
+                **{k: q.get(k) for k in ("id", "required", "status", "answer_input_id")},
                 "question": q["question"] if detail else q["question"][:240],
                 "actionable": q in pending,
             }
@@ -198,7 +206,7 @@ def project(
         "input_tokens": node.input_tokens,
         "output_tokens": node.output_tokens,
         "tool_call_count": node.tool_call_count,
-        "recent_tools": [asdict(item) for item in node.recent_tools],
+        "recent_tools": [asdict(i) for i in node.recent_tools],
         "acceptance": {
             "task_status": task.get("status") if matching_task and active_branch else None,
             "passed": len(passed),
@@ -216,23 +224,19 @@ def trace_view(
 
     sequence, nodes = manager.snapshot(include_history=False)
     has_more_history = manager.has_history
-    task = control.get("task") or {}
-    questions = control.get("questions", [])
-    work = (control.get("orchestration") or {}).get("work", [])
+    task, questions = control.get("task") or {}, control.get("questions", [])
     current_work = {
-        row["trace_id"]: row
-        for row in work
-        if (row["task_id"], row["revision"]) == (task.get("id"), task.get("revision"))
+        r["trace_id"]: r
+        for r in (control.get("orchestration") or {}).get("work", [])
+        if (r["task_id"], r["revision"]) == (task.get("id"), task.get("revision"))
     }
     if trace_id:
         node = manager.get(trace_id)
         nodes = [node] if node else []
-    else:
-        if has_more_history and sum(on_branch(node) for node in nodes) <= offset + limit:
-            sequence, nodes = manager.snapshot()
-            has_more_history = False
-    represented = {node.trace_id for node in nodes}
-    queued = set()
+    elif has_more_history and sum(on_branch(n) for n in nodes) <= offset + limit:
+        sequence, nodes = manager.snapshot()
+        has_more_history = False
+    represented, queued = {n.trace_id for n in nodes}, set()
     for reserved_id, item in current_work.items():
         if (
             (trace_id and trace_id != reserved_id)
@@ -260,18 +264,15 @@ def trace_view(
             )
         )
 
-    def live(node):
+    def live(n):
         return (
-            node.ended_at is None
-            and node.status not in {"interrupted", "recovery_pending"}
-            and node.trace_id not in unresolved
+            n.ended_at is None and n.status not in {"interrupted", "recovery_pending"} and n.trace_id not in unresolved
         )
 
     if not trace_id:
-        nodes.sort(key=lambda node: (on_branch(node), live_first and live(node), node.started_at))
-    page = list(reversed(nodes))[offset : offset + limit]
+        nodes.sort(key=lambda n: (on_branch(n), live_first and live(n), n.started_at))
     records = []
-    for node in page:
+    for node in list(reversed(nodes))[offset : offset + limit]:
         row = project(
             node,
             task,
@@ -282,12 +283,12 @@ def trace_view(
         )
         if node.trace_id in queued:
             row.update(started_at=0, elapsed_seconds=0)
-        work_state = current_work.get(node.trace_id, {}).get("state")
-        if work_state == "stop_requested":
+        ws = current_work.get(node.trace_id, {}).get("state")
+        if ws == "stop_requested":
             row["stage"] = "stop_requested"
-        if work_state in {"queued", "starting"}:
+        if ws in {"queued", "starting"}:
             row["can_stop"] = True
-        if work_state == "waiting_user":
+        if ws == "waiting_user":
             row["can_reply_running"] = True
         records.append(row)
     return {
@@ -298,7 +299,7 @@ def trace_view(
         "next_offset": offset + limit if not trace_id and (offset + limit < len(nodes) or has_more_history) else None,
         **(
             {
-                "active_count": sum(on_branch(node) and live(node) for node in nodes),
+                "active_count": sum(on_branch(n) and live(n) for n in nodes),
                 **({"total": len(nodes)} if not has_more_history else {}),
             }
             if live_first and not trace_id
@@ -315,37 +316,10 @@ def session_trace_view(session, **params):
         return trace_view(
             session.agent_traces,
             session.task_control,
-            branch={item["id"] for item in branch_path(session)},
+            branch={i["id"] for i in branch_path(session)},
             unresolved=(session.execution_state or {}).get("unknown_trace_ids", []),
             **params,
         )
-
-
-STEP_LIMIT_MESSAGE = "Reached the maximum tool step limit for this turn."
-STAGE_LABELS = {
-    "queued": "排队中",
-    "stop_requested": "正在停止",
-    "starting": "正在启动",
-    "idle": "等待下一步",
-    "running": "运行中",
-    "completed": "已返回",
-    "waiting_user": "等待你回复",
-    "awaiting_continuation": "等待继续",
-    "waiting_approval": "等待审批",
-    "pending_verification": "结果待核验",
-    "verified": "父任务验收通过",
-    "reported_blocked": "报告受阻",
-    "reported_failed": "报告失败",
-    "reported_dropped": "报告放弃",
-    "stale_result": "旧版本结果",
-    "recovery_pending": "中断待核对",
-    "unknown": "结果未知",
-    "cancelled": "已停止",
-    "timed_out": "超时",
-    "failed": "执行失败",
-    "blocked": "执行受阻",
-    "budget_exhausted": "达到执行限制",
-}
 
 
 def display_text(text: str, limit: int = 240) -> str:
@@ -355,8 +329,9 @@ def display_text(text: str, limit: int = 240) -> str:
 
 def assignment_summary(task: str) -> str:
     for line in task.splitlines():
-        clean = line.strip().lstrip("# ")
-        if clean.startswith(("调查主题", "调查目标", "目标：", "目标:", "负责事项", "任务：", "任务:")):
+        if (clean := line.strip().lstrip("# ")).startswith(
+            ("调查主题", "调查目标", "目标：", "目标:", "负责事项", "任务：", "任务:")
+        ):
             return display_text(clean, 160)
     return display_text(task, 160)
 
@@ -375,13 +350,14 @@ def report_summary(row: dict) -> str:
 def format_trace_view(view: dict) -> str:
     lines = []
     for row in view["records"]:
-        line = (
-            f"{display_text(row['name'])} [{row['trace_id']}] · {stage_label(row)} · {round(row['elapsed_seconds'])}秒"
+        lines.extend(
+            [
+                f"{display_text(row['name'])} [{row['trace_id']}] · {stage_label(row)} · {round(row['elapsed_seconds'])}秒",
+                "负责：" + assignment_summary(row["task"]),
+                *("当前：" + display_text(i["summary"]) for i in row["activities"][-2:]),
+            ]
         )
-        lines.extend([line, "负责：" + assignment_summary(row["task"])])
-        lines.extend("当前：" + display_text(item["summary"]) for item in row["activities"][-2:])
-        summary = report_summary(row)
-        if summary:
+        if summary := report_summary(row):
             lines.append("最近报告：" + summary)
         reason = row["end_reason"]
         if (
@@ -391,9 +367,8 @@ def format_trace_view(view: dict) -> str:
         ):
             lines.append("结束原因：" + display_text(reason))
         lines.extend(f"待回复 [{q['id']}]：{display_text(q['question'])}" for q in row["questions"] if q["actionable"])
-        acceptance = row["acceptance"]
-        if acceptance["total"]:
-            lines.append(f"父任务验收：{acceptance['passed']}/{acceptance['total']}")
+        if row["acceptance"]["total"]:
+            lines.append(f"父任务验收：{row['acceptance']['passed']}/{row['acceptance']['total']}")
         lines.append("")
     if not lines:
         lines.append("当前会话还没有子 Agent 执行记录。")

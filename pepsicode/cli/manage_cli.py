@@ -39,34 +39,27 @@ def _parse_scope(args: list[str]) -> tuple[str, list[str]]:
 def _take_option(args: list[str], name: str) -> str | None:
     if name not in args:
         return None
-    index = args.index(name)
-    if index + 1 >= len(args):
+    i = args.index(name)
+    if i + 1 >= len(args):
         raise RuntimeError(f"Missing value for {name}")
-    value = args[index + 1]
-    del args[index : index + 2]
-    return value
+    val = args[i + 1]
+    del args[i : i + 2]
+    return val
 
 
 def _take_repeat_option(args: list[str], name: str) -> list[str]:
     values: list[str] = []
-    while name in args:
-        index = args.index(name)
-        if index + 1 >= len(args):
-            raise RuntimeError(f"Missing value for {name}")
-        values.append(args[index + 1])
-        del args[index : index + 2]
+    while (val := _take_option(args, name)) is not None:
+        values.append(val)
     return values
 
 
 def _parse_env_pairs(values: list[str]) -> dict[str, str]:
     env: dict[str, str] = {}
     for entry in values:
-        if "=" not in entry:
+        if "=" not in entry or not (key := entry.split("=", 1)[0].strip()):
             raise RuntimeError(f"Invalid --env value: {entry}")
-        key, value = entry.split("=", 1)
-        if not key.strip():
-            raise RuntimeError(f"Invalid --env value: {entry}")
-        env[key.strip()] = value
+        env[key] = entry.split("=", 1)[1]
     return env
 
 
@@ -74,69 +67,57 @@ def _handle_mcp_command(cwd: str, args: list[str]) -> bool:
     if not args:
         _print_usage()
         return True
-    subcommand, *rest_args = args
+    sub, *rest_args = args
     scope, rest = _parse_scope(rest_args)
-    if subcommand == "list":
-        servers = load_scoped_mcp_servers(scope, cwd)
-        if not servers:
+    if sub == "list":
+        if not (servers := load_scoped_mcp_servers(scope, cwd)):
             print(f"No MCP servers configured in {get_mcp_config_path(scope, cwd)}.")
             return True
-        for name, server in servers.items():
-            if server.get("url"):
-                print(f"{name}: url={server['url']} type=http")
+        for name, s in servers.items():
+            if s.get("url"):
+                print(f"{name}: url={s['url']} type=http")
             else:
-                args_summary = " ".join(server.get("args", []))
-                protocol = f" protocol={server['protocol']}" if server.get("protocol") else ""
-                print(f"{name}: {server['command']} {args_summary}{protocol}".strip())
+                proto = f" protocol={s['protocol']}" if s.get("protocol") else ""
+                print(f"{name}: {s['command']} {' '.join(s.get('args', []))}{proto}".strip())
         return True
-    if subcommand == "add":
+    if sub == "add":
         if "--" not in rest:
             raise RuntimeError("Use `--` before the MCP command.")
-        separator_index = rest.index("--")
-        head = rest[:separator_index]
-        command_parts = rest[separator_index + 1 :]
-        if not head or not command_parts:
+        idx = rest.index("--")
+        head, cmd_parts = rest[:idx], rest[idx + 1 :]
+        if not head or not cmd_parts:
             raise RuntimeError("Missing MCP server name or command.")
         name = head.pop(0)
-        url = _take_option(head, "--url")
-        http_protocol = _take_option(head, "--protocol")
-        env = _parse_env_pairs(_take_repeat_option(head, "--env"))
-        headers = _parse_env_pairs(_take_repeat_option(head, "--header"))
+        url, proto = _take_option(head, "--url"), _take_option(head, "--protocol")
+        env, headers = (
+            _parse_env_pairs(_take_repeat_option(head, "--env")),
+            _parse_env_pairs(_take_repeat_option(head, "--header")),
+        )
         if head:
             raise RuntimeError(f"Unknown arguments: {' '.join(head)}")
-        command, *command_args = command_parts
         existing = load_scoped_mcp_servers(scope, cwd)
-        server_config: dict[str, Any] = {
-            "command": command,
-            "args": command_args,
-            "env": env or None,
-            "protocol": http_protocol,
-        }
+        cfg: dict[str, Any] = {"command": cmd_parts[0], "args": cmd_parts[1:], "env": env or None, "protocol": proto}
         if url:
-            server_config["url"] = url
+            cfg["url"] = url
         if headers:
-            server_config["headers"] = headers
-        existing[name] = server_config
+            cfg["headers"] = headers
+        existing[name] = cfg
         save_scoped_mcp_servers(scope, existing, cwd)
         print(f"Added MCP server {name} to {get_mcp_config_path(scope, cwd)}")
         return True
-    if subcommand == "remove":
-        if not rest:
-            raise RuntimeError("Missing MCP server name.")
-        name = rest[0]
-        existing = load_scoped_mcp_servers(scope, cwd)
+    if sub in {"remove", "login", "logout"} and not rest:
+        raise RuntimeError("Missing MCP server name.")
+    if sub == "remove":
+        name, existing = rest[0], load_scoped_mcp_servers(scope, cwd)
         if name not in existing:
             print(f"MCP server {name} not found in {get_mcp_config_path(scope, cwd)}")
-            return True
-        del existing[name]
-        save_scoped_mcp_servers(scope, existing, cwd)
-        print(f"Removed MCP server {name} from {get_mcp_config_path(scope, cwd)}")
+        else:
+            del existing[name]
+            save_scoped_mcp_servers(scope, existing, cwd)
+            print(f"Removed MCP server {name} from {get_mcp_config_path(scope, cwd)}")
         return True
-    if subcommand == "login":
-        if not rest:
-            raise RuntimeError("Missing MCP server name.")
-        name = rest[0]
-        token = _take_option(rest, "--token")
+    if sub == "login":
+        name, token = rest[0], _take_option(rest, "--token")
         if not token:
             raise RuntimeError("Missing --token <bearer-token>.")
         if rest:
@@ -146,17 +127,14 @@ def _handle_mcp_command(cwd: str, args: list[str]) -> bool:
         save_mcp_tokens(tokens)
         print(f"Saved token for MCP server {name}")
         return True
-    if subcommand == "logout":
-        if not rest:
-            raise RuntimeError("Missing MCP server name.")
-        name = rest[0]
-        tokens = read_mcp_tokens()
+    if sub == "logout":
+        name, tokens = rest[0], read_mcp_tokens()
         if name not in tokens:
             print(f"No token found for MCP server {name}")
-            return True
-        del tokens[name]
-        save_mcp_tokens(tokens)
-        print(f"Removed token for MCP server {name}")
+        else:
+            del tokens[name]
+            save_mcp_tokens(tokens)
+            print(f"Removed token for MCP server {name}")
         return True
     _print_usage()
     return True
@@ -166,32 +144,29 @@ def _handle_skills_command(cwd: str, args: list[str]) -> bool:
     if not args:
         _print_usage()
         return True
-    subcommand, *rest_args = args
+    sub, *rest_args = args
     scope, rest = _parse_scope(rest_args)
-    if subcommand == "list":
-        skills = discover_skills(cwd)
-        if not skills:
+    if sub == "list":
+        if not (skills := discover_skills(cwd)):
             print("No skills discovered.")
-            return True
-        for skill in skills:
-            print(f"{skill.name}: {skill.description} ({skill.path})")
+        for s in skills:
+            print(f"{s.name}: {s.description} ({s.path})")
         return True
-    if subcommand == "add":
+    if sub == "add":
         if not rest:
             raise RuntimeError("Missing skill source path.")
-        source_path = rest[0]
-        name = _take_option(rest, "--name")
-        result = install_skill(cwd, source_path, name=name, scope=scope)
-        print(f"Installed skill {result['name']} at {result['targetPath']}")
+        res = install_skill(cwd, rest[0], name=_take_option(rest, "--name"), scope=scope)
+        print(f"Installed skill {res['name']} at {res['targetPath']}")
         return True
-    if subcommand == "remove":
+    if sub == "remove":
         if not rest:
             raise RuntimeError("Missing skill name.")
-        removal = remove_managed_skill(cwd, rest[0], scope=scope)
-        if not removal["removed"]:
-            print(f"Skill {rest[0]} not found at {removal['targetPath']}")
-            return True
-        print(f"Removed skill {rest[0]} from {removal['targetPath']}")
+        rem = remove_managed_skill(cwd, rest[0], scope=scope)
+        print(
+            f"Removed skill {rest[0]} from {rem['targetPath']}"
+            if rem["removed"]
+            else f"Skill {rest[0]} not found at {rem['targetPath']}"
+        )
         return True
     _print_usage()
     return True
@@ -200,17 +175,17 @@ def _handle_skills_command(cwd: str, args: list[str]) -> bool:
 def maybe_handle_management_command(cwd: str, argv: list[str]) -> bool:
     if not argv:
         return False
-    category, *rest = argv
-    if category == "mcp":
+    cat, *rest = argv
+    if cat == "mcp":
         return _handle_mcp_command(cwd, rest)
-    if category == "skills":
+    if cat == "skills":
         return _handle_skills_command(cwd, rest)
-    if category == "service":
+    if cat == "service":
         from pepsicode.service.cli import main as service_main
 
         service_main(rest)
         return True
-    if category in {"help", "--help", "-h"}:
+    if cat in {"help", "--help", "-h"}:
         _print_usage()
         return True
     return False

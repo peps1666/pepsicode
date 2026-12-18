@@ -26,16 +26,12 @@ def model_timeout(default):
 
 def _request_body(request):
     attached = getattr(request, "_pepsi_body", None)
-    if isinstance(attached, dict):
-        return attached
-    return json.loads(request.data)
+    return attached if isinstance(attached, dict) else json.loads(request.data)
 
 
 def _begin(scope, request, body=None):
-    if body is None:
-        body = _request_body(request)
-    request_id = uuid.uuid4().hex
-    url = urlsplit(request.full_url)
+    body = _request_body(request) if body is None else body
+    request_id, url = uuid.uuid4().hex, urlsplit(request.full_url)
     scope.record("model/prepared", request_id=request_id, endpoint=f"{url.scheme}://{url.netloc}{url.path}", body=body)
     return request_id, body
 
@@ -43,22 +39,19 @@ def _begin(scope, request, body=None):
 def recorded_request(function):
     @wraps(function)
     def wrapped(self, request):
-        scope = current_scope()
-        if scope is None:
+        if (scope := current_scope()) is None:
             return function(self, request)
-        self._usage_recorded = False
-        body = _request_body(request)
-        gate = scope.budget.request(scope, body) if scope.budget else nullcontext()
-        with gate:
+        self._usage_recorded, body = False, _request_body(request)
+        with scope.budget.request(scope, body) if scope.budget else nullcontext():
             request_id, body = _begin(scope, request, body)
             try:
                 data, status = function(self, request)
                 from pepsicode.llm.anthropic_adapter import _normalize_usage
 
-                raw_usage = data.get("usage") if isinstance(data, dict) else None
+                raw = data.get("usage") if isinstance(data, dict) else None
                 usage = (
-                    _normalize_usage(raw_usage)
-                    if isinstance(raw_usage, dict) and "input_tokens" in raw_usage and "output_tokens" in raw_usage
+                    _normalize_usage(raw)
+                    if isinstance(raw, dict) and "input_tokens" in raw and "output_tokens" in raw
                     else None
                 )
                 if usage is None and status in _REJECTED:
@@ -80,21 +73,15 @@ def recorded_request(function):
 def recorded_stream(function):
     @wraps(function)
     def wrapped(self, request):
-        scope = current_scope()
-        if scope is None:
+        if (scope := current_scope()) is None:
             yield from function(self, request)
             return
-        self._usage_recorded = False
-        body = _request_body(request)
-        gate = scope.budget.request(scope, body) if scope.budget else nullcontext()
-        with gate:
+        self._usage_recorded, body = False, _request_body(request)
+        with scope.budget.request(scope, body) if scope.budget else nullcontext():
             request_id, body = _begin(scope, request, body)
-            succeeded = False
-            failure = None
+            succeeded, failure = False, None
             try:
                 for token in function(self, request):
-                    # Consumers close at the terminal token rather than
-                    # resuming the generator once more to observe StopIteration.
                     if token.type == "done":
                         succeeded = token.stop_reason != "stream_incomplete"
                     yield token

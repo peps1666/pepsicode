@@ -24,16 +24,9 @@ def build_unified_diff(file_path: str, before: str, after: str) -> str:
     if before == after:
         return f"(no changes for {file_path})"
     diff = difflib.unified_diff(
-        before.splitlines(),
-        after.splitlines(),
-        fromfile=f"a/{file_path}",
-        tofile=f"b/{file_path}",
-        lineterm="",
-        n=3,
+        before.splitlines(), after.splitlines(), fromfile=f"a/{file_path}", tofile=f"b/{file_path}", lineterm="", n=3
     )
-    # Strip redundant separator lines (e.g. "=" lines) for compact display
-    lines = [line for line in diff if not (line.startswith("=") and set(line.strip()) == {"="})]
-    return "\n".join(lines)
+    return "\n".join(line for line in diff if not (line.startswith("=") and set(line.strip()) == {"="}))
 
 
 class StaleFileError(ValueError):
@@ -65,16 +58,12 @@ class FileSystemService:
 
     def _task(self, context):
         scope = getattr(context, "execution", None) or current_scope()
-        # Main-turn observations survive into the next turn of this session.
-        # Children own independent views so a child's write cannot silently
-        # bless an overwrite based on its parent's older model context.
         if scope and scope.parent_task_id is not None:
             return scope
         return context.permissions or (scope if scope and (scope.budget or scope.journal) else None)
 
     def context(self, path=None):
-        context = current_tool_context()
-        if context is not None:
+        if (context := current_tool_context()) is not None:
             return context
         scope = current_scope()
         return ToolContext(
@@ -84,37 +73,39 @@ class FileSystemService:
         )
 
     def read_text(self, path, *, context=None, encoding="utf-8"):
-        snapshot = self.snapshot(context or self.context(path), path)
-        if snapshot.content is None:
-            raise FileNotFoundError(str(path))
-        return snapshot.content.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
+        return self.read_bytes(path, context=context).decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
 
     def read_bytes(self, path, *, context=None):
-        snapshot = self.snapshot(context or self.context(path), path)
-        if snapshot.content is None:
+        snap = self.snapshot(context or self.context(path), path)
+        if snap.content is None:
             raise FileNotFoundError(str(path))
-        return snapshot.content
+        return snap.content
 
     def checked_path(self, path, intent="read", *, context=None):
         return self._path(context or self.context(path), path, intent)
+
+    def _approve_path_op(self, context, path, target, description: str, label: str):
+        mode = getattr(context.permissions, "mode", None)
+        if context.permissions:
+            outcome = context.permissions.check_edit(str(target), description)
+            if not outcome.is_allowed:
+                raise PermissionError(outcome.denial_message(scope=str(target)))
+        if getattr(context.permissions, "mode", None) != mode:
+            raise PermissionError(f"Permissions changed during {label} approval")
+        if self._path(context, path, "write") != target:
+            raise StaleFileError(f"{label.capitalize()} target changed during approval")
+        scope = getattr(context, "execution", None) or current_scope()
+        if scope:
+            run_policy_checkpoint(scope, kind="path", path=str(target))
+        return scope
 
     def mkdir(self, path):
         context = self.context(path)
         target = self._path(context, path, "write")
         if target.is_dir():
             return
-        mode = getattr(context.permissions, "mode", None)
-        if context.permissions:
-            outcome = context.permissions.check_edit(str(target), "Create directory")
-            if not outcome.is_allowed:
-                raise PermissionError(outcome.denial_message(scope=str(target)))
-        if getattr(context.permissions, "mode", None) != mode:
-            raise PermissionError("Permissions changed during directory approval")
-        if self._path(context, path, "write") != target:
-            raise StaleFileError("Directory target changed during approval")
-        scope = getattr(context, "execution", None) or current_scope()
+        scope = self._approve_path_op(context, path, target, "Create directory", "directory")
         if scope:
-            run_policy_checkpoint(scope, kind="path", path=str(target))
             scope.record("directory/prepared", path=str(target))
         target.mkdir(parents=True, exist_ok=True)
         context.effect_state = "committed"
@@ -122,30 +113,19 @@ class FileSystemService:
             scope.record("directory/committed", path=str(target))
 
     def copy(self, source, destination):
-        content = self.read_bytes(source)
-        return self.write(self.context(destination), destination, content)
+        return self.write(self.context(destination), destination, self.read_bytes(source))
 
     def symlink(self, source, destination):
         context = self.context(destination)
-        source = self._path(context, source, "read")
+        src = self._path(context, source, "read")
         target = self._path(context, destination, "write")
-        mode = getattr(context.permissions, "mode", None)
-        if context.permissions:
-            outcome = context.permissions.check_edit(str(target), f"Create symlink to {source}")
-            if not outcome.is_allowed:
-                raise PermissionError(outcome.denial_message(scope=str(target)))
-        if getattr(context.permissions, "mode", None) != mode:
-            raise PermissionError("Permissions changed during symlink approval")
-        if self._path(context, destination, "write") != target:
-            raise StaleFileError("Symlink target changed during approval")
-        scope = getattr(context, "execution", None) or current_scope()
+        scope = self._approve_path_op(context, destination, target, f"Create symlink to {src}", "symlink")
         if scope:
-            run_policy_checkpoint(scope, kind="path", path=str(target))
-            scope.record("symlink/prepared", source=str(source), path=str(target))
-        os.symlink(str(source), str(target), target_is_directory=source.is_dir())
+            scope.record("symlink/prepared", source=str(src), path=str(target))
+        os.symlink(str(src), str(target), target_is_directory=src.is_dir())
         context.effect_state = "committed"
         if scope:
-            scope.record("symlink/committed", source=str(source), path=str(target))
+            scope.record("symlink/committed", source=str(src), path=str(target))
 
     def _path(self, context, path, intent):
         raise_if_cancelled()
@@ -182,8 +162,7 @@ class FileSystemService:
                 content = stream.read(max_bytes + 1)
             if len(content) > max_bytes:
                 raise OSError(f"File exceeds the read limit: {target}")
-        need_version = compute_version or observe or for_edit
-        result = FileSnapshot(target, content, version(content) if need_version else "")
+        result = FileSnapshot(target, content, version(content) if (compute_version or observe or for_edit) else "")
         owner = self._task(context)
         if owner is not None and (observe or for_edit):
             with self._lock:
@@ -209,11 +188,9 @@ class FileSystemService:
         with self._lock:
             lock = self._targets.setdefault(str(target), threading.RLock())
         with self._local_lock(lock, context):
-            # The same physical target maps to the same OS lock across chats
-            # and processes. Locks never live alongside model-controlled files.
             root = Path(tempfile.gettempdir()) / "pepsicode-file-locks"
             root.mkdir(parents=True, exist_ok=True)
-            path = root / (hashlib.sha256(os.path.normcase(str(target)).encode()).hexdigest() + ".lock")
+            path = root / f"{hashlib.sha256(os.path.normcase(str(target)).encode()).hexdigest()}.lock"
             with path.open("a+b") as stream:
                 stream.seek(0, os.SEEK_END)
                 if not stream.tell():
@@ -261,16 +238,13 @@ class FileSystemService:
             raise StaleFileError(f"File changed since it was read: {target}; read it again before editing")
         if original == content:
             return target
-
-        old_text: str | None = None
-        new_text: str | None = None
+        old_text = new_text = None
         try:
             old_text = original.decode("utf-8") if original is not None else None
             new_text = content.decode("utf-8")
             preview = build_unified_diff(str(target), old_text or "", new_text)
         except UnicodeDecodeError:
-            old_text = None
-            new_text = None
+            old_text = new_text = None
             preview = (
                 f"Replace binary content: {len(original or b'')} -> {len(content)} bytes; SHA256 {version(content)}"
             )
@@ -285,8 +259,7 @@ class FileSystemService:
             fresh = self._path(context, path, "write")
             if fresh != target:
                 raise StaleFileError("Resolved file target changed during approval")
-            current = fresh.read_bytes() if fresh.exists() else None
-            if version(current) != expected:
+            if version(fresh.read_bytes() if fresh.exists() else None) != expected:
                 raise StaleFileError(f"File changed during approval: {fresh}")
             scope = getattr(context, "execution", None) or current_scope()
             if scope:
@@ -296,8 +269,8 @@ class FileSystemService:
             temporary = None
             try:
                 fresh.parent.mkdir(parents=True, exist_ok=True)
-                descriptor, temporary = tempfile.mkstemp(prefix=".pepsi-edit-", dir=fresh.parent)
-                with os.fdopen(descriptor, "wb") as stream:
+                fd, temporary = tempfile.mkstemp(prefix=".pepsi-edit-", dir=fresh.parent)
+                with os.fdopen(fd, "wb") as stream:
                     stream.write(content)
                     stream.flush()
                     os.fsync(stream.fileno())
@@ -329,29 +302,25 @@ class FileSystemService:
 
     def delete(self, context, path):
         def resolve():
-            target = self._path(context, path, "write")
-            if not target.is_relative_to(Path(context.cwd).resolve()):
+            t = self._path(context, path, "write")
+            if not t.is_relative_to(Path(context.cwd).resolve()):
                 raise PermissionError(f"Path escapes workspace: {path}")
             if getattr(context.permissions, "is_plan_mode", False):
                 raise PermissionError("Plan mode does not allow deleting files")
-            if (Path(context.cwd) / path).is_symlink() or not target.is_file():
+            if (Path(context.cwd) / path).is_symlink() or not t.is_file():
                 raise ValueError(f"Expected an existing regular file: {path}")
-            return target
+            return t
 
         target = resolve()
         original = self.snapshot(context, target, intent="write", for_edit=True)
-        old_text: str | None = None
-        new_text: str | None = None
+        old_text = new_text = None
         try:
-            old_text = original.text
-            new_text = ""
+            old_text, new_text = original.text, ""
             preview = f"Delete file\n{build_unified_diff(str(target), old_text, '')}"
         except UnicodeDecodeError:
-            old_text = None
-            new_text = None
+            old_text = new_text = None
             preview = f"Delete binary file: {len(original.content)} bytes; SHA256 {original.version}"
-        permissions = context.permissions
-        mode = getattr(permissions, "mode", None)
+        permissions, mode = context.permissions, getattr(context.permissions, "mode", None)
         if permissions:
             outcome = permissions.check_edit(str(target), preview, old_text=old_text, new_text=new_text)
             if not outcome.is_allowed:
@@ -368,46 +337,43 @@ class FileSystemService:
                 scope.record("file/prepared", path=str(target), before=original.version, after="missing")
             target.unlink()
             context.effect_state = "committed"
-            owner = self._task(context)
-            if owner is not None:
+            if (owner := self._task(context)) is not None:
                 with self._lock:
                     self._observed.setdefault(owner, {})[str(target)] = "missing"
             if scope:
                 scope.record("file/committed", path=str(target), version="missing")
 
     def prepare_worker_directory(self, context, work_id, baseline, runtime_dirs):
-        """Approve and initialize a new managed checkout as a single filesystem operation."""
         from pepsicode.approval import ApprovalKind
 
-        if len(work_id) != 32 or any(char not in "0123456789abcdef" for char in work_id):
+        if len(work_id) != 32 or any(c not in "0123456789abcdef" for c in work_id):
             raise ValueError("Invalid managed work ID")
         repo = Path(context.cwd).resolve()
         root = repo / ".pepsi-code" / "m2" / work_id
-        checkout = root / "checkout"
+        checkout, runtime = root / "checkout", root / "runtime"
         files = {checkout / rel: (repo / rel, digest) for rel, digest in baseline.items()}
-        runtime = root / "runtime"
-        directories = {root, checkout, runtime, *(runtime / name for name in runtime_dirs)}
+        dirs = {root, checkout, runtime, *(runtime / n for n in runtime_dirs)}
         for dest in files:
-            directories.update(parent for parent in dest.parents if parent.is_relative_to(checkout))
-        directories = sorted(directories, key=lambda path: (len(path.parts), path))
+            dirs.update(p for p in dest.parents if p.is_relative_to(checkout))
+        directories = sorted(dirs, key=lambda p: (len(p.parts), p))
         scope = context.execution or current_scope()
 
         def check_targets():
-            for path in (*directories, *files):
-                if not path.is_relative_to(root) or self._path(context, path, "write") != path:
-                    raise PermissionError(f"Managed environment path redirects elsewhere: {path}")
+            for p in (*directories, *files):
+                if not p.is_relative_to(root) or self._path(context, p, "write") != p:
+                    raise PermissionError(f"Managed environment path redirects elsewhere: {p}")
                 if context.permissions and context.permissions.mode != "full_access":
-                    denied = context.permissions.store.lookup(ApprovalKind.EDIT, str(path))
-                    if denied is not None and denied.is_denied:
-                        raise PermissionError(denied.denial_message(scope=str(path)))
+                    if (
+                        denied := context.permissions.store.lookup(ApprovalKind.EDIT, str(p))
+                    ) is not None and denied.is_denied:
+                        raise PermissionError(denied.denial_message(scope=str(p)))
                 if scope:
-                    run_policy_checkpoint(scope, kind="path", path=str(path))
+                    run_policy_checkpoint(scope, kind="path", path=str(p))
             if root.exists():
                 raise FileExistsError(f"Managed environment already exists: {root}")
 
         check_targets()
-        permissions = context.permissions
-        mode = getattr(permissions, "mode", None)
+        permissions, mode = context.permissions, getattr(context.permissions, "mode", None)
         if permissions:
             outcome = permissions.check_edit(
                 str(root), f"Prepare isolated Worker checkout with {len(files)} baseline files and runtime directories"
@@ -419,12 +385,12 @@ class FileSystemService:
                 raise PermissionError("Permissions changed during Worker directory approval")
             check_targets()
             contents = {}
-            for dest, (source, digest) in files.items():
-                if not source.is_relative_to(repo) or self._path(context, source, "read") != source:
-                    raise PermissionError(f"Worker baseline path redirects elsewhere: {source}")
-                data = source.read_bytes()
+            for dest, (src, digest) in files.items():
+                if not src.is_relative_to(repo) or self._path(context, src, "read") != src:
+                    raise PermissionError(f"Worker baseline path redirects elsewhere: {src}")
+                data = src.read_bytes()
                 if version(data) != digest:
-                    raise StaleFileError(f"Worker baseline changed during approval: {source}")
+                    raise StaleFileError(f"Worker baseline changed during approval: {src}")
                 contents[dest] = data
             if self._path(context, root, "write") != root:
                 raise StaleFileError(f"Managed environment target changed during preparation: {root}")
@@ -433,20 +399,19 @@ class FileSystemService:
                 scope.record("directory/prepared", path=str(root), baseline_files=len(files))
             root.mkdir(parents=True)
             context.effect_state = "started"
-            for path in directories:
-                if path != root:
-                    if self._path(context, path, "write") != path:
-                        raise StaleFileError(f"Managed directory target changed during preparation: {path}")
-                    path.mkdir()
-            for path, data in contents.items():
-                if self._path(context, path, "write") != path:
-                    raise StaleFileError(f"Managed file target changed during preparation: {path}")
-                with path.open("xb") as stream:
+            for p in directories:
+                if p != root:
+                    if self._path(context, p, "write") != p:
+                        raise StaleFileError(f"Managed directory target changed during preparation: {p}")
+                    p.mkdir()
+            for p, data in contents.items():
+                if self._path(context, p, "write") != p:
+                    raise StaleFileError(f"Managed file target changed during preparation: {p}")
+                with p.open("xb") as stream:
                     stream.write(data)
             context.effect_state = "committed"
             if scope:
                 scope.record("directory/committed", path=str(root), baseline_files=len(files))
 
 
-# One explicit process-owned service coordinates callers in different sessions.
 FILES = FileSystemService()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import time
 import urllib.error
@@ -10,191 +11,101 @@ from pepsicode.cancellation import cancellable_response
 from pepsicode.execution.external import urlopen
 from pepsicode.tooling import ToolDefinition, ToolResult
 from pepsicode.tools._output import truncate_output
+from pepsicode.tools._schema import enum_opt, int_range, obj_schema, prop, req_str
 
-# ---------------------------------------------------------------------------
-# API Tester Helpers
-# ---------------------------------------------------------------------------
-
-
-def _format_headers(headers: dict[str, str]) -> str:
-    """Format headers for display."""
-    if not headers:
-        return ""
-    return "\n".join(f"  {k}: {v}" for k, v in headers.items())
+_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 
 
-def _format_body(body: Any, content_type: str = "") -> str:
-    """Format request/response body for display."""
+def _format_body(body: Any) -> str:
     if body is None:
         return ""
-
     if isinstance(body, (dict, list)):
         return json.dumps(body, indent=2, ensure_ascii=False)
-
     if isinstance(body, str):
-        # Try to parse as JSON
         try:
-            parsed = json.loads(body)
-            return json.dumps(parsed, indent=2, ensure_ascii=False)
+            return json.dumps(json.loads(body), indent=2, ensure_ascii=False)
         except (json.JSONDecodeError, TypeError):
             return body[:1000]
-
     return str(body)[:1000]
 
 
 def _build_request(method: str, url: str, headers: dict, body: Any, auth: dict | None = None) -> urllib.request.Request:
-    """Build HTTP request with all options."""
-    # Prepare body
+    data = None
     if body is not None:
         if isinstance(body, (dict, list)):
             data = json.dumps(body).encode("utf-8")
-            if "Content-Type" not in headers:
-                headers["Content-Type"] = "application/json"
-        elif isinstance(body, str):
-            data = body.encode("utf-8")
+            headers.setdefault("Content-Type", "application/json")
         else:
-            data = body
-    else:
-        data = None
-
-    # Add authentication
+            data = body.encode("utf-8") if isinstance(body, str) else body
     if auth:
         auth_type = auth.get("type", "bearer")
         if auth_type == "bearer":
             headers["Authorization"] = f"Bearer {auth.get('token', '')}"
         elif auth_type == "basic":
-            import base64
-
-            credentials = f"{auth.get('username', '')}:{auth.get('password', '')}"
-            encoded = base64.b64encode(credentials.encode()).decode()
-            headers["Authorization"] = f"Basic {encoded}"
+            creds = f"{auth.get('username', '')}:{auth.get('password', '')}"
+            headers["Authorization"] = f"Basic {base64.b64encode(creds.encode()).decode()}"
         elif auth_type == "api_key":
-            key_name = auth.get("key_name", "X-API-Key")
-            headers[key_name] = auth.get("key", "")
-
-    # Build request
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-
-    return req
+            headers[auth.get("key_name", "X-API-Key")] = auth.get("key", "")
+    return urllib.request.Request(url, data=data, headers=headers, method=method)
 
 
 def _validate_response(response_text: str, expected_schema: dict | None = None) -> dict[str, Any]:
-    """Validate response against expected schema."""
-    validation_result: dict[str, Any] = {"valid": True, "errors": []}
-
-    # Check if response is valid JSON
+    result: dict[str, Any] = {"valid": True, "errors": []}
     try:
         parsed = json.loads(response_text)
-        validation_result["is_json"] = True
-        validation_result["parsed"] = parsed
     except (json.JSONDecodeError, TypeError):
-        validation_result["is_json"] = False
-        validation_result["errors"].append("Response is not valid JSON")
-        return validation_result
-
-    # Validate against schema if provided
-    if expected_schema:
-        for key, expected_type in expected_schema.items():
-            if key not in parsed:
-                validation_result["errors"].append(f"Missing required field: {key}")
-                validation_result["valid"] = False
-            else:
-                actual_type = type(parsed[key]).__name__
-                if actual_type != expected_type:
-                    validation_result["errors"].append(f"Field '{key}': expected {expected_type}, got {actual_type}")
-                    validation_result["valid"] = False
-
-    return validation_result
-
-
-# ---------------------------------------------------------------------------
-# Tool Implementation
-# ---------------------------------------------------------------------------
+        return {**result, "is_json": False, "errors": ["Response is not valid JSON"]}
+    result.update(is_json=True, parsed=parsed)
+    for key, expected_type in (expected_schema or {}).items():
+        if key not in parsed:
+            result["errors"].append(f"Missing required field: {key}")
+            result["valid"] = False
+        elif (actual := type(parsed[key]).__name__) != expected_type:
+            result["errors"].append(f"Field '{key}': expected {expected_type}, got {actual}")
+            result["valid"] = False
+    return result
 
 
 def _validate(input_data: dict) -> dict:
-    method = input_data.get("method", "GET").upper()
-    if method not in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"):
-        raise ValueError("method must be one of: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
-
-    url = input_data.get("url")
-    if not isinstance(url, str) or not url:
-        raise ValueError("url is required")
-
+    method = enum_opt(input_data, "method", _METHODS, "GET", upper=True)
+    url = req_str(input_data, "url")
     headers = input_data.get("headers", {})
     if not isinstance(headers, dict):
         raise ValueError("headers must be a dictionary")
-
-    body = input_data.get("body")
     auth = input_data.get("auth")
     if auth and not isinstance(auth, dict):
         raise ValueError("auth must be a dictionary")
-
-    expected_status = int(input_data.get("expected_status", 200))
-    expected_schema = input_data.get("expected_schema")
-    timeout = int(input_data.get("timeout", 30))
-    if timeout < 1 or timeout > 120:
-        raise ValueError("timeout must be between 1 and 120 seconds")
-
     return {
         "method": method,
         "url": url,
         "headers": headers,
-        "body": body,
+        "body": input_data.get("body"),
         "auth": auth,
-        "expected_status": expected_status,
-        "expected_schema": expected_schema,
-        "timeout": timeout,
+        "expected_status": int(input_data.get("expected_status", 200)),
+        "expected_schema": input_data.get("expected_schema"),
+        "timeout": int_range(input_data, "timeout", 1, 120, 30, suffix=" seconds"),
     }
 
 
 def _run(input_data: dict, context) -> ToolResult:
-    """Test API endpoint."""
-    method = input_data["method"]
-    url = input_data["url"]
-    headers = input_data["headers"]
-    body = input_data["body"]
-    auth = input_data["auth"]
-    expected_status = input_data["expected_status"]
-    expected_schema = input_data.get("expected_schema")
-    timeout = input_data["timeout"]
-
-    lines = [
-        "🔌 API Tester",
-        "=" * 60,
-        "",
-        "Request:",
-        f"  Method: {method}",
-        f"  URL: {url}",
-    ]
-
+    method, url, headers = input_data["method"], input_data["url"], input_data["headers"]
+    body, auth, expected_status = input_data["body"], input_data["auth"], input_data["expected_status"]
+    expected_schema, timeout = input_data.get("expected_schema"), input_data["timeout"]
+    lines = ["🔌 API Tester", "=" * 60, "", "Request:", f"  Method: {method}", f"  URL: {url}"]
     if headers:
-        lines.append("  Headers:")
-        lines.append(_format_headers(headers))
-
+        lines.extend(["  Headers:", "\n".join(f"  {k}: {v}" for k, v in headers.items())])
     if auth:
         lines.append(f"  Auth: {auth.get('type', 'unknown')}")
-
     if body:
-        lines.append("  Body:")
-        lines.append(_format_body(body))
-
-    lines.append("")
-    lines.append("-" * 60)
-    lines.append("")
-
-    # Build and send request
+        lines.extend(["  Body:", _format_body(body)])
+    lines.extend(["", "-" * 60, ""])
     start_time = time.time()
-
     try:
         req = _build_request(method, url, headers.copy(), body, auth)
-
         with cancellable_response(urlopen(req, context=context, timeout=timeout)) as response:
-            status_code = response.status
-            response_headers = dict(response.headers)
+            status_code, response_headers = response.status, dict(response.headers)
             response_body = response.read().decode("utf-8", errors="replace")
             context.effect_state = "completed"
-
     except urllib.error.HTTPError as e:
         status_code = e.code
         response_headers = dict(e.headers) if hasattr(e, "headers") else {}
@@ -203,65 +114,38 @@ def _run(input_data: dict, context) -> ToolResult:
         except Exception:
             response_body = str(e.reason)
     except urllib.error.URLError as e:
-        return ToolResult(
-            ok=False,
-            output="\n".join(lines) + f"鉂?Request failed: {e.reason}\n\nURL: {url}",
-        )
+        return ToolResult(ok=False, output="\n".join(lines) + f"鉂?Request failed: {e.reason}\n\nURL: {url}")
     except Exception as e:
-        return ToolResult(
-            ok=False,
-            output="\n".join(lines) + f"鉂?Error: {e}\n\nURL: {url}",
-        )
-
-    elapsed_ms = int((time.time() - start_time) * 1000)
-
-    # Format response
-    lines.append("Response:")
-    lines.append(
-        f"  Status: {status_code} {'OK' if status_code == expected_status else 'X (expected ' + str(expected_status) + ')'}"
+        return ToolResult(ok=False, output="\n".join(lines) + f"鉂?Error: {e}\n\nURL: {url}")
+    status_label = "OK" if status_code == expected_status else f"X (expected {expected_status})"
+    lines.extend(
+        [
+            "Response:",
+            f"  Status: {status_code} {status_label}",
+            f"  Time: {int((time.time() - start_time) * 1000)}ms",
+            "",
+        ]
     )
-    lines.append(f"  Time: {elapsed_ms}ms")
-    lines.append("")
-
     if response_headers:
-        content_type = response_headers.get("Content-Type", "")
-        content_length = response_headers.get("Content-Length", "")
         lines.append("  Headers:")
-        if content_type:
-            lines.append(f"    Content-Type: {content_type}")
-        if content_length:
-            lines.append(f"    Content-Length: {content_length}")
-
-    # Parse and validate response body
+        for key in ("Content-Type", "Content-Length"):
+            if val := response_headers.get(key, ""):
+                lines.append(f"    {key}: {val}")
+    validation: dict[str, Any] = {}
     if response_body:
         validation = _validate_response(response_body, expected_schema)
-
         if validation.get("is_json"):
-            lines.append("")
-            lines.append("  Response Body (JSON):")
-            lines.append(_format_body(validation.get("parsed", response_body)))
-
+            lines.extend(["", "  Response Body (JSON):", _format_body(validation.get("parsed", response_body))])
             if expected_schema:
                 lines.append("")
                 if validation["valid"]:
                     lines.append("  ✓ Schema validation passed")
                 else:
-                    lines.append("  ✗ Schema validation failed:")
-                    for error in validation["errors"]:
-                        lines.append(f"    - {error}")
+                    lines.extend(["  ✗ Schema validation failed:", *(f"    - {err}" for err in validation["errors"])])
         else:
-            lines.append("")
-            lines.append("  Response Body:")
-            lines.append(truncate_output(response_body, 2000, "\n\n  ... (truncated)"))
-
-    # Final verdict
-    lines.append("")
-    lines.append("-" * 60)
-    lines.append("")
-
-    status_ok = status_code == expected_status
-    schema_ok = not expected_schema or validation.get("valid", True)
-
+            lines.extend(["", "  Response Body:", truncate_output(response_body, 2000, "\n\n  ... (truncated)")])
+    lines.extend(["", "-" * 60, ""])
+    status_ok, schema_ok = status_code == expected_status, not expected_schema or validation.get("valid", True)
     if status_ok and schema_ok:
         lines.append("✓ API test passed!")
     else:
@@ -270,45 +154,29 @@ def _run(input_data: dict, context) -> ToolResult:
             lines.append(f"  - Expected status {expected_status}, got {status_code}")
         if not schema_ok:
             lines.append("  - Schema validation failed")
-
-    return ToolResult(
-        ok=status_ok and schema_ok,
-        output="\n".join(lines),
-    )
+    return ToolResult(ok=status_ok and schema_ok, output="\n".join(lines))
 
 
 api_tester_tool = ToolDefinition(
     name="api_tester",
     description="Test HTTP API endpoints with full request/response inspection. Supports all HTTP methods, authentication, body validation, and schema checking.",
-    input_schema={
-        "type": "object",
-        "properties": {
-            "method": {
-                "type": "string",
-                "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
-                "description": "HTTP method (default: GET)",
-            },
-            "url": {"type": "string", "description": "API endpoint URL"},
-            "headers": {"type": "object", "description": "Request headers"},
-            "body": {"description": "Request body (dict, list, or string)"},
-            "auth": {
-                "type": "object",
-                "description": "Authentication config: {type: 'bearer'|'basic'|'api_key', ...}",
-                "properties": {
-                    "type": {"type": "string"},
-                    "token": {"type": "string"},
-                    "username": {"type": "string"},
-                    "password": {"type": "string"},
-                    "key": {"type": "string"},
-                    "key_name": {"type": "string"},
-                },
-            },
-            "expected_status": {"type": "number", "description": "Expected HTTP status code (default: 200)"},
-            "expected_schema": {"type": "object", "description": "Expected response schema as {field: type} map"},
-            "timeout": {"type": "number", "description": "Request timeout in seconds (default: 30)"},
+    input_schema=obj_schema(
+        {
+            "method": prop("string", "HTTP method (default: GET)", enum=list(_METHODS)),
+            "url": prop("string", "API endpoint URL"),
+            "headers": prop("object", "Request headers"),
+            "body": prop(desc="Request body (dict, list, or string)"),
+            "auth": prop(
+                "object",
+                "Authentication config: {type: 'bearer'|'basic'|'api_key', ...}",
+                properties={k: prop("string") for k in ("type", "token", "username", "password", "key", "key_name")},
+            ),
+            "expected_status": prop("number", "Expected HTTP status code (default: 200)"),
+            "expected_schema": prop("object", "Expected response schema as {field: type} map"),
+            "timeout": prop("number", "Request timeout in seconds (default: 30)"),
         },
-        "required": ["url"],
-    },
+        ["url"],
+    ),
     validator=_validate,
     run=_run,
 )

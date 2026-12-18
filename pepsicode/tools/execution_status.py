@@ -8,6 +8,7 @@ import uuid
 from pepsicode.execution.filesystem import FILES
 from pepsicode.execution.runtime import current_scope
 from pepsicode.tooling import ToolContext, ToolDefinition, ToolResult
+from pepsicode.tools._schema import obj_schema, prop
 
 
 def _observe(context, path):
@@ -23,13 +24,13 @@ def _observe(context, path):
             "exists": True,
             "content": json.dumps(entries, ensure_ascii=False)[:8000],
         }
-    file = FILES.snapshot(context, path, observe=False)
+    f = FILES.snapshot(context, path, observe=False)
     return {
         "kind": "file",
-        "path": str(file.path),
-        "version": file.version,
-        "exists": file.content is not None,
-        "content": (file.content or b"").decode("utf-8", errors="replace")[:8000],
+        "path": str(f.path),
+        "version": f.version,
+        "exists": f.content is not None,
+        "content": (f.content or b"").decode("utf-8", errors="replace")[:8000],
     }
 
 
@@ -45,7 +46,7 @@ def _validate(value):
         if isinstance(value.get("revision"), bool) or not isinstance(value.get("revision"), int):
             raise ValueError("reconcile requires the current recovery revision")
         ids = value.get("observation_ids")
-        if not isinstance(ids, list) or not ids or not all(isinstance(item, str) for item in ids):
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
             raise ValueError("reconcile requires recorded observation_ids")
         if value.get("outcome") not in {"occurred", "not_occurred", "unknown"}:
             raise ValueError("outcome must be occurred, not_occurred, or unknown")
@@ -62,22 +63,18 @@ def _run(value, context: ToolContext):
     if action == "observe":
         observed = _observe(context, value["path"])
         content = observed.pop("content")
-        observation = {
-            "id": uuid.uuid4().hex,
-            **observed,
-            "recovery_revision": scope.recovery_version[0],
-        }
-        scope.record("recovery/observed", observation=observation)
-        scope.observations[observation["id"]] = observation
-        return ToolResult(True, json.dumps({**observation, "content": content}, ensure_ascii=False))
+        obs = {"id": uuid.uuid4().hex, **observed, "recovery_revision": scope.recovery_version[0]}
+        scope.record("recovery/observed", observation=obs)
+        scope.observations[obs["id"]] = obs
+        return ToolResult(True, json.dumps({**obs, "content": content}, ensure_ascii=False))
     if action == "reconcile":
-        call_id, revision = value["call_id"], value["revision"]
-        if call_id not in scope.unresolved or revision != scope.recovery_version[0]:
+        call_id, rev = value["call_id"], value["revision"]
+        if call_id not in scope.unresolved or rev != scope.recovery_version[0]:
             raise PermissionError("Stale recovery revision or unknown call_id")
         observations = []
-        for identity in value["observation_ids"]:
-            item = scope.observations.get(identity)
-            if not item or item["recovery_revision"] != revision:
+        for oid in value["observation_ids"]:
+            item = scope.observations.get(oid)
+            if not item or item["recovery_revision"] != rev:
                 raise PermissionError("Observation is missing or stale")
             if _observe(context, item["path"])["version"] != item["version"]:
                 raise PermissionError("Observed state changed; observe again")
@@ -86,16 +83,17 @@ def _run(value, context: ToolContext):
         if context.permissions is None:
             raise PermissionError("Reconciliation requires explicit approval")
         mode = context.permissions.mode
-        target = json.dumps({"call_id": call_id, "revision": revision, **evidence}, ensure_ascii=False)
-        decision = context.permissions.check_external_action("reconcile one unknown execution outcome", target)
+        decision = context.permissions.check_external_action(
+            "reconcile one unknown execution outcome",
+            json.dumps({"call_id": call_id, "revision": rev, **evidence}, ensure_ascii=False),
+        )
         if not decision.is_allowed:
             return ToolResult(False, decision.denial_message(scope="reconciliation"), status="blocked")
-        if context.permissions.mode != mode or scope.recovery_version[0] != revision:
+        if context.permissions.mode != mode or scope.recovery_version[0] != rev:
             raise PermissionError("Pending operations or permissions changed during reconciliation approval")
-        for item in observations:
-            if _observe(context, item["path"])["version"] != item["version"]:
-                raise PermissionError("Observed state changed during approval")
-        scope.reconcile(call_id, revision, evidence, value["outcome"])
+        if any(_observe(context, item["path"])["version"] != item["version"] for item in observations):
+            raise PermissionError("Observed state changed during approval")
+        scope.reconcile(call_id, rev, evidence, value["outcome"])
     return ToolResult(
         True, json.dumps({**scope.snapshot(), "unresolved": list(scope.unresolved.values())}, ensure_ascii=False)
     )
@@ -104,18 +102,17 @@ def _run(value, context: ToolContext):
 execution_status_tool = ToolDefinition(
     name="execution_status",
     description="Inspect unresolved calls; observe files without launching programs. Reconcile ONE call_id at the exact recovery revision, citing current observation_ids and occurred/not_occurred/unknown. Requires approval. Never replays an operation; unknown retains the block.",
-    input_schema={
-        "type": "object",
-        "properties": {
-            "action": {"type": "string", "enum": ["inspect", "observe", "reconcile"]},
-            "path": {"type": "string"},
-            "call_id": {"type": "string"},
-            "revision": {"type": "integer"},
-            "observation_ids": {"type": "array", "items": {"type": "string"}},
-            "outcome": {"type": "string", "enum": ["occurred", "not_occurred", "unknown"]},
-            "evidence": {"type": "string"},
-        },
-    },
+    input_schema=obj_schema(
+        {
+            "action": prop("string", enum=["inspect", "observe", "reconcile"]),
+            "path": prop("string"),
+            "call_id": prop("string"),
+            "revision": prop("integer"),
+            "observation_ids": prop("array", items=prop("string")),
+            "outcome": prop("string", enum=["occurred", "not_occurred", "unknown"]),
+            "evidence": prop("string"),
+        }
+    ),
     validator=_validate,
     run=_run,
     affects_workspace=False,

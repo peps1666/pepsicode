@@ -12,11 +12,24 @@ from pepsicode.orchestration.reporting import worker_report_only
 from pepsicode.orchestration.store import admit_work, note_work, retry_work
 from pepsicode.tooling import ToolCapability, ToolDefinition, ToolResult
 
+_ATTEMPT_PROP = {"attempt_id": {"type": "string", "maxLength": 64}}
+_NOTE_SCHEMA = {
+    "type": "object",
+    "properties": {**_ATTEMPT_PROP, "note": {"type": "string", "maxLength": 800}},
+    "required": ["attempt_id", "note"],
+}
+_ATTEMPT_SCHEMA = {"type": "object", "properties": _ATTEMPT_PROP, "required": ["attempt_id"]}
+_WORK_KEYS = ("run_id", "work_id", "attempt_id", "trace_id", "state", "revision")
+
 
 def _coordinator_tool(**kwargs):
     return ToolDefinition(
         **kwargs, capabilities={ToolCapability.SESSION_METADATA}, affects_workspace=False, always_loaded=True
     )
+
+
+def _json_ok(receipt):
+    return ToolResult(True, json.dumps(receipt), details=receipt)
 
 
 def _validate(data, *, require_deliverable=False):
@@ -29,12 +42,12 @@ def _validate(data, *, require_deliverable=False):
         raise ValueError("goal must contain 1–4000 characters")
     if agent_type not in ("explore", "general"):
         raise ValueError("agent_type must be explore or general")
-    specification = {"goal": goal.strip(), "agent_type": agent_type}
+    spec = {"goal": goal.strip(), "agent_type": agent_type}
     if require_deliverable or "deliverable" in data:
         if data.get("deliverable") not in ("project", "worker_reports"):
             raise ValueError("Choose the parent deliverable: project or worker_reports")
-        specification["deliverable"] = data["deliverable"]
-    return key.strip(), specification
+        spec["deliverable"] = data["deliverable"]
+    return key.strip(), spec
 
 
 def _validate_attempt(data):
@@ -45,8 +58,7 @@ def _validate_attempt(data):
 
 
 def _validate_note(data):
-    attempt_id = _validate_attempt(data)
-    note = data.get("note")
+    attempt_id, note = _validate_attempt(data), data.get("note")
     if not isinstance(note, str) or not 0 < len(note.strip()) <= 800:
         raise ValueError("note must contain 1–800 characters")
     return attempt_id, note.strip()
@@ -84,29 +96,37 @@ def _validate_deliver(data):
     )
 
 
+def _guarded(turn, context, action, save_err, *, catch=(ValueError,)):
+    if denied := turn.authorize(context):
+        return denied
+    try:
+        return action()
+    except catch as error:
+        return ToolResult(False, str(error), status="blocked")
+    except OSError:
+        return ToolResult(False, save_err, status="failed")
+
+
 def _build_dispatch(turn, require_deliverable):
     def dispatch(arguments, context):
+        work_key, spec = arguments
+        general = spec["agent_type"] == "general"
         if denied := turn.authorize(context):
             return denied
-        work_key, specification = arguments
-        general = specification["agent_type"] == "general"
-        task = turn.session.task_control.get("task") or {}
-        if general and task.get("classification", {}).get("read_only_request"):
+        if general and (turn.session.task_control.get("task") or {}).get("classification", {}).get("read_only_request"):
             return ToolResult(False, "Only investigation can be dispatched for a read-only request.", status="blocked")
-        revision = turn.current_revision()
         try:
             scope = current_scope()
-            budget = scope.budget
-            if budget is not None:
-                budget.check_worker()
+            if scope.budget is not None:
+                scope.budget.check_worker()
             if general and turn.require_git_baseline:
                 check_worktree_baseline(context, turn.session.workspace)
             item = admit_work(
                 turn.session,
                 task_id=turn.task_id,
-                revision=revision,
+                revision=turn.current_revision(),
                 work_key=work_key,
-                specification=specification,
+                specification=spec,
                 limit=turn.queue_limit,
                 parent_call_id=context.tool_use_id or None,
                 active_limit=turn.active_limit,
@@ -114,18 +134,19 @@ def _build_dispatch(turn, require_deliverable):
             )
         except WorktreeBaselineError as error:
             return ToolResult(
-                False, str(error), status="blocked", awaitUser=specification.get("deliverable") == "worker_reports"
+                False, str(error), status="blocked", awaitUser=spec.get("deliverable") == "worker_reports"
             )
         except (ValueError, PermissionError, BudgetExceededError, RuntimeError) as error:
             return ToolResult(False, str(error), status="blocked")
         except OSError:
             return ToolResult(False, "Dispatch could not be saved.", status="failed")
-        receipt = {
-            "accepted": True,
-            "deliverable": turn.session.task_control["task"]["orchestration_output"]["kind"],
-            **{key: item[key] for key in ("run_id", "work_id", "attempt_id", "trace_id", "state", "revision")},
-        }
-        return ToolResult(True, json.dumps(receipt), details=receipt)
+        return _json_ok(
+            {
+                "accepted": True,
+                "deliverable": turn.session.task_control["task"]["orchestration_output"]["kind"],
+                **{k: item[k] for k in _WORK_KEYS},
+            }
+        )
 
     return _coordinator_tool(
         name="task_dispatch",
@@ -152,25 +173,19 @@ def _build_dispatch(turn, require_deliverable):
 
 def _build_cancel(turn):
     def stop(attempt_id, context):
-        if denied := turn.authorize(context):
-            return denied
-        try:
-            state = turn.cancel(turn.task_id, turn.current_revision(), attempt_id)
-        except ValueError as error:
-            return ToolResult(False, str(error), status="blocked")
-        except OSError:
-            return ToolResult(False, "Stop request could not be saved.", status="failed")
-        receipt = {"attempt_id": attempt_id, "state": state}
-        return ToolResult(True, json.dumps(receipt), details=receipt)
+        return _guarded(
+            turn,
+            context,
+            lambda: _json_ok(
+                {"attempt_id": attempt_id, "state": turn.cancel(turn.task_id, turn.current_revision(), attempt_id)}
+            ),
+            "Stop request could not be saved.",
+        )
 
     return _coordinator_tool(
         name="task_cancel",
         description="Request cancellation of one current Worker attempt by attempt_id.",
-        input_schema={
-            "type": "object",
-            "properties": {"attempt_id": {"type": "string", "maxLength": 64}},
-            "required": ["attempt_id"],
-        },
+        input_schema=_ATTEMPT_SCHEMA,
         validator=_validate_attempt,
         run=stop,
     )
@@ -180,7 +195,6 @@ def _build_retry(turn):
     def retry(attempt_id, context):
         if denied := turn.authorize(context):
             return denied
-        revision = turn.current_revision()
         try:
             current_scope().budget.check_worker()
             if turn.require_git_baseline:
@@ -195,7 +209,7 @@ def _build_retry(turn):
             item = retry_work(
                 turn.session,
                 task_id=turn.task_id,
-                revision=revision,
+                revision=turn.current_revision(),
                 attempt_id=attempt_id,
                 max_repair_attempts=turn.max_repair_attempts,
                 max_auto_retries=turn.max_auto_retries,
@@ -211,17 +225,12 @@ def _build_retry(turn):
             return ToolResult(False, str(error), status="blocked")
         except OSError:
             return ToolResult(False, "Retry could not be saved.", status="failed")
-        receipt = {key: item[key] for key in ("run_id", "work_id", "attempt_id", "trace_id", "state", "revision")}
-        return ToolResult(True, json.dumps(receipt), details=receipt)
+        return _json_ok({k: item[k] for k in _WORK_KEYS})
 
     return _coordinator_tool(
         name="task_retry",
         description="Queue a new attempt for an eligible failed Worker or an answered question.",
-        input_schema={
-            "type": "object",
-            "properties": {"attempt_id": {"type": "string", "maxLength": 64}},
-            "required": ["attempt_id"],
-        },
+        input_schema=_ATTEMPT_SCHEMA,
         validator=_validate_attempt,
         run=retry,
     )
@@ -229,34 +238,21 @@ def _build_retry(turn):
 
 def _build_note(turn):
     def note(arguments, context):
-        if denied := turn.authorize(context):
-            return denied
         attempt_id, content = arguments
-        try:
-            count = note_work(
-                turn.session,
-                task_id=turn.task_id,
-                revision=turn.current_revision(),
-                attempt_id=attempt_id,
-                note=content,
-            )
-        except ValueError as error:
-            return ToolResult(False, str(error), status="blocked")
-        except OSError:
-            return ToolResult(False, "Context note could not be saved.", status="failed")
-        return ToolResult(True, f"Context saved. {count} note(s) queued.")
+        return _guarded(
+            turn,
+            context,
+            lambda: ToolResult(
+                True,
+                f"Context saved. {note_work(turn.session, task_id=turn.task_id, revision=turn.current_revision(), attempt_id=attempt_id, note=content)} note(s) queued.",
+            ),
+            "Context note could not be saved.",
+        )
 
     return _coordinator_tool(
         name="task_note",
         description="Add context to a queued attempt without changing its assignment or authorization.",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "attempt_id": {"type": "string", "maxLength": 64},
-                "note": {"type": "string", "maxLength": 800},
-            },
-            "required": ["attempt_id", "note"],
-        },
+        input_schema=_NOTE_SCHEMA,
         validator=_validate_note,
         run=note,
     )
@@ -267,14 +263,14 @@ def _build_request_report(turn, dispatch):
         if denied := turn.authorize(context):
             return denied
         attempt_id, question = arguments
-        revision = turn.current_revision()
         state = turn.session.task_control.get("orchestration") or {}
         original = next(
             (
                 row
                 for row in state.get("work", [])
                 if row["attempt_id"] == attempt_id
-                and (row["task_id"], row["revision"], row["state"]) == (turn.task_id, revision, "result_ready")
+                and (row["task_id"], row["revision"], row["state"])
+                == (turn.task_id, turn.current_revision(), "result_ready")
             ),
             None,
         )
@@ -298,14 +294,7 @@ def _build_request_report(turn, dispatch):
     return _coordinator_tool(
         name="task_request_report",
         description="Request one read-only clarification of a completed Worker result. Uses the current budget.",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "attempt_id": {"type": "string", "maxLength": 64},
-                "note": {"type": "string", "maxLength": 800},
-            },
-            "required": ["attempt_id", "note"],
-        },
+        input_schema=_NOTE_SCHEMA,
         validator=_validate_note,
         run=request_report,
     )
@@ -313,29 +302,28 @@ def _build_request_report(turn, dispatch):
 
 def _build_integrate(turn):
     def integrate(work_ids, context):
-        if denied := turn.authorize(context):
-            return denied
         from pepsicode.orchestration.integration import integrate_candidates, run_integration_acceptance
 
-        try:
+        def action():
             record = integrate_candidates(turn.session, current_scope(), work_ids, workspace_owned=turn.workspace_owned)
             if record["state"] == "integrated":
                 record = run_integration_acceptance(
                     turn.session, current_scope(), record["integration_id"], runtime=turn.settings
                 )
-        except (ValueError, PermissionError, RuntimeError) as error:
-            return ToolResult(False, str(error), status="blocked")
-        except OSError:
-            return ToolResult(False, "Integration could not be saved.", status="failed")
-        receipt = {
-            "integration_id": record["integration_id"],
-            "state": record["state"],
-            "candidates": record["candidates"],
-            "conflicts": record["conflicts"],
-            "head_sha": record.get("head_sha", ""),
-            "acceptance": record.get("acceptance"),
-        }
-        return ToolResult(True, json.dumps(receipt), details=receipt)
+            return _json_ok(
+                {
+                    "integration_id": record["integration_id"],
+                    "state": record["state"],
+                    "candidates": record["candidates"],
+                    "conflicts": record["conflicts"],
+                    "head_sha": record.get("head_sha", ""),
+                    "acceptance": record.get("acceptance"),
+                }
+            )
+
+        return _guarded(
+            turn, context, action, "Integration could not be saved.", catch=(ValueError, PermissionError, RuntimeError)
+        )
 
     return _coordinator_tool(
         name="task_integrate",
@@ -356,13 +344,12 @@ def _build_integrate(turn):
 
 def _build_deliver(turn):
     def deliver(arguments, context):
-        if denied := turn.authorize(context):
-            return denied
         from pepsicode.orchestration.external_delivery import deliver_integration
 
         integration_id, push, pull_request, repository, base_branch = arguments
-        try:
-            record = deliver_integration(
+
+        def action():
+            rec = deliver_integration(
                 turn.session,
                 current_scope(),
                 integration_id,
@@ -372,15 +359,20 @@ def _build_deliver(turn):
                 base_branch=base_branch,
                 runtime=turn.settings,
             )
-        except (ValueError, PermissionError, RuntimeError) as error:
-            return ToolResult(False, str(error), status="blocked")
-        except OSError:
-            return ToolResult(False, "Delivery record could not be saved.", status="failed")
-        receipt = {
-            key: record[key]
-            for key in ("delivery_id", "integration_id", "kind", "status", "head_sha", "branch", "external_refs")
-        }
-        return ToolResult(True, json.dumps(receipt), details=receipt)
+            return _json_ok(
+                {
+                    k: rec[k]
+                    for k in ("delivery_id", "integration_id", "kind", "status", "head_sha", "branch", "external_refs")
+                }
+            )
+
+        return _guarded(
+            turn,
+            context,
+            action,
+            "Delivery record could not be saved.",
+            catch=(ValueError, PermissionError, RuntimeError),
+        )
 
     return _coordinator_tool(
         name="task_deliver",

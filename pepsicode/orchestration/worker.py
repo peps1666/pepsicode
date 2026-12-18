@@ -29,11 +29,24 @@ from pepsicode.permissions import PermissionMode
 from pepsicode.tooling import ToolContext, ToolRegistry
 from pepsicode.tools.task import create_task_tool
 
-# Worker report statuses that settle the attempt as a non-success outcome.
-# ``dropped`` is a definite end of the assignment, not a wait.
 _REPORT_FAILURES = {"failed", "blocked", "dropped"}
 _SUCCEEDED_TOOL = "completed"
 _EVIDENCE_OUTPUT_LIMIT = 800
+_HARDENED_TOOLS = frozenset(
+    {
+        "read_file",
+        "list_files",
+        "grep_files",
+        "write_file",
+        "delete_file",
+        "edit_file",
+        "multi_edit",
+        "patch_file",
+        "run_command",
+        "test_runner",
+        "agent_report",
+    }
+)
 
 
 def _trace_node(session, trace_id):
@@ -42,7 +55,6 @@ def _trace_node(session, trace_id):
 
 
 def _final_report(session, trace_id):
-    """The Worker's last structured report, unless it was archived as stale."""
     node = _trace_node(session, trace_id)
     if node is None or not node.reports:
         return None
@@ -51,30 +63,17 @@ def _final_report(session, trace_id):
 
 
 def _failure_evidence(session, item, scope, stage, report_summary, output):
-    """Bounded structured evidence for the coordinator, from host-observed facts.
-
-    The JSON prefix carries the settlement stage, a failure class derived from
-    host tool outcomes (never the Worker's self-assessment alone), the failing
-    check name, an output excerpt and the execution journal reference. Trace
-    IDs and timing stay out of it so repeated identical failures keep a stable
-    repair fingerprint.
-    """
     node = _trace_node(session, item["trace_id"])
-    failed = (
-        next((preview for preview in reversed(node.recent_tools or ()) if preview.status != _SUCCEEDED_TOOL), None)
-        if node is not None
-        else None
-    )
-    observed = " ".join(part for part in (failed.output if failed is not None else "", report_summary or "") if part)
+    failed = next((p for p in reversed(node.recent_tools or ()) if p.status != _SUCCEEDED_TOOL), None) if node else None
+    observed = " ".join(part for part in (failed.output if failed else "", report_summary or "") if part)
     evidence = {
         "stage": stage,
         "class": classify_failure({"summary": observed}),
-        "check": failed.tool if failed is not None else None,
+        "check": failed.tool if failed else None,
         "output": (report_summary or output or "")[:_EVIDENCE_OUTPUT_LIMIT],
         "journal": str(scope.journal.path) if scope.journal is not None else None,
     }
-    prefix = json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))
-    return f"{prefix}\n{output}"[:4000]
+    return f"{json.dumps(evidence, ensure_ascii=False, separators=(',', ':'))}\n{output}"[:4000]
 
 
 @dataclass
@@ -91,20 +90,11 @@ class WorkerExecutor:
     on_tool_event: Callable[[str, dict], None] | None = None
 
     def is_read_only(self, item):
-        # Explore is forced through the read-only allowlist by the Task tool.
         return item["specification"].get("agent_type") == "explore" and not (
             self.hooks and self.hooks.has_command_actions()
         )
 
     def attribute_output(self, session, item, scope):
-        """Record one settled attempt's committed output in its managed manifest.
-
-        The Worker commits on the managed branch inside its own worktree. When
-        the worktree head continues linearly from the recorded baseline, the
-        commits are attributable to this work item and the manifest keeps the
-        bounded provenance; anything else stays unrecorded and the next
-        launch validation reports the drift for review.
-        """
         if not self.prepared_process or item["specification"].get("agent_type") != "general":
             return None
         try:
@@ -119,12 +109,11 @@ class WorkerExecutor:
         scope = self.scope
         if os.path.normcase(str(Path(scope.cwd).resolve())) != os.path.normcase(str(Path(session.workspace).resolve())):
             raise ValueError("Worker scope does not match the session workspace")
-        if (
-            scope.parent_task_id is not None
-            or scope.budget is None
-            or scope.journal is None
-            or scope.cancellation_event is None
-            or scope.permissions is None
+        if scope.parent_task_id is not None or None in (
+            scope.budget,
+            scope.journal,
+            scope.cancellation_event,
+            scope.permissions,
         ):
             raise ValueError("Managed Workers require a root scope with budget, journal, cancellation and permissions")
         if self.runtime is None and self.model_factory is None:
@@ -150,14 +139,11 @@ class WorkerExecutor:
                 scope.budget.check_worker()
             except (BudgetExceededError, RuntimeError, PermissionError) as error:
                 return "blocked", str(error)
-            specification = item["specification"]
-            if specification.get("agent_type") not in {"explore", "general"}:
+            spec = item["specification"]
+            if spec.get("agent_type") not in {"explore", "general"}:
                 return "blocked", "Unsupported managed Worker role."
-            cwd = session.workspace
-            worker_runner = None
-            worker_tools = self.tools
-            hooks = self.hooks
-            if self.prepared_process and specification["agent_type"] == "general":
+            cwd, worker_runner, worker_tools, hooks = session.workspace, None, self.tools, self.hooks
+            if self.prepared_process and spec["agent_type"] == "general":
                 from pepsicode.orchestration.environment import validate_prepared_environment
 
                 try:
@@ -166,48 +152,27 @@ class WorkerExecutor:
                         validation.trace_id = item["trace_id"]
                         with bind_scope(validation):
                             cwd, directories = validate_prepared_environment(session, item, validation)
-                    environment = session.task_control["orchestration"]["environments"][item["work_id"]]
+                    env = session.task_control["orchestration"]["environments"][item["work_id"]]
                     sandbox = None
-                    if environment["isolation_effective"] == "hardened":
+                    if env["isolation_effective"] == "hardened":
                         from pepsicode.sandbox.bubblewrap import BubblewrapBackend
 
-                        sandbox = BubblewrapBackend()
-                        hooks = None
-                        worker_tools = ToolRegistry(
-                            [
-                                tool
-                                for tool in self.tools.list()
-                                if tool.name
-                                in {
-                                    "read_file",
-                                    "list_files",
-                                    "grep_files",
-                                    "write_file",
-                                    "delete_file",
-                                    "edit_file",
-                                    "multi_edit",
-                                    "patch_file",
-                                    "run_command",
-                                    "test_runner",
-                                    "agent_report",
-                                }
-                            ]
-                        )
+                        sandbox, hooks = BubblewrapBackend(), None
+                        worker_tools = ToolRegistry([t for t in self.tools.list() if t.name in _HARDENED_TOOLS])
                 except TurnCancelledError:
                     return "cancelled", "The Worker was stopped during checkout validation."
                 except (KeyError, OSError, RuntimeError, ValueError) as error:
                     return "blocked", f"Worker environment unavailable: {error}"
-                configured_timeout = ((self.runtime or {}).get("orchestration") or {}).get(
-                    "workerTimeoutSeconds", self.worker_timeout
-                )
                 worker_runner = create_process_runner(
                     run_id=item["run_id"],
                     attempt_id=item["attempt_id"],
                     generation=generation,
                     directories=directories,
                     sandbox=sandbox,
-                    port_range=environment.get("port_range"),
-                    timeout=configured_timeout,
+                    port_range=env.get("port_range"),
+                    timeout=((self.runtime or {}).get("orchestration") or {}).get(
+                        "workerTimeoutSeconds", self.worker_timeout
+                    ),
                 )
             tool = create_task_tool(
                 session.workspace,
@@ -219,7 +184,7 @@ class WorkerExecutor:
             )
             with recording_session(session), bind_scope(scope):
                 result = tool.run(
-                    tool.validator({"agent_type": specification["agent_type"], "task": specification["goal"]}),
+                    tool.validator({"agent_type": spec["agent_type"], "task": spec["goal"]}),
                     ToolContext(
                         cwd,
                         permissions=scope.permissions,
@@ -238,13 +203,9 @@ class WorkerExecutor:
             if result.awaitUser:
                 return "waiting_user", result.output
             if result.ok:
-                # A finished model reply is not the work result: the Worker's
-                # final structured report settles the attempt truthfully, so
-                # an explicit failed/blocked report reaches the coordinator as
-                # that outcome instead of a result to verify.
                 report = _final_report(session, item["trace_id"])
                 if report is not None and report.status in _REPORT_FAILURES:
-                    return "blocked" if report.status == "blocked" else "failed", _failure_evidence(
+                    return ("blocked" if report.status == "blocked" else "failed"), _failure_evidence(
                         session, item, scope, report.status, report.summary, result.output
                     )
                 return "result_ready", result.output
@@ -258,8 +219,7 @@ class WorkerExecutor:
             checkpoint_execution(scope.snapshot())
             timer = None
             if scope.deadline is not None:
-                remaining = scope.deadline - time.monotonic()
-                if remaining <= 0:
+                if (remaining := scope.deadline - time.monotonic()) <= 0:
                     scope.cancellation_event.set()
                 else:
                     timer = Timer(remaining, scope.cancellation_event.set)

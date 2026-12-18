@@ -8,10 +8,9 @@ from pathlib import Path
 
 
 def compare_reports(before_path: Path, after_path: Path):
-    reports = [json.loads(Path(path).read_text(encoding="utf-8")) for path in (before_path, after_path)]
+    reports = [json.loads(Path(p).read_text(encoding="utf-8")) for p in (before_path, after_path)]
     protocols = [
-        json.loads(Path(path).with_name("protocol.json").read_text(encoding="utf-8"))
-        for path in (before_path, after_path)
+        json.loads(Path(p).with_name("protocol.json").read_text(encoding="utf-8")) for p in (before_path, after_path)
     ]
     for key in ("mode", "model", "provider", "reasoning_effort", "limits", "pricing", "cohort"):
         if protocols[0].get(key) != protocols[1].get(key):
@@ -23,7 +22,7 @@ def compare_reports(before_path: Path, after_path: Path):
         raise ValueError("Cannot compare different evaluation sources")
     if not all(r["summary"]["cohort_complete"] for r in reports):
         raise ValueError("Incomplete cohorts cannot produce a paired success estimate")
-    indexes = [{(run["case"], run["run"]): run for run in report["runs"]} for report in reports]
+    indexes = [{(run["case"], run["run"]): run for run in r["runs"]} for r in reports]
     if set(indexes[0]) != set(indexes[1]) or not indexes[0]:
         raise ValueError("Paired run identities must match")
     pairs = []
@@ -41,20 +40,17 @@ def compare_reports(before_path: Path, after_path: Path):
                 "after_reason": right.get("failure_reason"),
             }
         )
-    differences = [int(p["after"]) - int(p["before"]) for p in pairs]
-    randomizer = random.Random(0)
-    samples = sorted(sum(randomizer.choice(differences) for _ in differences) / len(differences) for _ in range(1000))
+    diffs = [int(p["after"]) - int(p["before"]) for p in pairs]
+    rng = random.Random(0)
+    samples = sorted(sum(rng.choice(diffs) for _ in diffs) / len(diffs) for _ in range(1000))
+    real_provider = protocols[0]["mode"] == "real" and kinds[0] == "provider"
     return {
         "version": 1,
         "mode": protocols[0]["mode"],
         "pairs": pairs,
         "evaluation_kind": kinds[0],
-        "success_rate_delta": sum(differences) / len(differences)
-        if protocols[0]["mode"] == "real" and kinds[0] == "provider"
-        else None,
-        "exploratory_paired_bootstrap_95": [samples[24], samples[974]]
-        if protocols[0]["mode"] == "real" and kinds[0] == "provider"
-        else None,
+        "success_rate_delta": sum(diffs) / len(diffs) if real_provider else None,
+        "exploratory_paired_bootstrap_95": [samples[24], samples[974]] if real_provider else None,
         "limitations": [
             "Fixed small fixtures; repetitions are not proof of independence or generalization.",
             "Approval policy and worker/tool capabilities must also be reviewed; matching metadata is not proof of equivalent authority.",

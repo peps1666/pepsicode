@@ -44,19 +44,31 @@ _ROLE = {
         "completed Worker result. The host verifies the user task after the Workers settle and deliver."
     ),
 }
+_LOCAL_TOOL_NAMES = (
+    "list_files",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "grep_files",
+    "file_tree",
+    "delete_file",
+    "run_command",
+    "ask_user",
+)
 
 
 class _CoordinatorTurnError(Exception):
     pass
 
 
+def _err_msg(content, reason):
+    return {"role": "assistant", "content": content, "isError": True, "finishReason": reason}
+
+
 def coordinator_runner(session, runtime, runner):
     def run(**options):
-        scope = current_scope()
-        original = options["tools"]
-        model = options["model"]
-        hooks = options.get("hook_engine")
-        inbox = options.get("input_queue")
+        scope, original, model = current_scope(), options["tools"], options["model"]
+        hooks, inbox = options.get("hook_engine"), options.get("input_queue")
         setup = (runtime or {}).get("orchestration") or {}
         isolation = setup.get("workerIsolation", "shared")
         worker = WorkerExecutor(
@@ -71,8 +83,7 @@ def coordinator_runner(session, runtime, runner):
             coordinator_reserve=setup.get("coordinatorReserveRequests", 2),
             worker_timeout=setup.get("workerTimeoutSeconds", 300),
         )
-        batch_limit = setup.get("eventBatchLimit", 8)
-        context_limit = setup.get("eventContextChars", 12_000)
+        batch_limit, context_limit = setup.get("eventBatchLimit", 8), setup.get("eventContextChars", 12_000)
         checkpoint_messages(options["messages"])
 
         def invoke(tools, history, *, yield_after_progress=None):
@@ -103,20 +114,24 @@ def coordinator_runner(session, runtime, runner):
 
         def prepare(current):
             nonlocal delivered_steering
-            delivered_steering = False
-            if inbox is not None:
-                delivered_steering = append_queued_inputs(
+            delivered_steering = (
+                append_queued_inputs(
                     list(current.messages),
                     inbox.take_steering(),
                     cwd=options["cwd"],
                     permissions=options.get("permissions"),
                     hook_engine=hooks,
                 )
+                if inbox is not None
+                else False
+            )
 
         def coordinate(current, tools, attempt_id):
-            delivered = False
-            if attempt_id is not None:
-                delivered = bool(deliver_pending(current, batch_limit=batch_limit, context_limit=context_limit))
+            delivered = (
+                bool(deliver_pending(current, batch_limit=batch_limit, context_limit=context_limit))
+                if attempt_id is not None
+                else False
+            )
             if attempt_id is not None and not delivered and not delivered_steering:
                 return
             task = current.task_control.get("task") or {}
@@ -125,8 +140,7 @@ def coordinator_runner(session, runtime, runner):
                 row["task_id"] == task.get("id") or row["state"] in {"starting", "stop_requested", "recovery_pending"}
                 for row in work
             )
-            history = list(current.messages)
-            role = {**_ROLE, "source": dict(_ROLE["source"])}
+            history, role = list(current.messages), {**_ROLE, "source": dict(_ROLE["source"])}
             report_only = worker_report_only(task)
             if report_only:
                 role["content"] = (
@@ -140,50 +154,36 @@ def coordinator_runner(session, runtime, runner):
                     "For explicitly requested parallel Workers, dispatch them with task_dispatch: the host prepares "
                     "isolated directory workspaces without requiring Git."
                 )
-            for index, message in enumerate(history):
-                if message.get("source", {}).get("kind") == "orchestration-role":
-                    history[index] = role
+            for idx, msg in enumerate(history):
+                if msg.get("source", {}).get("kind") == "orchestration-role":
+                    history[idx] = role
                     break
             else:
                 history.append(role)
-            coordinator_tools = tools.list()
-            if report_only:
-                coordinator_tools = [
-                    tool for tool in coordinator_tools if tool.name not in {"task_integrate", "task_deliver"}
-                ]
+            coordinator_tools = [
+                t for t in tools.list() if not (report_only and t.name in {"task_integrate", "task_deliver"})
+            ]
 
             def workers_pending():
-                task = current.task_control.get("task") or {}
-                state = current.task_control.get("orchestration") or {}
+                t = current.task_control.get("task") or {}
+                s = current.task_control.get("orchestration") or {}
                 return any(
-                    (row["task_id"], row["revision"]) == (task.get("id"), task.get("revision"))
-                    and row["state"] in {"queued", "starting"}
-                    for row in state.get("work", [])
+                    (r["task_id"], r["revision"]) == (t.get("id"), t.get("revision"))
+                    and r["state"] in {"queued", "starting"}
+                    for r in s.get("work", [])
                 )
 
-            local_names = (
-                "list_files",
-                "read_file",
-                "write_file",
-                "edit_file",
-                "grep_files",
-                "file_tree",
-                "delete_file",
-                "run_command",
-                "ask_user",
-            )
             for name in (
                 "task_state",
                 "read_context_artifact",
                 "execution_status",
-                *(local_names if local_work else ()),
+                *(_LOCAL_TOOL_NAMES if local_work else ()),
             ):
                 if tool := original.find(name):
                     coordinator_tools.append(tool)
             invoke(ToolRegistry(coordinator_tools), history, yield_after_progress=workers_pending)
-            deliveries = (current.task_control.get("orchestration") or {}).get("deliveries") or {}
             if (
-                deliveries
+                ((current.task_control.get("orchestration") or {}).get("deliveries") or {})
                 and scope is not None
                 and scope.permissions is not None
                 and scope.journal is not None
@@ -191,9 +191,13 @@ def coordinator_runner(session, runtime, runner):
             ):
                 from pepsicode.orchestration.environment import prune_environments
 
-                retention_seconds = setup.get("environmentRetentionSeconds", 3600)
                 try:
-                    prune_environments(current, scope, retention_seconds=retention_seconds, owns_workspace=True)
+                    prune_environments(
+                        current,
+                        scope,
+                        retention_seconds=setup.get("environmentRetentionSeconds", 3600),
+                        owns_workspace=True,
+                    )
                 except (PermissionError, ValueError, RuntimeError, OSError):
                     pass
 
@@ -223,9 +227,7 @@ def coordinator_runner(session, runtime, runner):
                     bind_budget(session, scope, recovery=True)
                     for call in ExecutionJournal.interrupted_calls(scope.journal.path):
                         if call["call_id"] not in scope.unresolved:
-                            scope.mark_unknown(
-                                call["call_id"], **{key: value for key, value in call.items() if key != "call_id"}
-                            )
+                            scope.mark_unknown(call["call_id"], **{k: v for k, v in call.items() if k != "call_id"})
                     recover_dispatch_receipts(session, scope, task_id)
                 checkpoint_execution(scope.snapshot())
                 if not scope.has_unknown and managed:
@@ -248,44 +250,39 @@ def coordinator_runner(session, runtime, runner):
                     checkpoint_messages(
                         [
                             *session.messages,
-                            {
-                                "role": "assistant",
-                                "content": "Send “继续” after reconciliation to resume orchestration.",
-                                "isError": True,
-                                "finishReason": "orchestration_recovery",
-                            },
+                            _err_msg(
+                                "Send “继续” after reconciliation to resume orchestration.", "orchestration_recovery"
+                            ),
                         ]
                     )
                     return list(session.messages)
         except _CoordinatorTurnError:
             return list(session.messages)
-        task = session.task_control.get("task") or {}
-        state = session.task_control.get("orchestration") or {}
+        task, state = session.task_control.get("task") or {}, session.task_control.get("orchestration") or {}
         pending = any(
-            event["state"] == "pending"
-            and (event["task_id"], event["revision"]) == (task.get("id"), task.get("revision"))
-            for event in state.get("events", [])
+            e["state"] == "pending" and (e["task_id"], e["revision"]) == (task.get("id"), task.get("revision"))
+            for e in state.get("events", [])
         )
         if ran and pending and not scope.cancellation_event.is_set() and not scope.has_unknown:
             checkpoint_messages(
                 [
                     *session.messages,
-                    {
-                        "role": "assistant",
-                        "content": "Worker results are saved. Send “继续” to review them before verification.",
-                        "isError": True,
-                        "finishReason": "orchestration_event_limit",
-                    },
+                    _err_msg(
+                        "Worker results are saved. Send “继续” to review them before verification.",
+                        "orchestration_event_limit",
+                    ),
                 ]
             )
         if not ran:
-            message = {
-                "role": "assistant",
-                "content": "An interrupted Worker attempt requires recovery. Send “继续” to inspect and resume the current task.",
-                "isError": True,
-                "finishReason": "orchestration_recovery",
-            }
-            checkpoint_messages([*session.messages, message])
+            checkpoint_messages(
+                [
+                    *session.messages,
+                    _err_msg(
+                        "An interrupted Worker attempt requires recovery. Send “继续” to inspect and resume the current task.",
+                        "orchestration_recovery",
+                    ),
+                ]
+            )
         return list(session.messages)
 
     return run

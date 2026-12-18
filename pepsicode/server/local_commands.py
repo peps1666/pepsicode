@@ -20,10 +20,10 @@ logger = get_logger("server")
 
 
 async def handle_local_command(user_input: str, session: ClientSession, emit: Any) -> dict[str, Any]:
-    """Handle slash commands like /plan, /hooks, /tools."""
     if session.permissions:
         session.permissions.ensure_local_command_allowed(user_input)
-    if user_input.partition(" ")[0] == "/agents":
+    head = user_input.partition(" ")[0]
+    if head == "/agents":
         from pepsicode.agents.status import format_trace_view
 
         token = user_input.partition(" ")[2].strip()
@@ -35,18 +35,17 @@ async def handle_local_command(user_input: str, session: ClientSession, emit: An
             offset=int(token) if paged else 0,
             limit=5,
         )
-        output = format_trace_view(view)
-        if view["next_offset"] is not None:
-            output += f"\nMore: /agents {view['next_offset']}"
-        return {"output": output}
+        return {
+            "output": format_trace_view(view)
+            + (f"\nMore: /agents {view['next_offset']}" if view["next_offset"] is not None else "")
+        }
     if user_input.split()[:2] == ["/skills", "install"]:
         from pepsicode.cli.local_tool_shortcuts import SKILL_INSTALL_USAGE, skill_install_shortcut
         from pepsicode.tooling import ToolContext
 
-        shortcut = skill_install_shortcut(user_input)
-        if shortcut is None:
+        if (shortcut := skill_install_shortcut(user_input)) is None:
             return {"output": SKILL_INSTALL_USAGE}
-        result = await asyncio.to_thread(
+        res = await asyncio.to_thread(
             session.tools.execute,
             shortcut["toolName"],
             shortcut["input"],
@@ -58,26 +57,20 @@ async def handle_local_command(user_input: str, session: ClientSession, emit: An
                 cancellation_event=session._cancellation_event,
             ),
         )
-        if result.ok:
+        if res.ok:
             session.tools.refresh_skills(session.cwd)
-        return {"output": result.output + ("\nSkills refreshed. Use /skills to view them." if result.ok else "")}
-    if user_input == "/plan" or user_input.startswith("/plan "):
+        return {"output": res.output + ("\nSkills refreshed. Use /skills to view them." if res.ok else "")}
+    if head == "/plan":
         assert session.permissions is not None
         plan_path = session.permissions.enter_plan_mode()
-        task = user_input[len("/plan") :].strip()
         session._rebuild_system_prompt()
-        return {"status": "plan_mode", "plan_file": plan_path, "task": task}
-
+        return {"status": "plan_mode", "plan_file": plan_path, "task": user_input[len("/plan") :].strip()}
     if user_input == "/tools" and session.tools:
         return {"tools": [{"name": t.name, "description": t.description} for t in session.tools.list()]}
-
-    if user_input == "/hooks" or user_input.startswith("/hooks "):
+    if head == "/hooks":
         if session.hook_engine and hasattr(session.hook_engine, "handle_command"):
-            result = session.hook_engine.handle_command(user_input)
-            return {"output": result}
+            return {"output": session.hook_engine.handle_command(user_input)}
         return {"output": "Hooks unavailable."}
-
-    # Fall through: try cli_commands
     try:
         from pepsicode.cli.cli_commands import try_handle_local_command
 
@@ -92,17 +85,18 @@ async def handle_local_command(user_input: str, session: ClientSession, emit: An
             cwd=session.cwd,
         )
         if result is not None:
-            if user_input.split()[0] == "/permissions":
-                permissions = session.require_permissions()
-                data = session.require_session_data()
+            if head == "/permissions":
+                perms, data = session.require_permissions(), session.require_session_data()
                 session._rebuild_system_prompt()
-                data.access_mode = permissions.access_mode.value
-                data.permission_mode = permissions.mode.value
-                data.plan_file_path = permissions.plan_file_path
+                data.access_mode, data.permission_mode, data.plan_file_path = (
+                    perms.access_mode.value,
+                    perms.mode.value,
+                    perms.plan_file_path,
+                )
                 data.messages = list(cast(list[dict[str, Any]], session.messages))
                 app_attr("save_session", save_session)(data)
-                await emit("permissions/settings", {"access_mode": permissions.access_mode.value})
-            if user_input.split()[0] in {"/model", "/effort", "/provider"}:
+                await emit("permissions/settings", {"access_mode": perms.access_mode.value})
+            elif head in {"/model", "/effort", "/provider"}:
                 if (
                     session.session_data
                     and session.runtime
@@ -115,15 +109,13 @@ async def handle_local_command(user_input: str, session: ClientSession, emit: An
             return {"output": result}
     except Exception as error:  # noqa: BLE001
         logger.warning("Local command failed: %s", error)
-
     return {"status": "unknown_command", "input": user_input}
 
 
 async def change_branch(method: str, params: dict[str, Any], session: ClientSession, emit: Any) -> dict[str, Any]:
     session.snapshot()
-    data = session.require_session_data()
     data, draft = select_session_branch(
-        data,
+        session.require_session_data(),
         method,
         params.get("entry_id"),
         checkout=app_attr("checkout_entry", checkout_entry),

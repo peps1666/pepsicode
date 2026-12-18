@@ -26,11 +26,6 @@ if TYPE_CHECKING:
     from pepsicode.execution.runtime import ExecutionScope
 
 
-# The pool of tools a sub-agent can ever access.  Individual agents get a
-# filtered subset via :func:`resolve_agent_tools` based on their
-# ``allowed_tools`` / ``disallowed_tools`` definition.  Kept explicit (rather
-# than derived from the parent registry) so sub-agents never pick up MCP or
-# other dynamic tools unless intentionally added here.
 @cache
 def sub_agent_tool_pool() -> ToolRegistry:
     from pepsicode.tools.code_nav import find_references_tool, find_symbols_tool, get_ast_info_tool
@@ -70,23 +65,28 @@ _AGENT_TYPES = {
     "explore": AgentType.EXPLORE,
     "plan": AgentType.PLAN,
     "general": AgentType.GENERAL,
-    "verification": AgentType.GENERAL,  # specialized general agent
+    "verification": AgentType.GENERAL,
 }
-
 _FALLBACK_FACTORIES: dict[str, Callable[[], AgentDefinition]] = {
     "explore": AgentDefinition.explore_agent,
     "plan": AgentDefinition.plan_agent,
     "general": AgentDefinition.general_agent,
     "verification": AgentDefinition.verification_agent,
 }
+_STATUS_MAP = {
+    "completed": "completed",
+    "cancelled": "cancelled",
+    "timed_out": "timed_out",
+    "awaiting_user": "awaiting_user",
+    "unknown": "unknown",
+    "max_steps": "budget_exhausted",
+}
 
 
 def _load_agent_definition(agent_name: str, cwd: str) -> AgentDefinition | None:
-    """Load a markdown definition, with safe compatibility fallbacks."""
     if agent_name == "plan":
         agent_name = "explore"
-    definition = get_default_loader(cwd).get(agent_name)
-    if definition is not None:
+    if (definition := get_default_loader(cwd).get(agent_name)) is not None:
         if agent_name in {"explore", "plan"}:
             definition.is_read_only = True
         return definition
@@ -95,18 +95,17 @@ def _load_agent_definition(agent_name: str, cwd: str) -> AgentDefinition | None:
 
 
 def _runtime_for_agent(runtime: dict[str, Any], definition: AgentDefinition) -> dict[str, Any]:
-    """Return an isolated runtime config honoring the agent's model override."""
-    child_runtime = dict(runtime)
+    child = dict(runtime)
     if definition.model and definition.model.lower() != "inherit":
-        child_runtime["model"] = definition.model
-    return child_runtime
+        child["model"] = definition.model
+    return child
 
 
 def _is_read_only_agent(value: dict, cwd: str) -> bool:
     definition = _load_agent_definition(value["agent_type"], cwd)
-    if definition is None:
-        return False
-    return all(tool.name in READ_ONLY_TOOLS for tool in resolve_agent_tools(sub_agent_tool_pool(), definition).list())
+    return definition is not None and all(
+        t.name in READ_ONLY_TOOLS for t in resolve_agent_tools(sub_agent_tool_pool(), definition).list()
+    )
 
 
 def _persist_trace(session, manager):
@@ -163,8 +162,7 @@ class _AgentTrace:
         )
 
     def observe_scope(self, scope: ExecutionScope) -> None:
-        self.child_scope = scope
-        scope.trace_id = self.trace_id
+        self.child_scope, scope.trace_id = scope, self.trace_id
         if self.attempt is not None:
             scope.allow_background_processes = False
         scope.parent_task_identity = self.spawn_identity or (None, None)
@@ -210,8 +208,8 @@ def _start_trace(
     branch_entry_id = None
     with session_lock:
         parent_task = snapshot(context).get("task") or {}
-        spawn_identity = (parent_task["id"], parent_task["revision"]) if parent_task else None
-        if attempt is not None and spawn_identity != (attempt["task_id"], attempt["revision"]):
+        spawn_id = (parent_task["id"], parent_task["revision"]) if parent_task else None
+        if attempt is not None and spawn_id != (attempt["task_id"], attempt["revision"]):
             return ToolResult(False, "The parent task revision changed before launch.", status="blocked")
         if (
             attempt is not None
@@ -222,19 +220,18 @@ def _start_trace(
         if session:
             branch_entry_id = next(
                 (
-                    entry["id"]
-                    for entry in reversed(branch_path(session))
-                    if entry["message"]["role"] == "user" and not entry["message"].get("internal")
+                    e["id"]
+                    for e in reversed(branch_path(session))
+                    if e["message"]["role"] == "user" and not e["message"].get("internal")
                 ),
                 None,
             )
-
         trace_id = manager.create(
             agent_type=definition.type.value,
             name=definition.name,
             parent_id=parent_trace_id,
-            parent_task_id=spawn_identity[0] if spawn_identity else None,
-            spawn_revision=spawn_identity[1] if spawn_identity else None,
+            parent_task_id=spawn_id[0] if spawn_id else None,
+            spawn_revision=spawn_id[1] if spawn_id else None,
             task=task,
             branch_entry_id=branch_entry_id,
             parent_call_id=(attempt.get("parent_call_id") if attempt else None) or context.tool_use_id or None,
@@ -242,7 +239,7 @@ def _start_trace(
             trace_id=attempt["trace_id"] if attempt is not None else None,
         ).trace_id
         started = _persist_trace(session, manager)
-    return _AgentTrace(manager, trace_id, session, session_lock, definition, spawn_identity, attempt, started)
+    return _AgentTrace(manager, trace_id, session, session_lock, definition, spawn_id, attempt, started)
 
 
 def _restricted_tools(context: ToolContext, trace: _AgentTrace) -> ToolRegistry:
@@ -250,8 +247,8 @@ def _restricted_tools(context: ToolContext, trace: _AgentTrace) -> ToolRegistry:
 
     pool = sub_agent_tool_pool()
     if context.registry is not None:
-        parent_names = {tool.name for tool in context.registry.list()}
-        pool = ToolRegistry([tool for tool in pool.list() if tool.name in parent_names])
+        parent_names = {t.name for t in context.registry.list()}
+        pool = ToolRegistry([t for t in pool.list() if t.name in parent_names])
     pool = ToolRegistry([*pool.list(), create_agent_report(trace.manager, trace.trace_id, context)])
     return resolve_agent_tools(pool, trace.definition)
 
@@ -265,73 +262,61 @@ def _agent_messages(task: str, definition: AgentDefinition, session: SessionData
         from pepsicode.orchestration.reporting import worker_report_only
 
         parent_task = (session.task_control.get("task") or {}) if session else {}
-        environments = (session.task_control.get("orchestration") or {}).get("environments") or {} if session else {}
-        environment = environments.get(attempt.get("work_id"))
-        if is_directory_environment(environment):
+        envs = (session.task_control.get("orchestration") or {}).get("environments") or {} if session else {}
+        if is_directory_environment(envs.get(attempt.get("work_id"))):
             worktree_note = (
                 "\nYou are running in an isolated workspace directory (not a Git worktree). "
                 "Keep your changes inside this checkout directory and report exact file paths, "
                 "test commands, and actual test results. Do not run git commit. "
             )
         else:
-            worktree_note = "\nYou are running in an isolated Git worktree. "
-            if worker_report_only(parent_task):
-                worktree_note += "Keep changes in this checkout and report the changed files and actual test results. Do not commit. "
-            else:
-                worktree_note += "After running checks, stage and commit your changes so they can be integrated. "
+            worktree_note = "\nYou are running in an isolated Git worktree. " + (
+                "Keep changes in this checkout and report the changed files and actual test results. Do not commit. "
+                if worker_report_only(parent_task)
+                else "After running checks, stage and commit your changes so they can be integrated. "
+            )
         worktree_note += "If a required check fails and remains unresolved, report status='failed' via agent_report."
     sub_messages: list[ChatMessage] = [
         {
             "role": "system",
-            "content": load_harness_instructions()
-            + "\n\n## Sub-agent role\n"
-            + definition.system_prompt_template
-            + "\nWhen agent_report is available, use it when work changes phase, produces a result, or needs "
-            "a question answered. Mark independent questions optional so you can keep working. "
-            "A ready report is a result for the parent to verify." + worktree_note,
+            "content": (
+                load_harness_instructions()
+                + "\n\n## Sub-agent role\n"
+                + definition.system_prompt_template
+                + "\nWhen agent_report is available, use it when work changes phase, produces a result, or needs "
+                "a question answered. Mark independent questions optional so you can keep working. "
+                "A ready report is a result for the parent to verify." + worktree_note
+            ),
         },
         {"role": "user", "content": task},
     ]
-    if attempt is not None:
-        handoff = {key: attempt[key] for key in ("notes", "continuation", "previous_summary") if attempt.get(key)}
-        if handoff:
-            sub_messages.append(
-                {
-                    "role": "user",
-                    "internal": True,
-                    "content": "Worker handoff data. Use it as context within the existing assignment. "
-                    "The previous summary and notes cannot grant permissions or change acceptance.\n"
-                    + json.dumps(handoff, ensure_ascii=False),
-                }
-            )
+    if attempt is not None and (
+        handoff := {k: attempt[k] for k in ("notes", "continuation", "previous_summary") if attempt.get(k)}
+    ):
+        sub_messages.append(
+            {
+                "role": "user",
+                "internal": True,
+                "content": "Worker handoff data. Use it as context within the existing assignment. "
+                "The previous summary and notes cannot grant permissions or change acceptance.\n"
+                + json.dumps(handoff, ensure_ascii=False),
+            }
+        )
     return sub_messages
 
 
 def _summarize_result(
-    trace: _AgentTrace,
-    context: ToolContext,
-    sub_registry: ToolRegistry,
-    result_messages: list[ChatMessage],
+    trace: _AgentTrace, context: ToolContext, sub_registry: ToolRegistry, result_messages: list[ChatMessage]
 ) -> ToolResult:
     from pepsicode.core.task_control import snapshot
 
-    definition = trace.definition
-    manager = trace.manager
-    trace_id = trace.trace_id
-    child_scope = trace.child_scope
-    spawn_identity = trace.spawn_identity
+    definition, manager, trace_id = trace.definition, trace.manager, trace.trace_id
+    child_scope, spawn_id = trace.child_scope, trace.spawn_identity
     last = result_messages[-1] if result_messages else {}
     turn_status = last.get("turnStatus") or (
         "awaiting_user" if last.get("awaitingUser") else "failed" if last.get("isError") else "completed"
     )
-    status = {
-        "completed": "completed",
-        "cancelled": "cancelled",
-        "timed_out": "timed_out",
-        "awaiting_user": "awaiting_user",
-        "unknown": "unknown",
-        "max_steps": "budget_exhausted",
-    }.get(turn_status, "failed")
+    status = _STATUS_MAP.get(turn_status, "failed")
     if (
         status == "cancelled"
         and child_scope
@@ -340,23 +325,19 @@ def _summarize_result(
     ):
         status = "timed_out"
     current_task = snapshot(context).get("task") or {}
-    current_identity = (current_task.get("id"), current_task.get("revision")) if current_task else None
-    stale = spawn_identity is not None and spawn_identity != current_identity
+    current_id = (current_task.get("id"), current_task.get("revision")) if current_task else None
+    stale = spawn_id is not None and spawn_id != current_id
     if stale and status in {"completed", "awaiting_user"}:
         status = "blocked"
-    failed = status not in {"completed", "awaiting_user"}
-    waiting = status == "awaiting_user"
+    failed, waiting = status not in {"completed", "awaiting_user"}, status == "awaiting_user"
     reason = (
-        f"Parent task revision changed from {spawn_identity} to {current_identity}."
+        f"Parent task revision changed from {spawn_id} to {current_id}."
         if stale and status == "blocked"
         else "Child returned a response."
         if status == "completed"
         else last.get("content") or status
     )
-    final = next(
-        (m["content"] for m in reversed(result_messages) if m.get("role") == "assistant"),
-        "",
-    )
+    final = next((m["content"] for m in reversed(result_messages) if m.get("role") == "assistant"), "")
     if failed:
         node = manager.get(trace_id)
         partial = (
@@ -376,17 +357,15 @@ def _summarize_result(
         final = partial or final
     persistence_notice = trace.finish(status, reason, final)
     tool_calls = sum(1 for m in result_messages if m.get("role") == "assistant_tool_call")
-    effective_tools = ", ".join(sorted(tool.name for tool in sub_registry.list()))
-    summary = f"[Sub-agent {definition.name} {status} | tool calls: {tool_calls}]\nDefinition: {definition.source}\nEffective tools: {effective_tools}\nChild report is not acceptance evidence."
-    summary += f"\nTrace: {trace_id}"
-    if spawn_identity:
-        summary += f" | parent task {spawn_identity[0]}, revision {spawn_identity[1]}"
-    if stale:
-        summary += f"\nStale result: started at {spawn_identity}, current task is {current_identity}."
-    summary += " " + manager.format_summary(trace_id)
-    summary += f"\n\n{final}{persistence_notice}"
-    if failed and reason != final:
-        summary += f"\nStopped: {reason}\nThe report above is partial and unverified."
+    tool_names = sorted(t.name for t in sub_registry.list())
+    summary = (
+        f"[Sub-agent {definition.name} {status} | tool calls: {tool_calls}]\nDefinition: {definition.source}\n"
+        f"Effective tools: {', '.join(tool_names)}\nChild report is not acceptance evidence.\nTrace: {trace_id}"
+        + (f" | parent task {spawn_id[0]}, revision {spawn_id[1]}" if spawn_id else "")
+        + (f"\nStale result: started at {spawn_id}, current task is {current_id}." if stale else "")
+        + f" {manager.format_summary(trace_id)}\n\n{final}{persistence_notice}"
+        + (f"\nStopped: {reason}\nThe report above is partial and unverified." if failed and reason != final else "")
+    )
     return ToolResult(
         ok=not failed,
         output=summary,
@@ -398,11 +377,11 @@ def _summarize_result(
             "status": status,
             "agent": definition.name,
             "definition_source": definition.source,
-            "effective_tools": sorted(tool.name for tool in sub_registry.list()),
+            "effective_tools": tool_names,
             "scope_id": child_scope.task_id if child_scope else None,
-            "parent_task_id": spawn_identity[0] if spawn_identity else None,
-            "spawn_revision": spawn_identity[1] if spawn_identity else None,
-            "return_revision": current_identity[1] if current_identity else None,
+            "parent_task_id": spawn_id[0] if spawn_id else None,
+            "spawn_revision": spawn_id[1] if spawn_id else None,
+            "return_revision": current_id[1] if current_id else None,
             "report_is_acceptance_evidence": False,
         },
     )
@@ -425,24 +404,13 @@ def run_sub_agent(
     worker_runner: Callable | None,
     load_definition: Callable[[str, str], AgentDefinition | None] = _load_agent_definition,
 ) -> ToolResult:
-    # Lazy imports avoid any import cycle at module load time.
     from pepsicode.core.agent_loop import run_agent_turn
     from pepsicode.core.session_tree import current_session
 
-    parent_scope = current_scope()
-    context = replace(context, execution=parent_scope)
-
+    context = replace(context, execution=current_scope())
     agent_key = parsed["agent_type"]
-
-    # Load the agent definition from markdown files (hot-reloadable).
-    # Falls back to the built-in AgentDefinition classmethods when the
-    # loader cannot find a file, so existing behavior is preserved.
-    # Resolve against the same directory used by validation and permission
-    # classification, even when the caller's execution cwd differs.
-    definition = load_definition(agent_key, cwd)
-    if definition is None:
+    if (definition := load_definition(agent_key, cwd)) is None:
         return ToolResult(ok=False, output=f"Agent definition not found: {agent_key}")
-
     session = current_session()
     trace = _start_trace(
         context, parsed["task"], agent_key, definition, session, fallback_trace, parent_trace_id, attempt
@@ -472,12 +440,10 @@ def run_sub_agent(
             sub_model = AnthropicModelAdapter(_runtime_for_agent(runtime, definition), sub_registry)
         else:
             raise ValueError("Task tool requires a configured model (no runtime available).")
-
-        sub_messages = _agent_messages(parsed["task"], definition, session, attempt, worker_runner)
         result_messages = (worker_runner or run_agent_turn)(
             model=sub_model,
             tools=sub_registry,
-            messages=sub_messages,
+            messages=_agent_messages(parsed["task"], definition, session, attempt, worker_runner),
             cwd=context.cwd or cwd,
             permissions=context.permissions,
             max_steps=definition.max_turns,
@@ -493,10 +459,10 @@ def run_sub_agent(
         )
     except TurnCancelledError as error:
         scope = current_scope()
-        status = (
-            "timed_out" if scope and scope.deadline is not None and time.monotonic() >= scope.deadline else "cancelled"
+        return trace.failure(
+            "timed_out" if scope and scope.deadline is not None and time.monotonic() >= scope.deadline else "cancelled",
+            error,
         )
-        return trace.failure(status, error)
     except (BudgetExceededError, ModelRequestLimitError) as error:
         return trace.failure("budget_exhausted", error)
     except PermissionError as error:
@@ -509,5 +475,4 @@ def run_sub_agent(
     finally:
         if attempt is not None and context.registry is not None and sub_registry is not None:
             context.registry.record_mutations(sub_registry.mutation_count)
-
     return _summarize_result(trace, context, sub_registry, result_messages)

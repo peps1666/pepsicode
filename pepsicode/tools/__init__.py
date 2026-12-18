@@ -8,7 +8,46 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from pepsicode.tooling import ToolRegistry
 
-# Preserve package-level imports without loading unrelated tool modules.
+# Static built-in tool symbols in registration order: (export_name, submodule_suffix).
+_BUILTIN_TOOLS = (
+    ("ask_user_tool", "ask_user"),
+    ("task_state_tool", "task_state"),
+    ("execution_status_tool", "execution_status"),
+    ("exit_plan_mode_tool", "exit_plan_mode"),
+    ("list_files_tool", "list_files"),
+    ("grep_files_tool", "grep_files"),
+    ("read_file_tool", "read_file"),
+    ("read_context_artifact_tool", "read_context_artifact"),
+    ("write_file_tool", "write_file"),
+    ("delete_file_tool", "delete_file"),
+    ("modify_file_tool", "modify_file"),
+    ("edit_file_tool", "edit_file"),
+    ("patch_file_tool", "patch_file"),
+    ("run_command_tool", "run_command"),
+    ("run_with_debug_tool", "run_with_debug"),
+    ("web_fetch_tool", "web_fetch"),
+    ("web_search_tool", "web_search"),
+    ("api_tester_tool", "api_tester"),
+    ("todo_write_tool", "todo_write"),
+    ("save_memory_tool", "save_memory"),
+    ("search_memory_tool", "save_memory"),
+    ("forget_memory_tool", "save_memory"),
+    ("git_tool", "git"),
+    ("worktree_tool", "worktree"),
+    ("notebook_edit_tool", "notebook_edit"),
+    ("find_symbols_tool", "code_nav"),
+    ("find_references_tool", "code_nav"),
+    ("get_ast_info_tool", "code_nav"),
+    ("multi_edit_tool", "multi_edit"),
+    ("code_review_tool", "code_review"),
+    ("file_tree_tool", "file_tree"),
+    ("diff_viewer_tool", "diff_viewer"),
+    ("test_runner_tool", "test_runner"),
+    ("db_explorer_tool", "db_explorer"),
+    ("docker_helper_tool", "docker_helper"),
+    ("governance_audit_tool", "governance_audit_tool"),
+)
+
 _EXPORTS = {
     "TraceManager": "pepsicode.agents.trace",
     "discover_skills": "pepsicode.context.skills",
@@ -17,48 +56,12 @@ _EXPORTS = {
     "ToolCapability": "pepsicode.tooling",
     "ToolRegistry": "pepsicode.tooling",
     "create_agent_status": "pepsicode.tools.agent_status",
-    "api_tester_tool": "pepsicode.tools.api_tester",
-    "ask_user_tool": "pepsicode.tools.ask_user",
     "create_code_intelligence_tools": "pepsicode.tools.code_intelligence",
-    "find_references_tool": "pepsicode.tools.code_nav",
-    "find_symbols_tool": "pepsicode.tools.code_nav",
-    "get_ast_info_tool": "pepsicode.tools.code_nav",
-    "code_review_tool": "pepsicode.tools.code_review",
-    "db_explorer_tool": "pepsicode.tools.db_explorer",
-    "delete_file_tool": "pepsicode.tools.delete_file",
-    "diff_viewer_tool": "pepsicode.tools.diff_viewer",
-    "docker_helper_tool": "pepsicode.tools.docker_helper",
-    "edit_file_tool": "pepsicode.tools.edit_file",
-    "execution_status_tool": "pepsicode.tools.execution_status",
-    "exit_plan_mode_tool": "pepsicode.tools.exit_plan_mode",
-    "file_tree_tool": "pepsicode.tools.file_tree",
-    "git_tool": "pepsicode.tools.git",
-    "governance_audit_tool": "pepsicode.tools.governance_audit_tool",
-    "grep_files_tool": "pepsicode.tools.grep_files",
-    "list_files_tool": "pepsicode.tools.list_files",
     "create_load_skill_tool": "pepsicode.tools.load_skill",
-    "modify_file_tool": "pepsicode.tools.modify_file",
-    "multi_edit_tool": "pepsicode.tools.multi_edit",
-    "notebook_edit_tool": "pepsicode.tools.notebook_edit",
-    "patch_file_tool": "pepsicode.tools.patch_file",
-    "read_context_artifact_tool": "pepsicode.tools.read_context_artifact",
-    "read_file_tool": "pepsicode.tools.read_file",
-    "run_command_tool": "pepsicode.tools.run_command",
-    "run_with_debug_tool": "pepsicode.tools.run_with_debug",
-    "forget_memory_tool": "pepsicode.tools.save_memory",
-    "save_memory_tool": "pepsicode.tools.save_memory",
-    "search_memory_tool": "pepsicode.tools.save_memory",
     "create_task_tool": "pepsicode.tools.task",
-    "task_state_tool": "pepsicode.tools.task_state",
-    "test_runner_tool": "pepsicode.tools.test_runner",
-    "todo_write_tool": "pepsicode.tools.todo_write",
-    "web_fetch_tool": "pepsicode.tools.web_fetch",
-    "web_search_tool": "pepsicode.tools.web_search",
-    "worktree_tool": "pepsicode.tools.worktree",
-    "write_file_tool": "pepsicode.tools.write_file",
+    **{name: f"pepsicode.tools.{mod}" for name, mod in _BUILTIN_TOOLS},
 }
 
-# These built-in runners receive read-only capability lazily when instantiated.
 _READ_ONLY_TOOLS = {
     ("pepsicode.tools.list_files", "list_files"),
     ("pepsicode.tools.grep_files", "grep_files"),
@@ -73,6 +76,19 @@ _READ_ONLY_TOOLS = {
     ("pepsicode.tools.diff_viewer", "diff_viewer"),
     ("pepsicode.tools.governance_audit_tool", "governance_audit"),
     ("pepsicode.tools.save_memory", "search_memory"),
+}
+
+_MINIMAL_CORE_TOOLS = {
+    "read_file",
+    "write_file",
+    "edit_file",
+    "run_command",
+    "grep_files",
+    "list_files",
+    "read_context_artifact",
+    "ask_user",
+    "exit_plan_mode",
+    "load_skill",
 }
 
 
@@ -99,46 +115,15 @@ def create_default_tool_registry(
     from pepsicode.mcp import create_mcp_backed_tools
     from pepsicode.tooling import ToolRegistry
     from pepsicode.tools.agent_status import create_agent_status
-    from pepsicode.tools.api_tester import api_tester_tool
-    from pepsicode.tools.ask_user import ask_user_tool
     from pepsicode.tools.code_intelligence import create_code_intelligence_tools
-    from pepsicode.tools.code_nav import find_references_tool, find_symbols_tool, get_ast_info_tool
-    from pepsicode.tools.code_review import code_review_tool
-    from pepsicode.tools.db_explorer import db_explorer_tool
-    from pepsicode.tools.delete_file import delete_file_tool
-    from pepsicode.tools.diff_viewer import diff_viewer_tool
-    from pepsicode.tools.docker_helper import docker_helper_tool
-    from pepsicode.tools.edit_file import edit_file_tool
-    from pepsicode.tools.execution_status import execution_status_tool
-    from pepsicode.tools.exit_plan_mode import exit_plan_mode_tool
-    from pepsicode.tools.file_tree import file_tree_tool
-    from pepsicode.tools.git import git_tool
-    from pepsicode.tools.governance_audit_tool import governance_audit_tool
-    from pepsicode.tools.grep_files import grep_files_tool
-    from pepsicode.tools.list_files import list_files_tool
     from pepsicode.tools.load_skill import create_load_skill_tool
-    from pepsicode.tools.modify_file import modify_file_tool
-    from pepsicode.tools.multi_edit import multi_edit_tool
-    from pepsicode.tools.notebook_edit import notebook_edit_tool
-    from pepsicode.tools.patch_file import patch_file_tool
-    from pepsicode.tools.read_context_artifact import read_context_artifact_tool
-    from pepsicode.tools.read_file import read_file_tool
-    from pepsicode.tools.run_command import run_command_tool
-    from pepsicode.tools.run_with_debug import run_with_debug_tool
-    from pepsicode.tools.save_memory import forget_memory_tool, save_memory_tool, search_memory_tool
     from pepsicode.tools.task import create_task_tool
-    from pepsicode.tools.task_state import task_state_tool
-    from pepsicode.tools.test_runner import test_runner_tool
-    from pepsicode.tools.todo_write import todo_write_tool
-    from pepsicode.tools.web_fetch import web_fetch_tool
-    from pepsicode.tools.web_search import web_search_tool
-    from pepsicode.tools.worktree import worktree_tool
-    from pepsicode.tools.write_file import write_file_tool
 
+    cfg = runtime or {}
     trace_manager = trace_manager or TraceManager()
     skills = [asdict(skill) for skill in discover_skills(cwd)]
-    mcp = create_mcp_backed_tools(cwd=cwd, mcp_servers=dict(runtime.get("mcpServers", {})) if runtime else {})
-    languages = LanguageServers(cwd, (runtime or {}).get("languageServers"))
+    mcp = create_mcp_backed_tools(cwd=cwd, mcp_servers=dict(cfg.get("mcpServers", {})) if runtime else {})
+    languages = LanguageServers(cwd, cfg.get("languageServers"))
 
     def dispose():
         try:
@@ -146,109 +131,46 @@ def create_default_tool_registry(
         finally:
             mcp["dispose"]()
 
-    mode = (runtime or {}).get("toolLoading", "auto")
+    mode = cfg.get("toolLoading", "auto")
     if not isinstance(mode, str) or mode not in {"auto", "eager", "lazy", "minimal"}:
         dispose()
         raise ValueError("toolLoading must be auto, eager, lazy, or minimal")
-    if mode == "auto" and (runtime or {}).get("toolDiscoveryEnabled", True) is False:
+    if mode == "auto" and cfg.get("toolDiscoveryEnabled", True) is False:
         mode = "eager"
-    core_tools = (runtime or {}).get("toolCoreTools")
+    core_tools = cfg.get("toolCoreTools")
     if mode == "minimal" and core_tools is None:
-        core_tools = {
-            "read_file",
-            "write_file",
-            "edit_file",
-            "run_command",
-            "grep_files",
-            "list_files",
-            "read_context_artifact",
-            "ask_user",
-            "exit_plan_mode",
-            "load_skill",
-        }
+        core_tools = set(_MINIMAL_CORE_TOOLS)
+    static_tools = [getattr(import_module(f"pepsicode.tools.{mod}"), name) for name, mod in _BUILTIN_TOOLS]
+    idx_code_nav = next(i for i, t in enumerate(static_tools) if t.name == "get_ast_info") + 1
+    tools = [
+        static_tools[0],
+        create_agent_status(trace_manager),
+        *static_tools[1:idx_code_nav],
+        *create_code_intelligence_tools(languages),
+        *static_tools[idx_code_nav:],
+        create_task_tool(
+            cwd, runtime, cost_tracker=cost_tracker, trace_manager=trace_manager, on_tool_event=on_agent_tool_event
+        ),
+        create_load_skill_tool(cwd),
+        *mcp["tools"],
+    ]
     registry = ToolRegistry(
-        [
-            # User interaction
-            ask_user_tool,
-            create_agent_status(trace_manager),
-            task_state_tool,
-            execution_status_tool,
-            exit_plan_mode_tool,
-            # File operations
-            list_files_tool,
-            grep_files_tool,
-            read_file_tool,
-            read_context_artifact_tool,
-            write_file_tool,
-            delete_file_tool,
-            modify_file_tool,
-            edit_file_tool,
-            patch_file_tool,
-            # Command execution
-            run_command_tool,
-            run_with_debug_tool,
-            # Web tools
-            web_fetch_tool,
-            web_search_tool,
-            api_tester_tool,
-            # Task management
-            todo_write_tool,
-            # Memory (agent-initiated persistent memory writes)
-            save_memory_tool,
-            search_memory_tool,
-            forget_memory_tool,
-            # Git workflow
-            git_tool,
-            # Worktree isolation
-            worktree_tool,
-            # Notebook editing
-            notebook_edit_tool,
-            # Code intelligence
-            find_symbols_tool,
-            find_references_tool,
-            get_ast_info_tool,
-            *create_code_intelligence_tools(languages),
-            multi_edit_tool,
-            code_review_tool,
-            # Visualization
-            file_tree_tool,
-            diff_viewer_tool,
-            # Testing & Debugging
-            test_runner_tool,
-            # Database & Docker (NEW!)
-            db_explorer_tool,
-            docker_helper_tool,
-            # Governance audit
-            governance_audit_tool,
-            # Sub-agent delegation (isolated context).  Passing the shared
-            # cost_tracker and trace_manager makes sub-agent token usage and
-            # tool calls visible to the parent session's budget guard and the
-            # trace tree.
-            create_task_tool(
-                cwd,
-                runtime,
-                cost_tracker=cost_tracker,
-                trace_manager=trace_manager,
-                on_tool_event=on_agent_tool_event,
-            ),
-            # Skills
-            create_load_skill_tool(cwd),
-            # MCP tools
-            *mcp["tools"],
-        ],
+        tools,
         skills=skills,
         mcp_servers=mcp["servers"],
         disposer=dispose,
         deferred=mode != "eager",
         core_tools=core_tools,
-        search_aliases=(runtime or {}).get("toolSearchAliases"),
+        search_aliases=cfg.get("toolSearchAliases"),
     )
     if mode == "auto":
         from pepsicode.context.tokens import DEFAULT_CONTEXT_WINDOWS, estimate_tokens
         from pepsicode.llm.model_settings import model_capabilities
 
-        model = (runtime or {}).get("model", "default")
-        window = model_capabilities(runtime or {}, model).get("contextWindow") or DEFAULT_CONTEXT_WINDOWS["default"]
+        window = (
+            model_capabilities(cfg, cfg.get("model", "default")).get("contextWindow")
+            or DEFAULT_CONTEXT_WINDOWS["default"]
+        )
         schema_text = json.dumps(
             [{"name": t.name, "description": t.description, "input_schema": t.input_schema} for t in registry.list()],
             ensure_ascii=False,

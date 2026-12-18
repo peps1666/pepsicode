@@ -17,6 +17,28 @@ from pepsicode.types import ChatMessage
 if TYPE_CHECKING:
     from pepsicode.tooling import ToolRegistry
 
+_MAX_TOKENS_STEP_DOWN_TIERS = (32768, 16384, 8192, 4096)
+_OVERFLOW_RE = re.compile(
+    r"prompt (?:is )?too long|request (?:is )?too large|maximum context length|"
+    r"context (?:length|window|limit).{0,80}(?:exceed|too (?:long|large))|"
+    r"exceed.{0,80}(?:context (?:length|window|limit)|input token limit)|"
+    r"input.{0,40}tokens?.{0,40}exceed|too many input tokens"
+)
+_LIMIT_PATTERNS = (
+    r"(?:valid\s+range[^0-9]{0,30}\[\s*\d+\s*,\s*|between\s+\d+\s+and\s+)(\d+)",
+    r"(?:<=|at\s+most|no\s+more\s+than|(?:not|cannot|can't)\s+(?:be\s+)?(?:greater|larger|more)\s+than|less\s+than\s+or\s+equal\s+to?)\s*(\d+)",
+    r"(?:exceeds?(?:\s+the)?\s+(?:model'?s?\s+)?(?:maximum|max|limit)(?:\s+allowed)?(?:\s+of|\s+value|\s*:)?|maximum(?:\s+allowed)?(?:\s+output)?(?:\s+tokens?)?(?:\s+is|\s+of|\s*:)?)\s*\(?(\d+)\)?",
+    r"\b(?:max_tokens|max_output_tokens|max_completion_tokens)\b[^0-9]{0,20}\d+\s*>\s*(\d+)",
+)
+_USAGE_MAP = (
+    ("input_tokens", "input_tokens"),
+    ("output_tokens", "output_tokens"),
+    ("cache_read_input_tokens", "cache_read_tokens"),
+    ("cache_creation_input_tokens", "cache_write_tokens"),
+    ("cache_read_tokens", "cache_read_tokens"),
+    ("cache_write_tokens", "cache_write_tokens"),
+)
+
 
 def _read_json_body(response) -> Any:
     text = response.read().decode("utf-8")
@@ -29,113 +51,64 @@ def _read_json_body(response) -> Any:
 
 
 def _extract_error_message(data: Any, status: int) -> str:
-    if isinstance(data, dict):
-        error = data.get("error")
-        if isinstance(error, dict) and isinstance(error.get("message"), str):
-            message = error["message"].strip()
-            if re.search(r"<!doctype\s+html|<html\b", message, flags=re.IGNORECASE):
-                title_match = re.search(r"<title[^>]*>(.*?)</title>", message, flags=re.IGNORECASE | re.DOTALL)
-                title = ""
-                if title_match:
-                    title = html.unescape(re.sub(r"<[^>]+>", "", title_match.group(1)))
-                    title = " ".join(title.split())
-                detail = title or "The provider returned an HTML error page"
-                return f"Model provider request failed (HTTP {status}): {detail}"
-            if len(message) > 1000:
-                message = message[:997].rstrip() + "..."
-            return str(message)
+    if isinstance(data, dict) and isinstance(err := data.get("error"), dict) and isinstance(err.get("message"), str):
+        message = err["message"].strip()
+        if re.search(r"<!doctype\s+html|<html\b", message, flags=re.IGNORECASE):
+            m = re.search(r"<title[^>]*>(.*?)</title>", message, flags=re.IGNORECASE | re.DOTALL)
+            title = " ".join(html.unescape(re.sub(r"<[^>]+>", "", m.group(1))).split()) if m else ""
+            return (
+                f"Model provider request failed (HTTP {status}): {title or 'The provider returned an HTML error page'}"
+            )
+        return str(message[:997].rstrip() + "..." if len(message) > 1000 else message)
     return f"Model request failed: {status}"
 
 
 def _is_context_overflow(data: Any, status: int) -> bool:
-    """A 400 can also mean an invalid model, credentials, or request parameters."""
     if status == 413:
         return True
     if status != 400 or not isinstance(data, dict):
         return False
-    error = data.get("error", {})
-    if isinstance(error, dict):
-        codes = (error.get("type"), error.get("code"))
-        if any(
-            code in {"context_length_exceeded", "prompt_too_long", "request_too_large"}
-            for code in codes
-            if isinstance(code, str)
-        ):
-            return True
-    message = _extract_error_message(data, status).lower()
-    return bool(
-        re.search(
-            r"prompt (?:is )?too long|request (?:is )?too large|maximum context length|"
-            r"context (?:length|window|limit).{0,80}(?:exceed|too (?:long|large))|"
-            r"exceed.{0,80}(?:context (?:length|window|limit)|input token limit)|"
-            r"input.{0,40}tokens?.{0,40}exceed|too many input tokens",
-            message,
-        )
-    )
-
-
-_MAX_TOKENS_STEP_DOWN_TIERS = (32768, 16384, 8192, 4096)
+    if isinstance(err := data.get("error", {}), dict) and any(
+        c in {"context_length_exceeded", "prompt_too_long", "request_too_large"}
+        for c in (err.get("type"), err.get("code"))
+        if isinstance(c, str)
+    ):
+        return True
+    return bool(_OVERFLOW_RE.search(_extract_error_message(data, status).lower()))
 
 
 def _max_tokens_limit_from_error(data: Any, status: int, requested: int) -> int | None:
-    """Detect HTTP 400 max_tokens upper-bound rejections and return a lower budget."""
     if status != 400 or requested <= 4096 or _is_context_overflow(data, status):
         return None
-    message = _extract_error_message(data, status).lower()
-    if not re.search(r"\b(?:max_tokens|max_output_tokens|max_completion_tokens)\b", message):
-        return None
-    if re.search(
-        r"budget_tokens|(?:must|should)\s+(?:be\s+)?(?:greater|larger|more)\s+than|"
-        r"must\s+exceed|at\s+least|positive\s+integer",
-        message,
+    msg = _extract_error_message(data, status).lower()
+    if (
+        not re.search(r"\b(?:max_tokens|max_output_tokens|max_completion_tokens)\b", msg)
+        or re.search(
+            r"budget_tokens|(?:must|should)\s+(?:be\s+)?(?:greater|larger|more)\s+than|must\s+exceed|at\s+least|positive\s+integer",
+            msg,
+        )
+        or not re.search(
+            r"exceed|too\s+(?:large|big|high)|maximum|at\s+most|no\s+more\s+than|"
+            r"(?:not|cannot|can't)\s+(?:be\s+)?(?:greater|larger|more)\s+than|"
+            r"less\s+than\s+or\s+equal|valid\s+range|between\s+\d+\s+and\s+\d+|<=|>\s*\d+",
+            msg,
+        )
     ):
         return None
-    upper_bound_hint = re.search(
-        r"exceed|too\s+(?:large|big|high)|maximum|at\s+most|no\s+more\s+than|"
-        r"(?:not|cannot|can't)\s+(?:be\s+)?(?:greater|larger|more)\s+than|"
-        r"less\s+than\s+or\s+equal|valid\s+range|between\s+\d+\s+and\s+\d+|<=|>\s*\d+",
-        message,
-    )
-    if not upper_bound_hint:
-        return None
-    patterns = (
-        r"(?:valid\s+range[^0-9]{0,30}\[\s*\d+\s*,\s*|between\s+\d+\s+and\s+)(\d+)",
-        r"(?:<=|at\s+most|no\s+more\s+than|(?:not|cannot|can't)\s+(?:be\s+)?(?:greater|larger|more)\s+than|less\s+than\s+or\s+equal\s+to?)\s*(\d+)",
-        r"(?:exceeds?(?:\s+the)?\s+(?:model'?s?\s+)?(?:maximum|max|limit)(?:\s+allowed)?(?:\s+of|\s+value|\s*:)?|maximum(?:\s+allowed)?(?:\s+output)?(?:\s+tokens?)?(?:\s+is|\s+of|\s*:)?)\s*\(?(\d+)\)?",
-        r"\b(?:max_tokens|max_output_tokens|max_completion_tokens)\b[^0-9]{0,20}\d+\s*>\s*(\d+)",
-    )
-    candidates: list[int] = []
-    for pattern in patterns:
-        for match in re.finditer(pattern, message):
-            value = int(match.group(1))
-            if 256 <= value < requested:
-                candidates.append(value)
-    if candidates:
-        return max(candidates)
-    for tier in _MAX_TOKENS_STEP_DOWN_TIERS:
-        if tier < requested:
-            return tier
-    return None
+    candidates = [
+        int(m.group(1)) for p in _LIMIT_PATTERNS for m in re.finditer(p, msg) if 256 <= int(m.group(1)) < requested
+    ]
+    return max(candidates) if candidates else next((t for t in _MAX_TOKENS_STEP_DOWN_TIERS if t < requested), None)
 
 
 def _normalize_usage(usage: dict[str, Any]) -> dict[str, int]:
-    normalized = {}
-    for source, target in (
-        ("input_tokens", "input_tokens"),
-        ("output_tokens", "output_tokens"),
-        ("cache_read_input_tokens", "cache_read_tokens"),
-        ("cache_creation_input_tokens", "cache_write_tokens"),
-        ("cache_read_tokens", "cache_read_tokens"),
-        ("cache_write_tokens", "cache_write_tokens"),
-    ):
-        if source in usage:
-            normalized[target] = max(0, int(usage[source] or 0))
+    norm = {dst: max(0, int(usage[src] or 0)) for src, dst in _USAGE_MAP if src in usage}
     if "prompt_cache_hit_tokens" in usage:
         hit = max(0, int(usage["prompt_cache_hit_tokens"] or 0))
         total = int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
-        normalized["cache_read_tokens"] = hit
-        normalized["input_tokens"] = max(0, int(usage.get("prompt_cache_miss_tokens", total - hit) or 0))
-    return normalized
+        norm["cache_read_tokens"] = hit
+        norm["input_tokens"] = max(0, int(usage.get("prompt_cache_miss_tokens", total - hit) or 0))
+    return norm
 
 
 def _to_text_block(text: str) -> dict[str, str]:
@@ -143,9 +116,11 @@ def _to_text_block(text: str) -> dict[str, str]:
 
 
 def _to_assistant_text(message: dict[str, Any]) -> str:
-    if message["role"] == "assistant_progress":
-        return f"<progress>\n{message['content']}\n</progress>"
-    return str(message["content"])
+    return (
+        f"<progress>\n{message['content']}\n</progress>"
+        if message["role"] == "assistant_progress"
+        else str(message["content"])
+    )
 
 
 def _push_anthropic_message(messages: list[dict[str, Any]], role: str, block: dict[str, Any]) -> None:
@@ -156,62 +131,50 @@ def _push_anthropic_message(messages: list[dict[str, Any]], role: str, block: di
 
 
 def _to_anthropic_messages(messages: list[ChatMessage]) -> tuple[str, list[dict[str, Any]]]:
-    # ChatMessage is a total=False TypedDict, so every key is optional to the
-    # type checker. The role branching below guarantees the relevant keys exist,
-    # so cast to dict[str, Any] for keyed access (same shape _to_assistant_text
-    # already expects).
-    raw_messages = cast(list[dict[str, Any]], messages)
-    if sum(message.get("role") == "system" for message in raw_messages) > 1:
+    raw = cast(list[dict[str, Any]], messages)
+    if sum(m.get("role") == "system" for m in raw) > 1:
         logging.getLogger("pepsicode.llm.anthropic_adapter").warning(
             "Multiple system messages will be merged, changing the provider prefix"
         )
-    system = "\n\n".join(message["content"] for message in raw_messages if message["role"] == "system")
+    system = "\n\n".join(m["content"] for m in raw if m["role"] == "system")
     converted: list[dict[str, Any]] = []
-    for message in raw_messages:
-        role = message["role"]
+    for m in raw:
+        role = m["role"]
         if role == "system":
             continue
         if role == "user":
-            _push_anthropic_message(converted, "user", _to_text_block(message["content"]))
-            for image in message.get("images", []):
+            _push_anthropic_message(converted, "user", _to_text_block(m["content"]))
+            for img in m.get("images", []):
                 _push_anthropic_message(
                     converted,
                     "user",
                     {
                         "type": "image",
-                        "source": {"type": "base64", "media_type": image["media_type"], "data": image["data"]},
+                        "source": {"type": "base64", "media_type": img["media_type"], "data": img["data"]},
                     },
                 )
-            continue
-        if role in {"assistant", "assistant_progress"}:
-            _push_anthropic_message(converted, "assistant", _to_text_block(_to_assistant_text(message)))
-            continue
-        if role == "assistant_thinking":
-            for block in message.get("blocks", []):
+        elif role in {"assistant", "assistant_progress"}:
+            _push_anthropic_message(converted, "assistant", _to_text_block(_to_assistant_text(m)))
+        elif role == "assistant_thinking":
+            for block in m.get("blocks", []):
                 _push_anthropic_message(converted, "assistant", block)
-            continue
-        if role == "assistant_tool_call":
+        elif role == "assistant_tool_call":
             _push_anthropic_message(
                 converted,
                 "assistant",
+                {"type": "tool_use", "id": m["toolUseId"], "name": m["toolName"], "input": m["input"]},
+            )
+        else:
+            _push_anthropic_message(
+                converted,
+                "user",
                 {
-                    "type": "tool_use",
-                    "id": message["toolUseId"],
-                    "name": message["toolName"],
-                    "input": message["input"],
+                    "type": "tool_result",
+                    "tool_use_id": m["toolUseId"],
+                    "content": m["content"],
+                    "is_error": m["isError"],
                 },
             )
-            continue
-        _push_anthropic_message(
-            converted,
-            "user",
-            {
-                "type": "tool_result",
-                "tool_use_id": message["toolUseId"],
-                "content": message["content"],
-                "is_error": message["isError"],
-            },
-        )
     return system, converted
 
 
@@ -226,52 +189,38 @@ def build_request(
     stream: bool = False,
 ) -> urllib.request.Request:
     if any(
-        block.get("type") == "image"
-        for message in converted_messages
-        if isinstance(message["content"], list)
-        for block in message["content"]
+        b.get("type") == "image" for m in converted_messages if isinstance(m["content"], list) for b in m["content"]
     ):
-        problem = image_input_error(runtime, model)
-        if problem:
+        if problem := image_input_error(runtime, model):
             raise ValueError(problem)
-    request_body: dict[str, Any] = {
+    body: dict[str, Any] = {
         "model": model,
         "system": system_message,
         "messages": converted_messages,
+        **({"stream": True} if stream else {}),
+        "tools": [
+            {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+            for t in tools.model_tools(converted_messages)
+        ],
+        "max_tokens": request_output_tokens(runtime, model),
+        **reasoning_request_fields(runtime, model),
     }
-    if stream:
-        request_body["stream"] = True
-    request_body["tools"] = [
-        {
-            "name": tool.name,
-            "description": tool.description,
-            "input_schema": tool.input_schema,
-        }
-        for tool in tools.model_tools(converted_messages)
-    ]
-    request_body["max_tokens"] = request_output_tokens(runtime, model)
-    request_body.update(reasoning_request_fields(runtime, model))
-    fit_output_to_context(request_body, model)
+    fit_output_to_context(body, model)
     if runtime.get("promptCaching") is True:
-        request_body["cache_control"] = {"type": "ephemeral"}
-
-    return messages_request(runtime, request_body, stream=stream)
+        body["cache_control"] = {"type": "ephemeral"}
+    return messages_request(runtime, body, stream=stream)
 
 
 def request_body(request: urllib.request.Request) -> dict[str, Any]:
-    """Return the structured body attached to a Request, decoding JSON only if absent."""
-    attached = getattr(request, "_pepsi_body", None)
-    if isinstance(attached, dict):
+    if isinstance(attached := getattr(request, "_pepsi_body", None), dict):
         return attached
-    if isinstance(request.data, (bytes, bytearray, str)):
-        parsed = json.loads(request.data)
-        if isinstance(parsed, dict):
-            return parsed
+    if isinstance(request.data, (bytes, bytearray, str)) and isinstance(parsed := json.loads(request.data), dict):
+        return parsed
     return {}
 
 
 def messages_request(runtime: dict[str, Any], body: dict[str, Any], *, stream: bool = False) -> urllib.request.Request:
-    request = urllib.request.Request(
+    req = urllib.request.Request(
         url=messages_url(runtime),
         data=json.dumps(body).encode("utf-8"),
         headers={
@@ -282,5 +231,5 @@ def messages_request(runtime: dict[str, Any], body: dict[str, Any], *, stream: b
         },
         method="POST",
     )
-    request._pepsi_body = body  # type: ignore[attr-defined]
-    return request
+    req._pepsi_body = body  # type: ignore[attr-defined]
+    return req

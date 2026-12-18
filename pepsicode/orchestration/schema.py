@@ -16,6 +16,17 @@ _WORK_STATES = {
     "stale",
     "recovery_pending",
 }
+_INT_STATES = (
+    "preparing",
+    "integrating",
+    "integrated",
+    "conflict",
+    "accepted",
+    "acceptance_failed",
+    "integration_failed",
+    "stale",
+    "pruned",
+)
 
 
 def _identity(value):
@@ -29,6 +40,10 @@ def _rows(state, key):
     return rows
 
 
+def _nonempty_strs(record, fields):
+    return all(isinstance(record.get(f), str) and record.get(f) for f in fields)
+
+
 def validate_orchestration(state):
     if not isinstance(state, dict) or type(state.get("version")) is not int or state["version"] != 1:
         raise ValueError("Unsupported orchestration state")
@@ -36,26 +51,27 @@ def validate_orchestration(state):
         raise ValueError("Missing orchestration work or launch effects")
     runs = state.get("runs", {})
     if not isinstance(runs, dict) or any(
-        not _identity(task_id)
+        not _identity(tid)
         or not isinstance(run, dict)
         or not _identity(run.get("run_id"))
         or not _identity(run.get("session_id"))
         or run.get("mode") != "interactive"
-        for task_id, run in runs.items()
+        for tid, run in runs.items()
     ):
         raise ValueError("Invalid persisted orchestration run")
     attempts, traces = {}, set()
     for row in _rows(state, "work"):
-        fields = ("work_id", "attempt_id", "trace_id", "task_id", "work_key", "digest")
         parent_call_id = row.get("parent_call_id")
         if (
-            not all(_identity(row.get(field)) for field in fields)
+            not all(
+                _identity(row.get(f)) for f in ("work_id", "attempt_id", "trace_id", "task_id", "work_key", "digest")
+            )
             or type(row.get("revision")) is not int
             or row["revision"] < 1
             or not isinstance(row.get("specification"), dict)
             or any(
-                name in row["specification"] and not isinstance(row["specification"][name], str)
-                for name in ("agent_type", "goal")
+                n in row["specification"] and not isinstance(row["specification"][n], str)
+                for n in ("agent_type", "goal")
             )
             or not isinstance(row.get("state"), str)
             or row.get("state") not in _WORK_STATES
@@ -85,27 +101,23 @@ def validate_orchestration(state):
         claimed_attempts.add(row["attempt_id"])
     if claimed_attempts != attempts.keys():
         raise ValueError("An orchestration attempt is missing its launch effect")
-    environments = state.get("environments", {})
-    work_ids = {row["work_id"] for row in attempts.values()}
+    environments, work_ids = state.get("environments", {}), {r["work_id"] for r in attempts.values()}
     if not isinstance(environments, dict) or any(
-        work_id not in work_ids
-        or not isinstance(record, dict)
-        or record.get("state") not in ("prepare_pending", "preparing", "prepared", "prepare_failed", "pruned")
-        or record.get("isolation_requested") not in ("workspace", "hardened")
-        or record.get("isolation_effective")
-        != (record["isolation_requested"] if record["state"] == "prepared" else None)
+        wid not in work_ids
+        or not isinstance(rec, dict)
+        or rec.get("state") not in ("prepare_pending", "preparing", "prepared", "prepare_failed", "pruned")
+        or rec.get("isolation_requested") not in ("workspace", "hardened")
+        or rec.get("isolation_effective") != (rec["isolation_requested"] if rec["state"] == "prepared" else None)
         or any(
-            not isinstance(record.get(field), str)
-            for field in ("repository", "base_sha", "expected_head", "branch", "worktree")
+            not isinstance(rec.get(f), str) for f in ("repository", "base_sha", "expected_head", "branch", "worktree")
         )
-        or not isinstance(record.get("directories"), dict)
-        for work_id, record in environments.items()
+        or not isinstance(rec.get("directories"), dict)
+        for wid, rec in environments.items()
     ):
         raise ValueError("Invalid persisted managed environment")
     receipts = state.get("dispatch_receipts", {})
     if not isinstance(receipts, dict) or any(
-        not isinstance(key, str) or not _identity(attempt_id) or attempt_id not in attempts
-        for key, attempt_id in receipts.items()
+        not isinstance(k, str) or not _identity(aid) or aid not in attempts for k, aid in receipts.items()
     ):
         raise ValueError("Invalid persisted dispatch receipt")
     event_ids = set()
@@ -120,24 +132,24 @@ def validate_orchestration(state):
             or row.get("state") not in {"pending", "delivered", "stale"}
         ):
             raise ValueError("Invalid persisted orchestration event")
-        attempt = attempts[row["attempt_id"]]
-        if (row.get("task_id"), row.get("revision")) != (attempt["task_id"], attempt["revision"]):
+        att = attempts[row["attempt_id"]]
+        if (row.get("task_id"), row.get("revision")) != (att["task_id"], att["revision"]):
             raise ValueError("Orchestration event belongs to another task revision")
         event_ids.add(row["event_id"])
     budgets = state.get("budgets", {})
     if not isinstance(budgets, dict):
         raise ValueError("Invalid persisted orchestration budgets")
-    for task_id, budget in budgets.items():
+    for tid, b in budgets.items():
         if (
-            not _identity(task_id)
-            or not isinstance(budget, dict)
-            or not isinstance(budget.get("journal"), str)
-            or type(budget.get("max_requests")) is not int
-            or budget["max_requests"] < 1
-            or not {"cost_limit", "deadline"} <= budget.keys()
+            not _identity(tid)
+            or not isinstance(b, dict)
+            or not isinstance(b.get("journal"), str)
+            or type(b.get("max_requests")) is not int
+            or b["max_requests"] < 1
+            or not {"cost_limit", "deadline"} <= b.keys()
             or any(
-                value is not None and (type(value) not in {int, float} or not math.isfinite(value) or value <= 0)
-                for value in (budget["cost_limit"], budget["deadline"])
+                v is not None and (type(v) not in {int, float} or not math.isfinite(v) or v <= 0)
+                for v in (b["cost_limit"], b["deadline"])
             )
         ):
             raise ValueError("Invalid persisted orchestration budget")
@@ -148,85 +160,63 @@ def validate_orchestration(state):
 
 
 def _validate_candidates(state, work_ids):
-    candidates = state.get("candidates")
-    if candidates is None:
+    if (candidates := state.get("candidates")) is None:
         return
     if not isinstance(candidates, dict) or any(
-        work_id not in work_ids
-        or not isinstance(record, dict)
-        or record.get("state") not in ("recorded", "stale")
-        or type(record.get("revision")) is not int
-        or record["revision"] < 1
-        or any(
-            not isinstance(record.get(field), str) or not record.get(field)
-            for field in ("attempt_id", "base_sha", "head_sha", "branch", "worktree")
-        )
-        for work_id, record in candidates.items()
+        wid not in work_ids
+        or not isinstance(r, dict)
+        or r.get("state") not in ("recorded", "stale")
+        or type(r.get("revision")) is not int
+        or r["revision"] < 1
+        or not _nonempty_strs(r, ("attempt_id", "base_sha", "head_sha", "branch", "worktree"))
+        for wid, r in candidates.items()
     ):
         raise ValueError("Invalid persisted candidate record")
 
 
 def _validate_repairs(state, work_ids):
-    repairs = state.get("repairs")
-    if repairs is None:
+    if (repairs := state.get("repairs")) is None:
         return
     if not isinstance(repairs, dict) or any(
-        work_id not in work_ids
-        or not isinstance(record, dict)
-        or type(record.get("count")) is not int
-        or record["count"] < 0
-        or record.get("last_fingerprint") is not None
-        and not isinstance(record["last_fingerprint"], str)
-        for work_id, record in repairs.items()
+        wid not in work_ids
+        or not isinstance(r, dict)
+        or type(r.get("count")) is not int
+        or r["count"] < 0
+        or (r.get("last_fingerprint") is not None and not isinstance(r["last_fingerprint"], str))
+        for wid, r in repairs.items()
     ):
         raise ValueError("Invalid persisted repair record")
 
 
 def _validate_integrations(state):
-    integrations = state.get("integrations")
-    if integrations is None:
+    if (integrations := state.get("integrations")) is None:
         return
     if not isinstance(integrations, dict) or any(
-        not _identity(integration_id)
-        or not isinstance(record, dict)
-        or record.get("state")
-        not in (
-            "preparing",
-            "integrating",
-            "integrated",
-            "conflict",
-            "accepted",
-            "acceptance_failed",
-            "integration_failed",
-            "stale",
-            "pruned",
-        )
-        or any(
-            not isinstance(record.get(field), str) or not record.get(field)
-            for field in ("task_id", "base_sha", "branch", "worktree")
-        )
-        or type(record.get("revision")) is not int
-        or record["revision"] < 1
-        or not isinstance(record.get("candidates"), list)
-        or not isinstance(record.get("candidate_heads"), dict)
-        or not isinstance(record.get("conflicts"), list)
-        for integration_id, record in integrations.items()
+        not _identity(iid)
+        or not isinstance(r, dict)
+        or r.get("state") not in _INT_STATES
+        or not _nonempty_strs(r, ("task_id", "base_sha", "branch", "worktree"))
+        or type(r.get("revision")) is not int
+        or r["revision"] < 1
+        or not isinstance(r.get("candidates"), list)
+        or not isinstance(r.get("candidate_heads"), dict)
+        or not isinstance(r.get("conflicts"), list)
+        for iid, r in integrations.items()
     ):
         raise ValueError("Invalid persisted integration record")
 
 
 def _validate_deliveries(state):
-    deliveries = state.get("deliveries")
-    if deliveries is None:
+    if (deliveries := state.get("deliveries")) is None:
         return
     if not isinstance(deliveries, dict) or any(
-        not _identity(delivery_id)
-        or not isinstance(record, dict)
-        or record.get("kind") not in ("local", "push", "pull_request")
-        or record.get("status") not in ("pending", "local", "delivered", "uncertain", "failed")
-        or not isinstance(record.get("attempts"), list)
-        or not isinstance(record.get("external_refs"), dict)
-        or not _identity(record.get("integration_id"))
-        for delivery_id, record in deliveries.items()
+        not _identity(did)
+        or not isinstance(r, dict)
+        or r.get("kind") not in ("local", "push", "pull_request")
+        or r.get("status") not in ("pending", "local", "delivered", "uncertain", "failed")
+        or not isinstance(r.get("attempts"), list)
+        or not isinstance(r.get("external_refs"), dict)
+        or not _identity(r.get("integration_id"))
+        for did, r in deliveries.items()
     ):
         raise ValueError("Invalid persisted delivery record")

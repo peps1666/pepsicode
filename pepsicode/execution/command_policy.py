@@ -20,19 +20,15 @@ def _command_grant_key(command: str, args: list[str], cwd: str) -> str:
 
 
 def task_command_key(permissions, command, args, cwd, environment=None, verification=False):
-    """Fingerprint the exact task, command, inputs and environment for a grant."""
-    task_context = task_workspace_state(current_scope(), permissions.workspace_root)
-    if task_context is None:
+    if (task_ctx := task_workspace_state(current_scope(), permissions.workspace_root)) is None:
         return None
-    task, workspace_digest = task_context
-    environment = dict(os.environ if environment is None else environment)
-    executable = shutil.which(command, path=environment.get("PATH"))
-    if executable is None:
+    task, ws_digest = task_ctx
+    env = dict(os.environ if environment is None else environment)
+    if (executable := shutil.which(command, path=env.get("PATH"))) is None:
         return None
-    executable = str(Path(executable).resolve())
-    executable_version = hashlib.sha256(Path(executable).read_bytes()).hexdigest()
+    exe_path = Path(executable).resolve()
     if verification:
-        environment.pop("PYTHONPYCACHEPREFIX", None)
+        env.pop("PYTHONPYCACHEPREFIX", None)
     return command_fingerprint(
         [
             task["id"],
@@ -42,10 +38,10 @@ def task_command_key(permissions, command, args, cwd, environment=None, verifica
             str(Path(cwd).resolve()),
             command,
             args,
-            workspace_digest,
-            executable,
-            executable_version,
-            environment,
+            ws_digest,
+            str(exe_path),
+            hashlib.sha256(exe_path.read_bytes()).hexdigest(),
+            env,
         ]
     )
 
@@ -59,32 +55,21 @@ def check_command(
     environment=None,
     verification=False,
 ) -> ApprovalOutcome:
-    """Check whether a command can run, returning a typed outcome."""
     if permissions.mode == PermissionMode.READ_ONLY or permissions.is_plan_mode:
         return ApprovalOutcome(decision=ApprovalDecision.DENY_ONCE)
     if permissions.mode == PermissionMode.FULL_ACCESS:
         return ApprovalOutcome(decision=ApprovalDecision.ALLOW_ONCE)
-    # 1. Path check on cwd
     path_outcome = permissions.check_path_access(command_cwd, "command_cwd")
     if path_outcome.is_denied or path_outcome.is_unavailable:
         return path_outcome
-
-    # 2. Explicit denial for this exact command and cwd always wins.
-    signature = format_command_signature(command, args)
-    grant_key = _command_grant_key(command, args, command_cwd)
+    signature, grant_key = format_command_signature(command, args), _command_grant_key(command, args, command_cwd)
     cached = permissions.store.lookup(ApprovalKind.COMMAND, grant_key)
     if cached is not None and cached.is_denied:
         return cached
-
     if permissions.mode == PermissionMode.TRUST_COMMANDS:
         return ApprovalOutcome(decision=ApprovalDecision.ALLOW_ONCE)
-
-    # 3. Mode-specific command risk / prompt policy
     if permissions.mode == PermissionMode.AUTO:
-        # Codex-style auto-approval: normal workspace commands run without
-        # prompting; high-risk, destructive, remote or system commands ask.
-        reason = classify_auto_command_risk(command, args)
-        if not reason:
+        if not (reason := classify_auto_command_risk(command, args)):
             return ApprovalOutcome(decision=ApprovalDecision.ALLOW_ONCE)
         summary = "pepsicode wants to run a high-risk command"
     elif permissions.mode == PermissionMode.ASK:
@@ -95,17 +80,13 @@ def check_command(
         )
         summary = "pepsicode wants approval for this command"
     else:
-        # Legacy DEFAULT mode keeps existing prompt behavior for direct callers.
-        reason = force_prompt_reason or classify_dangerous_command(command, args)
-        if not reason:
+        if not (reason := force_prompt_reason or classify_dangerous_command(command, args)):
             return ApprovalOutcome(decision=ApprovalDecision.ALLOW_ONCE)
         summary = (
-            "pepsicode wants to run a dangerous command"
-            if not force_prompt_reason
-            else "pepsicode wants approval for this command"
+            "pepsicode wants approval for this command"
+            if force_prompt_reason
+            else "pepsicode wants to run a dangerous command"
         )
-
-    # 4. Check allow cache
     try:
         task_key = permissions._task_command_key(command, args, command_cwd, environment, verification)
     except (OSError, ValueError):
@@ -114,11 +95,8 @@ def check_command(
         return ApprovalOutcome(ApprovalDecision.ALLOW_TASK)
     if cached is not None:
         return cached
-
-    # 5. Prompt
     if permissions.prompt is None and isinstance(permissions.approval, LocalApprovalBackend):
         return ApprovalOutcome(decision=ApprovalDecision.UNAVAILABLE)
-
     req = ApprovalRequest(
         kind=ApprovalKind.COMMAND,
         summary=summary,

@@ -6,6 +6,14 @@ import re
 
 ROLES = frozenset({"input", "output", "delete_target", "protected", "reference"})
 _PATH = re.compile(r"(?<![\w/])([\w./-]+\.(?:py|tsx?|jsx?|md|txt|csv|json|ya?ml|html|css|png|svg|pdf|docx))\b")
+_ROLE_RULES = (
+    (re.compile(r"(?:do not|don't|不要|禁止)\s*(?:create|generate|创建|生成)\s*$"), "reference"),
+    (re.compile(r"(?:remove|delete|删除|移除)\s*(?:the\s+)?$"), "delete_target"),
+    (re.compile(r"(?:do not (?:edit|modify)|preserve|keep unchanged|不要修改|禁止修改|保持不变)\s*$"), "protected"),
+    (re.compile(r"\bfrom\s*$|(?:从|读取|输入)\s*$"), "input"),
+    (re.compile(r"(?:\bto|rename\s+\S+\s+to|迁移到|重命名为)\s*$"), "output"),
+    (re.compile(r"(?:implement|create|write|generate|生成|创建|编写|实现)\s*(?:the\s+)?$"), "output"),
+)
 
 
 def file_mentions(text, input_id=None):
@@ -15,38 +23,30 @@ def file_mentions(text, input_id=None):
         if path.startswith(("/", "../")) or ".." in path.split("/"):
             continue
         before = re.split(r"[;；。\n]", text[: match.start()])[-1].lower()
-        # Restrict positive inference to clear local relationships. Ambiguous
-        # mentions remain reviewable references instead of hard requirements.
-        role = "reference"
-        if re.search(r"(?:do not|don't|不要|禁止)\s*(?:create|generate|创建|生成)\s*$", before):
-            role = "reference"
-        elif re.search(r"(?:remove|delete|删除|移除)\s*(?:the\s+)?$", before):
-            role = "delete_target"
-        elif re.search(r"(?:do not (?:edit|modify)|preserve|keep unchanged|不要修改|禁止修改|保持不变)\s*$", before):
-            role = "protected"
-        elif re.search(r"\bfrom\s*$|(?:从|读取|输入)\s*$", before):
-            role = "input"
-        elif re.search(r"(?:\bto|rename\s+\S+\s+to|迁移到|重命名为)\s*$", before) or re.search(
-            r"(?:implement|create|write|generate|生成|创建|编写|实现)\s*(?:the\s+)?$", before
-        ):
-            role = "output"
-        candidate = {
-            "path": path,
-            "role": role,
-            "source": "inferred",
-            "input_id": input_id,
-            "confirmed": role != "reference",
-            "basis": text[max(0, match.start() - 64) : match.end() + 32],
-        }
-        # An explicit deletion later in the same request supersedes a migration
-        # source mention; a bare subsequent reference cannot override a role.
+        role = next((r for pat, r in _ROLE_RULES if pat.search(before)), "reference")
         if path not in mentions or role != "reference":
-            mentions[path] = candidate
+            mentions[path] = {
+                "path": path,
+                "role": role,
+                "source": "inferred",
+                "input_id": input_id,
+                "confirmed": role != "reference",
+                "basis": text[max(0, match.start() - 64) : match.end() + 32],
+            }
     return list(mentions.values())
 
 
 def artifact_requirements(text):
     return [item for item in file_mentions(text) if item["role"] == "output" and item["confirmed"]]
+
+
+def _drop_inferred_criteria(task, paths):
+    sources = task.get("criterion_sources", {})
+    task["criteria"] = [
+        c
+        for c in task["criteria"]
+        if not (c.get("path") in paths and sources.get(c["id"], {}).get("source") == "inferred")
+    ]
 
 
 def correct_file_roles(task, roles, *, reason, instruction_id=None):
@@ -86,12 +86,7 @@ def correct_file_roles(task, roles, *, reason, instruction_id=None):
             required = task.get("requirements", {}).get("artifacts", [])
             if path in required:
                 required.remove(path)
-        sources = task.get("criterion_sources", {})
-        task["criteria"] = [
-            c
-            for c in task["criteria"]
-            if not (c.get("path") == path and sources.get(c["id"], {}).get("source") == "inferred")
-        ]
+        _drop_inferred_criteria(task, {path})
     task["file_mentions"] = list(mentions.values())
     task["required_artifacts"] = list(artifacts.values())
     task["revision"] += 1
@@ -103,23 +98,16 @@ def migrate_file_contract(task):
     """Downgrade only legacy inference; never erase explicit caller constraints."""
     if task.get("file_contract_version", 1) >= 2:
         return False
-    inferred = [item for item in task.get("required_artifacts", []) if item.get("source") == "inferred"]
+    req = task.get("required_artifacts", [])
+    inferred = [item for item in req if item.get("source") == "inferred"]
     task["file_mentions"] = [
         {**item, "role": "reference", "confirmed": False, "basis": "legacy inferred existence requires review"}
         for item in inferred
     ]
-    task["required_artifacts"] = [
-        item for item in task.get("required_artifacts", []) if item.get("source") != "inferred"
-    ]
+    task["required_artifacts"] = [item for item in req if item.get("source") != "inferred"]
     task["file_contract_version"] = 2
     if inferred:
-        paths = {item["path"] for item in inferred}
-        sources = task.get("criterion_sources", {})
-        task["criteria"] = [
-            c
-            for c in task["criteria"]
-            if not (c.get("path") in paths and sources.get(c["id"], {}).get("source") == "inferred")
-        ]
+        _drop_inferred_criteria(task, {item["path"] for item in inferred})
         task["legacy_evidence"] = task.get("evidence", [])
         task.update(evidence=[], acceptance=None, assurance="needs_recheck")
         if task["status"] == "complete":

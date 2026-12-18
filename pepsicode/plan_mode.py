@@ -1,9 +1,6 @@
-"""The Plan state machine and its tool and local-command boundaries."""
-
 from __future__ import annotations
 
 import os
-import sys
 import time
 import uuid
 from collections.abc import Callable
@@ -12,13 +9,13 @@ from pathlib import Path
 from typing import Any
 
 from pepsicode.approval import ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest
+from pepsicode.approval.store import _is_within_directory, _normalize_path
 
 
 class PermissionMode(str, Enum):
     ASK = "ask"
     AUTO = "auto"
     FULL_ACCESS = "full_access"
-    # Kept for QQ read-only mode, legacy session restore, and low-level tests.
     READ_ONLY = "read_only"
     TRUST_COMMANDS = "trust_commands"
     DEFAULT = "default"
@@ -26,13 +23,6 @@ class PermissionMode(str, Enum):
 
 
 def normalize_access_mode(mode: PermissionMode | str, *, allow_read_only: bool = True) -> PermissionMode:
-    """Normalize a user or persisted access mode to the canonical 3-mode model.
-
-    Legacy ``trust_commands`` maps to ``auto`` (never escalates to
-    ``full_access``) and legacy ``default`` maps to ``ask``. ``read_only`` is
-    retained when ``allow_read_only=True`` so QQ read-only configs and legacy
-    read-only sessions keep strict read-only boundaries.
-    """
     try:
         candidate = PermissionMode(mode)
     except ValueError as error:
@@ -50,35 +40,22 @@ def normalize_access_mode(mode: PermissionMode | str, *, allow_read_only: bool =
 
 _PLAN_CONTROL_TOOLS = frozenset({"ask_user", "task", "exit_plan_mode"})
 _PLAN_FILE_WRITE_TOOLS = frozenset({"write_file", "edit_file"})
-
-# Prefix applied by ``pepsicode.mcp`` to every MCP-backed tool alias.
+_READ_ONLY_DENIED_CMDS = (["/worktree", "create"], ["/worktree", "exit"], ["/worktree", "cleanup"], ["/hooks", "trust"])
+_PLAN_BLOCKED_PREFIXES = (
+    "/transcript-save",
+    "/resume",
+    "/worktree create",
+    "/worktree enter",
+    "/worktree exit",
+    "/worktree cleanup",
+)
 MCP_TOOL_PREFIX = "mcp__"
-
-
-def _normalize_path(target_path: str) -> str:
-    return str(Path(target_path).resolve())
-
-
-def _is_within_directory(root: str, target: str) -> bool:
-    """Check if target is within root directory (case-insensitive on Windows)."""
-    try:
-        resolved_target = Path(target).resolve()
-        resolved_root = Path(root).resolve()
-        if sys.platform == "win32":
-            target_str = str(resolved_target).lower()
-            root_str = str(resolved_root).lower()
-            return target_str == root_str or target_str.startswith(root_str + os.sep)
-        resolved_target.relative_to(resolved_root)
-        return True
-    except ValueError:
-        return False
 
 
 class PlanModeController:
     def __init__(self, workspace_root: str, mode: PermissionMode | str):
         self.workspace_root = workspace_root
-        self.mode = PermissionMode(mode)
-        self.previous_mode = self.mode
+        self.mode = self.previous_mode = PermissionMode(mode)
         self.plan_file_path: str | None = None
         self._plan_followup: str | None = None
 
@@ -98,12 +75,14 @@ class PlanModeController:
         return self.mode == PermissionMode.PLAN
 
     def enter_plan_mode(self) -> str:
-        """Enter plan mode and return the sole writable plan path."""
         if not self.is_plan_mode:
             self.previous_mode = self.mode
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            suffix = uuid.uuid4().hex[:8]
-            plan_path = Path(self.workspace_root) / ".pepsi-code" / "plans" / f"plan-{stamp}-{suffix}.md"
+            plan_path = (
+                Path(self.workspace_root)
+                / ".pepsi-code"
+                / "plans"
+                / f"plan-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.md"
+            )
             self.plan_file_path = str(plan_path.resolve())
             if not _is_within_directory(self.workspace_root, self.plan_file_path):
                 self.plan_file_path = None
@@ -113,14 +92,11 @@ class PlanModeController:
         return self.plan_file_path
 
     def leave_plan_mode(self) -> None:
-        """Leave Plan without approving or executing it; retain the file on disk."""
         if self.is_plan_mode:
             self.mode = self.previous_mode
-            self.plan_file_path = None
-            self._plan_followup = None
+            self.plan_file_path = self._plan_followup = None
 
     def restore_plan_state(self, mode: str | None, plan_file_path: str | None) -> None:
-        """Restore a persisted plan state after validating its workspace path."""
         if mode != PermissionMode.PLAN.value or not plan_file_path:
             return
         candidate = _normalize_path(plan_file_path)
@@ -132,38 +108,32 @@ class PlanModeController:
         self.plan_file_path = candidate
 
     def _is_exact_plan_file(self, target_path: str) -> bool:
-        if not self.plan_file_path or not target_path:
-            return False
-        return os.path.normcase(_normalize_path(target_path)) == os.path.normcase(_normalize_path(self.plan_file_path))
+        return bool(
+            self.plan_file_path
+            and target_path
+            and os.path.normcase(_normalize_path(target_path)) == os.path.normcase(_normalize_path(self.plan_file_path))
+        )
 
     def ensure_tool_allowed(self, tool: Any, parsed: Any, tool_name: str, is_read_only: bool) -> None:
-        if self.is_plan_mode and tool_name.startswith(MCP_TOOL_PREFIX) and not is_read_only:
-            raise RuntimeError(f"Plan mode denied tool '{tool_name}'. Only read-only MCP tools are allowed.")
-
         if not self.is_plan_mode:
             return
-
+        if tool_name.startswith(MCP_TOOL_PREFIX) and not is_read_only:
+            raise RuntimeError(f"Plan mode denied tool '{tool_name}'. Only read-only MCP tools are allowed.")
         if tool_name in _PLAN_CONTROL_TOOLS:
-            if tool_name == "task" and isinstance(parsed, dict):
-                if tool.modifies_workspace(parsed):
-                    raise RuntimeError("Plan mode only allows read-only sub-agents")
+            if tool_name == "task" and isinstance(parsed, dict) and tool.modifies_workspace(parsed):
+                raise RuntimeError("Plan mode only allows read-only sub-agents")
             return
-
         if is_read_only:
             return
-
         if tool_name in _PLAN_FILE_WRITE_TOOLS and isinstance(parsed, dict):
-            target = str(parsed.get("path") or parsed.get("file_path") or "")
-            if self._is_exact_plan_file(target):
+            if self._is_exact_plan_file(str(parsed.get("path") or parsed.get("file_path") or "")):
                 return
-
         raise RuntimeError(
             f"Plan mode denied tool '{tool_name}'. Only read-only tools, explore/plan sub-agents, "
             "ask_user, exit_plan_mode, and writes to the active plan file are allowed."
         )
 
     def ensure_local_command_allowed(self, user_input: str) -> None:
-        """Block local slash-command side doors while Plan mode is active."""
         parts = user_input.casefold().split()
         if parts[:2] == ["/skills", "install"]:
             if self.is_plan_mode:
@@ -176,46 +146,23 @@ class PlanModeController:
                     "当前为 read_only（只读）权限，不能安装 Skill。"
                     "请通过 /permissions 选择允许命令审批的权限模式后重试。"
                 )
-        if self.mode == PermissionMode.READ_ONLY:
-            if parts[:2] in (
-                ["/worktree", "create"],
-                ["/worktree", "exit"],
-                ["/worktree", "cleanup"],
-                ["/hooks", "trust"],
-            ):
-                raise RuntimeError(f"Read-only mode denied local command: {user_input}")
+        if self.mode == PermissionMode.READ_ONLY and parts[:2] in _READ_ONLY_DENIED_CMDS:
+            raise RuntimeError(f"Read-only mode denied local command: {user_input}")
         if not self.is_plan_mode:
             return
         text = user_input.strip()
-        command_parts = text.casefold().split()
-        is_hook_trust = len(command_parts) >= 2 and command_parts[:2] == ["/hooks", "trust"]
+        cmd = text.casefold().split()
         blocked = (
-            (
-                bool(command_parts)
-                and command_parts[0] == "/model"
-                and len(command_parts) > 1
-                and command_parts[1:] not in (["list"], ["refresh"])
-            )
-            or (bool(command_parts) and command_parts[0] == "/effort" and len(command_parts) > 1)
-            or (
-                bool(command_parts)
-                and command_parts[0] == "/provider"
-                and len(command_parts) > 1
-                and command_parts[1:] != ["list"]
-            )
-            or text.startswith("/transcript-save")
-            or text.startswith("/resume")
-            or text.startswith("/worktree create")
-            or text.startswith("/worktree enter")
-            or text.startswith("/worktree exit")
-            or text.startswith("/worktree cleanup")
-            or is_hook_trust
+            (len(cmd) > 1 and cmd[0] == "/model" and cmd[1:] not in (["list"], ["refresh"]))
+            or (len(cmd) > 1 and cmd[0] == "/effort")
+            or (len(cmd) > 1 and cmd[0] == "/provider" and cmd[1:] != ["list"])
+            or text.startswith(_PLAN_BLOCKED_PREFIXES)
+            or cmd[:2] == ["/hooks", "trust"]
         )
         if blocked:
             raise RuntimeError(f"Plan mode denied local command: {text}")
 
     def request_plan_approval(self, request_approval: Callable[[ApprovalRequest], ApprovalOutcome]) -> dict[str, str]:
-        """Show the active plan for approval and update the mode atomically."""
         if not self.is_plan_mode:
             return {"status": "error", "message": "Not currently in Plan mode."}
         if not self.plan_file_path:
@@ -223,23 +170,21 @@ class PlanModeController:
         plan_path = Path(self.plan_file_path)
         if not plan_path.is_file():
             return {"status": "error", "message": "The plan file does not exist yet."}
-        content = plan_path.read_text(encoding="utf-8").strip()
-        if not content:
+        if not (content := plan_path.read_text(encoding="utf-8").strip()):
             return {"status": "error", "message": "The plan file is empty."}
-
-        req = ApprovalRequest(
-            kind=ApprovalKind.PLAN,
-            summary="Review the implementation plan",
-            details=[f"plan: {self.plan_file_path}", "", content],
-            scope=self.plan_file_path,
-            choices=[
-                {"key": "1", "label": "approve and execute", "decision": "allow_once"},
-                {"key": "2", "label": "request changes", "decision": "deny_with_feedback"},
-                {"key": "3", "label": "keep planning", "decision": "deny_once"},
-            ],
+        outcome = request_approval(
+            ApprovalRequest(
+                kind=ApprovalKind.PLAN,
+                summary="Review the implementation plan",
+                details=[f"plan: {self.plan_file_path}", "", content],
+                scope=self.plan_file_path,
+                choices=[
+                    {"key": "1", "label": "approve and execute", "decision": "allow_once"},
+                    {"key": "2", "label": "request changes", "decision": "deny_with_feedback"},
+                    {"key": "3", "label": "keep planning", "decision": "deny_once"},
+                ],
+            )
         )
-        outcome = request_approval(req)
-
         if outcome.is_unavailable:
             return {
                 "status": "error",
@@ -253,18 +198,14 @@ class PlanModeController:
                 f"{content}"
             )
             return {"status": "approved", "message": "Plan approved. Exiting Plan mode."}
-        if outcome.decision == ApprovalDecision.DENY_WITH_FEEDBACK:
-            feedback = outcome.feedback
-            if feedback:
-                self._plan_followup = (
-                    "Revise the plan and TDD test cases in the plan file using this feedback, "
-                    "then call exit_plan_mode again for review:\n\n"
-                    f"{feedback}"
-                )
-                return {"status": "feedback", "message": "Plan changes requested."}
+        if outcome.decision == ApprovalDecision.DENY_WITH_FEEDBACK and outcome.feedback:
+            self._plan_followup = (
+                "Revise the plan and TDD test cases in the plan file using this feedback, "
+                f"then call exit_plan_mode again for review:\n\n{outcome.feedback}"
+            )
+            return {"status": "feedback", "message": "Plan changes requested."}
         return {"status": "pending", "message": "Plan was not approved; Plan mode remains active."}
 
     def consume_plan_followup(self) -> str | None:
-        followup = self._plan_followup
-        self._plan_followup = None
+        followup, self._plan_followup = self._plan_followup, None
         return followup

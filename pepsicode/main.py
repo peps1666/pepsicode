@@ -11,66 +11,67 @@ if TYPE_CHECKING:
     from pepsicode.tui.types import TranscriptEntry
     from pepsicode.types import ChatMessage
 
-# Defer session, tool, hook, and TUI imports until a command needs them while
-# preserving compatibility attributes for callers and test monkeypatches.
-_EXPORTS: dict[str, str] = {
-    "TraceManager": "pepsicode.agents.trace",
-    "expand_prompt_command": "pepsicode.cli.cli_commands",
-    "try_handle_local_command": "pepsicode.cli.cli_commands",
-    "_print_hook_notifications": "pepsicode.cli.entrypoint",
-    "_render_banner": "pepsicode.cli.entrypoint",
-    "_render_quick_start": "pepsicode.cli.entrypoint",
-    "parse_args": "pepsicode.cli.entrypoint",
-    "report_config_failure": "pepsicode.cli.entrypoint",
-    "restore_worktree_hint": "pepsicode.cli.entrypoint",
-    "shutdown_runtime": "pepsicode.cli.entrypoint",
-    "parse_local_tool_shortcut": "pepsicode.cli.local_tool_shortcuts",
-    "maybe_handle_management_command": "pepsicode.cli.manage_cli",
-    "_append_transcript": "pepsicode.cli.pipe_runner",
-    "_make_cli_permission_prompt": "pepsicode.cli.pipe_runner",
-    "_save_transcript_file": "pepsicode.cli.pipe_runner",
-    "run_pipe": "pepsicode.cli.pipe_runner",
-    "load_runtime_config": "pepsicode.config",
-    "load_history_entries": "pepsicode.context.history",
-    "save_history_entries": "pepsicode.context.history",
-    "PROMPT_FORMAT_VERSION": "pepsicode.context.prompt",
-    "build_session_prompt": "pepsicode.context.prompt",
-    "run_agent_turn": "pepsicode.core.agent_loop",
-    "create_new_session": "pepsicode.core.session",
-    "get_latest_session": "pepsicode.core.session",
-    "load_session": "pepsicode.core.session",
-    "same_workspace": "pepsicode.core.session",
-    "save_session": "pepsicode.core.session",
-    "checkout_entry": "pepsicode.core.session_tree",
-    "copy_session": "pepsicode.core.session_tree",
-    "format_tree": "pepsicode.core.session_tree",
-    "prepare_regeneration": "pepsicode.core.session_tree",
-    "record_messages": "pepsicode.core.session_tree",
-    "recording_session": "pepsicode.core.session_tree",
-    "run_verified_turn": "pepsicode.core.verification",
-    "HookContext": "pepsicode.hooks",
-    "HookEvent": "pepsicode.hooks",
-    "create_hook_engine": "pepsicode.hooks",
-    "AnthropicModelAdapter": "pepsicode.llm.anthropic_adapter",
-    "MockModelAdapter": "pepsicode.llm.mock_model",
-    "refresh_model_catalog": "pepsicode.llm.model_discovery",
-    "model_settings_snapshot": "pepsicode.llm.providers",
-    "PermissionManager": "pepsicode.permissions",
-    "RuntimeFactories": "pepsicode.runtime_bootstrap",
-    "assemble_runtime": "pepsicode.runtime_bootstrap",
-    "ToolContext": "pepsicode.tooling",
-    "create_default_tool_registry": "pepsicode.tools",
-    "run_tty_app": "pepsicode.tui.app",
-    "format_transcript_text": "pepsicode.tui.transcript",
-    "TranscriptEntry": "pepsicode.tui.types",
-    "ChatMessage": "pepsicode.types",
-    "resolve_tool_path": "pepsicode.workspace",
-}
+_EXPORT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("pepsicode.agents.trace", ("TraceManager",)),
+    ("pepsicode.cli.cli_commands", ("expand_prompt_command", "try_handle_local_command")),
+    (
+        "pepsicode.cli.entrypoint",
+        (
+            "_print_hook_notifications",
+            "_render_banner",
+            "_render_quick_start",
+            "parse_args",
+            "report_config_failure",
+            "restore_worktree_hint",
+            "shutdown_runtime",
+        ),
+    ),
+    ("pepsicode.cli.local_tool_shortcuts", ("parse_local_tool_shortcut",)),
+    ("pepsicode.cli.manage_cli", ("maybe_handle_management_command",)),
+    (
+        "pepsicode.cli.pipe_runner",
+        ("_append_transcript", "_make_cli_permission_prompt", "_save_transcript_file", "run_pipe"),
+    ),
+    ("pepsicode.config", ("load_runtime_config",)),
+    ("pepsicode.context.history", ("load_history_entries", "save_history_entries")),
+    ("pepsicode.context.prompt", ("PROMPT_FORMAT_VERSION", "build_session_prompt")),
+    ("pepsicode.core.agent_loop", ("run_agent_turn",)),
+    (
+        "pepsicode.core.session",
+        ("create_new_session", "get_latest_session", "load_session", "same_workspace", "save_session"),
+    ),
+    (
+        "pepsicode.core.session_tree",
+        (
+            "checkout_entry",
+            "copy_session",
+            "format_tree",
+            "prepare_regeneration",
+            "record_messages",
+            "recording_session",
+        ),
+    ),
+    ("pepsicode.core.verification", ("run_verified_turn",)),
+    ("pepsicode.hooks", ("HookContext", "HookEvent", "create_hook_engine")),
+    ("pepsicode.llm.anthropic_adapter", ("AnthropicModelAdapter",)),
+    ("pepsicode.llm.mock_model", ("MockModelAdapter",)),
+    ("pepsicode.llm.model_discovery", ("refresh_model_catalog",)),
+    ("pepsicode.llm.providers", ("model_settings_snapshot",)),
+    ("pepsicode.permissions", ("PermissionManager",)),
+    ("pepsicode.runtime_bootstrap", ("RuntimeFactories", "assemble_runtime")),
+    ("pepsicode.tooling", ("ToolContext",)),
+    ("pepsicode.tools", ("create_default_tool_registry",)),
+    ("pepsicode.tui.app", ("run_tty_app",)),
+    ("pepsicode.tui.transcript", ("format_transcript_text",)),
+    ("pepsicode.tui.types", ("TranscriptEntry",)),
+    ("pepsicode.types", ("ChatMessage",)),
+    ("pepsicode.workspace", ("resolve_tool_path",)),
+)
+_EXPORTS: dict[str, str] = {name: module for module, names in _EXPORT_GROUPS for name in names}
 
 
 def __getattr__(name: str) -> Any:
-    module = _EXPORTS.get(name)
-    if module is None:
+    if (module := _EXPORTS.get(name)) is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     value = getattr(import_module(module), name)
     globals()[name] = value
@@ -78,12 +79,9 @@ def __getattr__(name: str) -> Any:
 
 
 def _attr(name: str) -> Any:
-    if name in globals():
-        return globals()[name]
-    return __getattr__(name)
+    return globals()[name] if name in globals() else __getattr__(name)
 
 
-# 当地命令处理器：处理以 "/" 开头的命令，如 "/tools" 列出可用工具，或其他自定义命令
 def _handle_local_command(
     user_input: str,
     tools: Any,
@@ -100,7 +98,7 @@ def _handle_local_command(
         return "\n".join(f"{tool.name}: {tool.description}" for tool in tools.list())
     if user_input == "/hooks" or user_input.startswith("/hooks "):
         return hook_engine.handle_command(user_input) if hook_engine is not None else "Hooks are unavailable."
-    local_result: str | None = _attr("try_handle_local_command")(
+    return _attr("try_handle_local_command")(
         user_input,
         tools=tools,
         permissions=permissions,
@@ -110,11 +108,9 @@ def _handle_local_command(
         context_manager=context_manager,
         cwd=cwd or getattr(permissions, "cwd", None),
     )
-    return local_result
 
 
 def _prepare_tty_startup_permissions(permissions: PermissionManager, cwd: str, resume_session: str | None) -> None:
-    """Set the effective mode before startup hooks and the welcome banner run."""
     if resume_session:
         session = (
             _attr("get_latest_session")(workspace=str(Path(cwd).resolve()))
@@ -133,31 +129,25 @@ def main() -> None:
         from pepsicode.service.cli import main as service_main
 
         raise SystemExit(service_main(sys.argv[2:]))
-
     if len(sys.argv) > 1 and sys.argv[1] == "acp":
         from pepsicode.acp.__main__ import main as acp_main
 
         raise SystemExit(acp_main(sys.argv[2:]))
 
     args = _attr("parse_args")()
-
     if getattr(args, "acp", False):
         from pepsicode.acp import run_acp_stdio
 
         raise SystemExit(run_acp_stdio(log_level=args.log_level))
 
-    # Initialize logging
     from pepsicode.logging_config import get_logger, setup_logging
 
-    # The interactive renderer owns the terminal; diagnostics remain in pepsicode.log.
     setup_logging(level=args.log_level, log_to_console=not sys.stdin.isatty())
-
     if args.validate_config:
         from pepsicode.config import format_config_diagnostic
 
         print(format_config_diagnostic())
         return
-
     if args.install:
         from pepsicode.cli.install import main as install_main
 
@@ -165,9 +155,7 @@ def main() -> None:
         return
 
     cwd = str(Path.cwd())
-    argv = sys.argv[1:]
-
-    if _attr("maybe_handle_management_command")(cwd, [arg for arg in argv if not arg.startswith("--")]):
+    if _attr("maybe_handle_management_command")(cwd, [arg for arg in sys.argv[1:] if not arg.startswith("--")]):
         return
 
     def prepare_permissions(permissions: PermissionManager) -> None:
@@ -190,17 +178,18 @@ def main() -> None:
         prepare_permissions=prepare_permissions,
         config_failed=_attr("report_config_failure"),
     )
-    runtime = services.runtime
-    tools = services.tools
-    permissions = services.permissions
-    hook_engine = services.hook_engine
-    memory_mgr = services.memory_manager
+    runtime, tools, permissions, hook_engine, memory_mgr = (
+        services.runtime,
+        services.tools,
+        services.permissions,
+        services.hook_engine,
+        services.memory_manager,
+    )
     logger = get_logger("main")
     if runtime:
         logger.info("Context manager initialized for model: %s", runtime.get("model", "unknown"))
     logger.info("Memory manager initialized")
-    worktree_session_hint = _attr("restore_worktree_hint")(cwd)
-
+    worktree_hint = _attr("restore_worktree_hint")(cwd)
     messages: list[ChatMessage] = [
         {
             "role": "system",
@@ -218,9 +207,8 @@ def main() -> None:
             ),
         }
     ]
-    history = _attr("load_history_entries")()
-    transcript: list[TranscriptEntry] = []
-
+    history, transcript = _attr("load_history_entries")(), []  # type: ignore[var-annotated]
+    _: list[TranscriptEntry] = transcript
     print(
         _attr("_render_banner")(
             runtime,
@@ -234,10 +222,9 @@ def main() -> None:
             },
         )
     )
-    if worktree_session_hint:
-        print(worktree_session_hint)
+    if worktree_hint:
+        print(worktree_hint)
     _attr("_print_hook_notifications")(hook_engine)
-
     if os.environ.get("PEPSI_CODE_SHOW_GUIDE", "") == "1":
         print(_attr("_render_quick_start")())
     elif sys.stdin.isatty():

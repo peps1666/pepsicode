@@ -45,7 +45,7 @@ class QueuedInput:
         if (
             not isinstance(self.answer_to, (tuple, list))
             or len(self.answer_to) > 12
-            or any(not isinstance(item, str) or not 0 < len(item) <= 128 for item in self.answer_to)
+            or any(not isinstance(i, str) or not 0 < len(i) <= 128 for i in self.answer_to)
             or len(set(self.answer_to)) != len(self.answer_to)
             or (self.answer_to and self.mode != "steer")
         ):
@@ -53,42 +53,37 @@ class QueuedInput:
         object.__setattr__(self, "answer_to", tuple(self.answer_to))
 
     def payload(self):
-        result = asdict(self)
+        res = asdict(self)
         if not self.answer_to:
-            result.pop("answer_to")
+            res.pop("answer_to")
         if not self.external:
-            result.pop("external")
-        return result
+            res.pop("external")
+        return res
 
     def message(self) -> ChatMessage:
-        message: ChatMessage = {
-            "role": "user",
-            "content": self.content,
-            "source": {"kind": "steering" if self.mode == "steer" else "human", "id": self.id, "mode": self.mode},
-        }
+        src: dict = (
+            {"kind": "external-event", "id": self.id}
+            if self.external
+            else {
+                "kind": "steering" if self.mode == "steer" else "human",
+                "id": self.id,
+                "mode": self.mode,
+                **({"answerTo": list(self.answer_to)} if self.answer_to else {}),
+            }
+        )
+        msg: ChatMessage = {"role": "user", "content": self.content, "source": src}
         if self.display_content is not None:
-            message["displayContent"] = self.display_content
+            msg["displayContent"] = self.display_content
         if self.command_path is not None:
-            message["commandPath"] = self.command_path
-        if self.answer_to:
-            message["source"]["answerTo"] = list(self.answer_to)
+            msg["commandPath"] = self.command_path
         if self.external:
-            message["internal"] = True
-            message["source"] = {"kind": "external-event", "id": self.id}
-        return message
+            msg["internal"] = True
+        return msg
 
 
 class TurnInputQueue:
-    """Serialize admission, delivery and settlement so accepted input cannot vanish.
-
-    The listener receives ordered snapshots. It must only schedule UI updates,
-    never wait for the agent or mutate this queue.
-    """
-
     def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self._pending: list[QueuedInput] = []
-        self._accepting = False
+        self._lock, self._pending, self._accepting = threading.RLock(), [], False
         self._listener: Callable[[dict], None] | None = None
         self._session = None
         self._claimed: dict[str, QueuedInput] = {}
@@ -100,26 +95,24 @@ class TurnInputQueue:
     @contextmanager
     def wake_on_steering(self, callback, *, stop_worker):
         with self._lock:
-            self._steering_wakeup = callback
-            self._worker_stop = stop_worker
+            self._steering_wakeup, self._worker_stop = callback, stop_worker
         try:
             yield
         finally:
             with self._lock:
-                self._steering_wakeup = None
-                self._worker_stop = None
+                self._steering_wakeup = self._worker_stop = None
 
     def stop_worker(self, trace_id: str) -> str:
         with self._lock:
-            callback = self._worker_stop
-        if callback is None:
+            cb = self._worker_stop
+        if cb is None:
             raise ValueError("No active orchestration run")
-        return callback(trace_id)
+        return cb(trace_id)
 
     @property
     def has_steering(self):
         with self._lock:
-            return any(item.mode == "steer" for item in self._pending)
+            return any(i.mode == "steer" for i in self._pending)
 
     def bind_session(self, session):
         with self._lock:
@@ -128,18 +121,22 @@ class TurnInputQueue:
             if self._accepting and self._session is not None:
                 raise ValueError("Cannot switch the durable inbox while it is running")
             saved = session.task_control.get("inbox", {})
-            admitted = {m.get("source", {}).get("id") for m in session.messages}
-            admitted.update(n["message"].get("source", {}).get("id") for n in session.tree.get("nodes", []))
-            pending = [QueuedInput(**item) for item in saved.get("pending", [])]
-            pending += [QueuedInput(**item) for item in saved.get("claimed", []) if item["id"] not in admitted]
-            if len({item.id for item in pending}) != len(pending):
+            admitted = {m.get("source", {}).get("id") for m in session.messages} | {
+                n["message"].get("source", {}).get("id") for n in session.tree.get("nodes", [])
+            }
+            pending = [QueuedInput(**i) for i in saved.get("pending", [])] + [
+                QueuedInput(**i) for i in saved.get("claimed", []) if i["id"] not in admitted
+            ]
+            if len({i.id for i in pending}) != len(pending):
                 raise ValueError("Duplicate persisted inbox identity")
             unbound = self._session is None
             self._session = session
             self._pending = pending + self._pending if unbound else pending
-            self._claimed = {}
-            self._returned = [QueuedInput(**item) for item in saved.get("returned", [])]
-            self._returned_notified = set()
+            self._claimed, self._returned, self._returned_notified = (
+                {},
+                [QueuedInput(**i) for i in saved.get("returned", [])],
+                set(),
+            )
 
     @contextmanager
     def _mutation(self):
@@ -159,21 +156,20 @@ class TurnInputQueue:
 
         with edit_control(session=self._session) as control:
             control["inbox"] = {
-                "pending": [item.payload() for item in self._pending],
-                "claimed": [item.payload() for item in self._claimed.values()],
-                "returned": [item.payload() for item in self._returned],
+                "pending": [i.payload() for i in self._pending],
+                "claimed": [i.payload() for i in self._claimed.values()],
+                "returned": [i.payload() for i in self._returned],
             }
-            task = control.get("task")
-            if task:
-                for item in self._pending:
-                    if item.mode == "steer" and not item.external:
-                        apply_user_instruction(task, item.id, item.content, delivered=False)
-                return_user_instructions(task, {item.id for item in self._returned})
+            if task := control.get("task"):
+                for i in self._pending:
+                    if i.mode == "steer" and not i.external:
+                        apply_user_instruction(task, i.id, i.content, delivered=False)
+                return_user_instructions(task, {i.id for i in self._returned})
 
     def acknowledge(self, items):
         with self._mutation():
-            for item in items:
-                self._claimed.pop(item.id, None)
+            for i in items:
+                self._claimed.pop(i.id, None)
             self._persist()
 
     @property
@@ -185,8 +181,7 @@ class TurnInputQueue:
         with self._mutation():
             if self._accepting:
                 raise ValueError("An input queue is already running")
-            self._listener = listener
-            self._accepting = True
+            self._listener, self._accepting = listener, True
             self._publish()
             if self._returned:
                 self._publish(returned=self._returned, remember_returned=False)
@@ -201,27 +196,25 @@ class TurnInputQueue:
         answer_to=(),
         external_id: str | None = None,
     ) -> QueuedInput | None:
-        if not isinstance(content, str) or not content.strip():
+        if not isinstance(content, str) or not (content := content.strip()):
             raise ValueError("Input must contain text")
-        content = content.strip()
         if mode not in ("steer", "follow_up"):
             raise ValueError("Input mode must be steer or follow_up")
         if content.startswith("/") and command_path is None:
             raise ValueError("Run slash commands after the current task finishes")
-        expanded = command_path is not None
-        limit = MAX_EXPANDED_INPUT_CHARACTERS if expanded else MAX_INPUT_CHARACTERS
+        limit = MAX_EXPANDED_INPUT_CHARACTERS if command_path is not None else MAX_INPUT_CHARACTERS
         if len(content) > limit:
             raise ValueError(f"Queued input exceeds {limit} characters")
         if display_content is not None and len(display_content) > MAX_INPUT_CHARACTERS:
             raise ValueError(f"Queued invocation exceeds {MAX_INPUT_CHARACTERS} characters")
         with self._mutation():
             if external_id is not None:
-                for item in [*self._pending, *self._claimed.values()]:
-                    if item.id == external_id:
-                        return item
+                if existing := next(
+                    (i for i in [*self._pending, *self._claimed.values()] if i.id == external_id), None
+                ):
+                    return existing
                 if self._session and any(
-                    node["message"].get("source", {}).get("id") == external_id
-                    for node in self._session.tree.get("nodes", [])
+                    n["message"].get("source", {}).get("id") == external_id for n in self._session.tree.get("nodes", [])
                 ):
                     return None
             if not self._accepting:
@@ -251,36 +244,29 @@ class TurnInputQueue:
         from pepsicode.core.task_control import pending_questions
 
         with self._session._tree_lock:
-            control = self._session.task_control
-            task_id = (control.get("task") or {}).get("id")
+            ctrl = self._session.task_control
+            tid = (ctrl.get("task") or {}).get("id")
             waiting = {
-                row["trace_id"]
-                for row in (control.get("orchestration") or {}).get("work", [])
-                if row["task_id"] == task_id and row["state"] == "waiting_user"
+                r["trace_id"]
+                for r in (ctrl.get("orchestration") or {}).get("work", [])
+                if r["task_id"] == tid and r["state"] == "waiting_user"
             }
-            pending = {
-                question["id"]
-                for question in pending_questions(control, task_id)
-                if question.get("trace_id") in waiting
-            }
-        reserved = {key for entry in [*self._pending, *self._claimed.values()] for key in entry.answer_to}
+            pending = {q["id"] for q in pending_questions(ctrl, tid) if q.get("trace_id") in waiting}
+        reserved = {k for e in [*self._pending, *self._claimed.values()] for k in e.answer_to}
         if not set(item.answer_to) <= pending - reserved:
             raise ValueError("A question is no longer pending or already has a queued answer")
 
     def take_steering(self) -> list[QueuedInput]:
         with self._mutation():
-            selected = [item for item in self._pending if item.mode == "steer"]
-            if selected:
-                self._pending = [item for item in self._pending if item.mode != "steer"]
+            if selected := [i for i in self._pending if i.mode == "steer"]:
+                self._pending = [i for i in self._pending if i.mode != "steer"]
                 self._publish(delivered=selected)
             return selected
 
     def next_or_close(self) -> list[QueuedInput]:
-        """After verification, take steering or one follow-up; otherwise close."""
         with self._mutation():
-            selected = [item for item in self._pending if item.mode == "steer"]
-            if selected:
-                self._pending = [item for item in self._pending if item.mode != "steer"]
+            if selected := [i for i in self._pending if i.mode == "steer"]:
+                self._pending = [i for i in self._pending if i.mode != "steer"]
             elif self._pending:
                 selected = [self._pending.pop(0)]
             else:
@@ -290,10 +276,9 @@ class TurnInputQueue:
 
     def remove(self, item_id: str) -> bool:
         with self._mutation():
-            selected = [item for item in self._pending if item.id == item_id]
-            if not selected:
+            if not (selected := [i for i in self._pending if i.id == item_id]):
                 return False
-            self._pending = [item for item in self._pending if item.id != item_id]
+            self._pending = [i for i in self._pending if i.id != item_id]
             self._publish(returned=selected)
             return True
 
@@ -302,27 +287,27 @@ class TurnInputQueue:
             if not self._accepting and not self._pending:
                 return
             self._accepting = False
-            returned = [item for item in self._pending if not item.external]
-            self._pending = [item for item in self._pending if item.external]
+            returned = [i for i in self._pending if not i.external]
+            self._pending = [i for i in self._pending if i.external]
             self._publish(returned=returned)
 
     def _publish(self, *, delivered=(), returned=(), remember_returned=True) -> None:
-        for item in delivered:
-            self._claimed[item.id] = item
+        for i in delivered:
+            self._claimed[i.id] = i
         if remember_returned:
-            known = {item.id for item in self._returned}
-            self._returned.extend(item for item in returned if item.id not in known)
+            known = {i.id for i in self._returned}
+            self._returned.extend(i for i in returned if i.id not in known)
         self._persist()
-        returned = [item for item in returned if item.id not in self._returned_notified]
-        self._returned_notified.update(item.id for item in returned)
+        returned = [i for i in returned if i.id not in self._returned_notified]
+        self._returned_notified.update(i.id for i in returned)
         if self._listener is not None:
             try:
                 self._listener(
                     {
                         "accepting": self._accepting,
-                        "pending": [item.payload() for item in self._pending],
-                        "delivered": [item.payload() for item in delivered],
-                        "returned": [item.payload() for item in returned],
+                        "pending": [i.payload() for i in self._pending],
+                        "delivered": [i.payload() for i in delivered],
+                        "returned": [i.payload() for i in returned],
                     }
                 )
             except Exception:

@@ -1,12 +1,4 @@
-"""Host-controlled Git entry for managed orchestration work (M2/M4).
-
-Every git invocation from managed preparation, integration and delivery goes
-through :func:`run_git`: a sanitized environment (no user config, no hooks,
-no terminal prompt), journaled through the execution layer so cancellations,
-deadlines and unknown outcomes are handled like any other command. Mutation
-commands that touch the shared ``.git`` metadata must be serialized by the
-caller with :func:`pepsicode.orchestration.runtime.own_workspace`.
-"""
+"""Host-controlled Git entry for managed orchestration work (M2/M4)."""
 
 from __future__ import annotations
 
@@ -20,13 +12,12 @@ _GIT_ENV_KEYS = ("PATH", "SystemRoot", "WINDIR", "SystemDrive", "PATHEXT")
 
 
 def run_git(context: ToolContext, cwd, *arguments, allowed=(0,), timeout=60):
-    """Run one git command under the sanitized managed environment."""
-    env = {name: os.environ[name] for name in _GIT_ENV_KEYS if name in os.environ}
-    env.update(
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_TERMINAL_PROMPT="0",
-    )
+    env = {
+        **{k: os.environ[k] for k in _GIT_ENV_KEYS if k in os.environ},
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+    }
     result = process.run(
         ["git", "-c", f"core.hooksPath={os.devnull}", *arguments],
         context=context,
@@ -44,9 +35,10 @@ def run_git(context: ToolContext, cwd, *arguments, allowed=(0,), timeout=60):
 
 
 def checkout_head(context, checkout):
-    branch = run_git(context, checkout, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
-    head = run_git(context, checkout, "rev-parse", "--verify", "HEAD").stdout.strip()
-    return branch, head
+    return (
+        run_git(context, checkout, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip(),
+        run_git(context, checkout, "rev-parse", "--verify", "HEAD").stdout.strip(),
+    )
 
 
 def _inspect_baseline(context, repo):
@@ -60,7 +52,6 @@ class WorktreeBaselineError(ValueError):
 
 
 def has_worktree_baseline(context: ToolContext, workspace: str) -> bool:
-    """Return True when ``workspace`` is a Git repository root with a committed HEAD."""
     repo = Path(workspace).resolve()
     try:
         result, root = _inspect_baseline(context, repo)

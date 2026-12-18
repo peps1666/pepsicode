@@ -18,14 +18,13 @@ from pepsicode.execution.session_bridge import session_task_snapshot
 
 _scope: ContextVar[ExecutionScope | None] = ContextVar("execution_scope", default=None)
 _tool_context: ContextVar[Any] = ContextVar("tool_context", default=None)
+_TASK_PROJ_KEYS = ("id", "revision", "kind", "status", "objective", "instructions", "criteria", "classification")
+_OBSERVED_EVENTS = {"model/prepared", "model/settled", "model/failed", "process/started"}
 
 
 class CombinedCancellation:
-    """A local cancellation handle that also observes its parent's stop signal."""
-
     def __init__(self, parent=None, local=None):
-        self.local = local if local is not None else threading.Event()
-        self.parent = parent
+        self.local, self.parent = local if local is not None else threading.Event(), parent
 
     def is_set(self):
         return self.local.is_set() or (self.parent is not None and self.parent.is_set())
@@ -103,26 +102,26 @@ class ExecutionScope:
 
     def snapshot(self):
         with self._recovery_lock:
-            unknown_trace_ids = sorted({item["trace_id"] for item in self.unresolved.values() if item.get("trace_id")})
+            unknown_traces = sorted({i["trace_id"] for i in self.unresolved.values() if i.get("trace_id")})
         return {
             "task_id": self.task_id,
             "state": "unknown" if self.has_unknown else self.state,
             "journal": str(self.journal.path) if self.journal else None,
             "recovery_revision": self.recovery_version[0],
-            "unknown_trace_ids": unknown_trace_ids,
+            "unknown_trace_ids": unknown_traces,
             "usage_uncertain": bool(self.budget and self.budget.unmetered),
             "workspace_scans": {
                 "calls": len(self.snapshot_metrics),
-                "duration_ms": round(sum(item["duration_ms"] for item in self.snapshot_metrics), 3),
-                "bytes": sum(item["bytes"] for item in self.snapshot_metrics),
+                "duration_ms": round(sum(i["duration_ms"] for i in self.snapshot_metrics), 3),
+                "bytes": sum(i["bytes"] for i in self.snapshot_metrics),
                 "recent": self.snapshot_metrics[-32:],
             },
         }
 
     def check_cancelled(self):
         if self.parent_task_reader and self.parent_task_identity:
-            current = self.parent_task_reader().get("task") or {}
-            if (current.get("id"), current.get("revision")) != self.parent_task_identity:
+            cur = self.parent_task_reader().get("task") or {}
+            if (cur.get("id"), cur.get("revision")) != self.parent_task_identity:
                 raise PermissionError("Parent task revision changed; sub-agent result is stale")
         if self.cancellation_event is not None and self.cancellation_event.is_set():
             raise TurnCancelledError("Task stopped by user")
@@ -138,12 +137,7 @@ class ExecutionScope:
                 data["tool_use_id"] = data["call_id"]
                 data["call_id"] = f"{self.trace_id}:{data['call_id']}"
             self.journal.append(event, task_id=self.task_id, parent_task_id=self.parent_task_id, **identity, **data)
-        if self.activity_observer and event in {
-            "model/prepared",
-            "model/settled",
-            "model/failed",
-            "process/started",
-        }:
+        if self.activity_observer and event in _OBSERVED_EVENTS:
             self.observe(event, **data)
 
     def observe(self, event: str, **data):
@@ -159,32 +153,11 @@ class ExecutionScope:
             self.observe(f"{kind}/end", activity_id=activity_id)
 
     def child(self, cwd=None, permissions=None, cancellation_event=None):
-        snapshot = session_task_snapshot if self.parent_task_snapshot is None else self.parent_task_snapshot
-        initial, read_parent = snapshot()
+        initial, read_parent = (
+            session_task_snapshot if self.parent_task_snapshot is None else self.parent_task_snapshot
+        )()
         task = initial.get("task") or {}
-        projection = (
-            {
-                "task": {
-                    key: task[key]
-                    for key in (
-                        "id",
-                        "revision",
-                        "kind",
-                        "status",
-                        "objective",
-                        "instructions",
-                        "criteria",
-                        "classification",
-                    )
-                    if key in task
-                }
-            }
-            if task
-            else {}
-        )
-        if task:
-            projection["task"]["evidence"] = []
-
+        projection = {"task": {**{k: task[k] for k in _TASK_PROJ_KEYS if k in task}, "evidence": []}} if task else {}
         return ExecutionScope(
             cwd=cwd or self.cwd,
             permissions=permissions if permissions is not None else self.permissions,
@@ -213,7 +186,6 @@ class ExecutionScope:
 
 
 def run_policy_checkpoint(scope, **context):
-    """Invoke ``scope.policy_checkpoint`` with structured side-effect context."""
     if scope is None or not scope.policy_checkpoint:
         return
     try:

@@ -1,8 +1,4 @@
-"""Atomic work, launch effect and result transitions in a session snapshot.
-
-The caller must hold the runtime's exclusive session ownership. The session
-lock only serializes writers using the same in-process session object.
-"""
+"""Atomic work, launch effect and result transitions in a session snapshot."""
 
 from __future__ import annotations
 
@@ -21,6 +17,13 @@ from pepsicode.orchestration.repair import (
 )
 from pepsicode.orchestration.reporting import bind_worker_output
 
+_ACTIVE_WORK_STATES = {"queued", "starting", "stop_requested", "waiting_user", "result_ready"}
+
+
+def _check_int(value, message, minimum=1):
+    if type(value) is not int or value < minimum:
+        raise ValueError(message)
+
 
 def require_active_task(session, action):
     task = session.task_control.get("task") or {}
@@ -29,19 +32,29 @@ def require_active_task(session, action):
     return task
 
 
+def _require_task_rev(control, task_id, revision):
+    task = control.get("task") or {}
+    if (task.get("id"), task.get("revision"), task.get("status")) != (task_id, revision, "active"):
+        raise ValueError("The parent task is not active at the requested revision")
+    return task
+
+
 def _check_capacity(state, task_id, revision, limit):
-    queued = sum(
-        item["state"] == "queued" and (item["task_id"], item["revision"]) == (task_id, revision)
-        for item in state["work"]
-    )
+    queued = sum(i["state"] == "queued" and (i["task_id"], i["revision"]) == (task_id, revision) for i in state["work"])
     if queued >= limit:
         raise ValueError("The work queue is full")
 
 
+def _active_work_ids(state, task_id, revision):
+    return {
+        row["work_id"]
+        for row in state["work"]
+        if (row["task_id"], row["revision"]) == (task_id, revision) and row["state"] in _ACTIVE_WORK_STATES
+    }
+
+
 def claim_activation(session, limit=20):
-    """Bound automatic coordinator turns for one parent task revision."""
-    if type(limit) is not int or limit < 1:
-        raise ValueError("Invalid coordinator activation limit")
+    _check_int(limit, "Invalid coordinator activation limit")
     with edit_control(session=session) as control:
         task = control.get("task") or {}
         state = control.setdefault("orchestration", {"version": 1, "work": [], "effects": []})
@@ -81,25 +94,15 @@ def admit_work(
     receipt_key=None,
     parent_call_id: str | None = None,
 ):
-    """Persist a queued work item and launch effect together, or reject it.
-
-    A caller must supply a stable key and an explicit task revision.  An
-    accepted item is only a durable intent, never evidence of execution.
-    """
     if not isinstance(work_key, str) or not 0 < len(work_key.strip()) <= 128 or not isinstance(specification, dict):
         raise ValueError("A work key and specification are required")
-    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
-        raise ValueError("Invalid task revision")
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
-        raise ValueError("Invalid queue limit")
-    if isinstance(active_limit, bool) or not isinstance(active_limit, int) or active_limit < 1:
-        raise ValueError("Invalid active work limit")
+    _check_int(revision, "Invalid task revision")
+    _check_int(limit, "Invalid queue limit")
+    _check_int(active_limit, "Invalid active work limit")
     encoded = json.dumps(specification, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
     with edit_control(session=session) as control:
-        task = control.get("task") or {}
-        if task.get("id") != task_id or task.get("revision") != revision or task.get("status") != "active":
-            raise ValueError("The parent task is not active at the requested revision")
+        task = _require_task_rev(control, task_id, revision)
         state = control.setdefault("orchestration", {"version": 1, "work": [], "effects": []})
         if state.get("version") != 1:
             raise ValueError("Unsupported orchestration state")
@@ -119,13 +122,7 @@ def admit_work(
         if receipt_key and receipt_key in receipts:
             raise ValueError("Dispatch receipt already belongs to another attempt")
         _check_capacity(state, task_id, revision, limit)
-        active = {
-            item["work_id"]
-            for item in state["work"]
-            if (item["task_id"], item["revision"]) == (task_id, revision)
-            and item["state"] in {"queued", "starting", "stop_requested", "waiting_user", "result_ready"}
-        }
-        if len(active) >= active_limit:
+        if len(_active_work_ids(state, task_id, revision)) >= active_limit:
             raise ValueError("The current revision has reached its active work limit")
         item = {
             "work_id": uuid.uuid4().hex,
@@ -135,9 +132,8 @@ def admit_work(
             "work_key": work_key,
             "digest": digest,
             "specification": json.loads(encoded),
+            **({"parent_call_id": parent_call_id} if parent_call_id else {}),
         }
-        if parent_call_id:
-            item["parent_call_id"] = parent_call_id
         accepted = _append_attempt(state, item)
         if receipt_key:
             receipts[receipt_key] = accepted["attempt_id"]
@@ -145,22 +141,22 @@ def admit_work(
 
 
 def claim_launch(session, *, generation: str, eligible=lambda item: True):
-    """Reserve the next current launch before handing it to an executor."""
     with edit_control(session=session) as control:
         state = control.get("orchestration")
-        if state is None or any(effect["state"] == "recovery_pending" for effect in state["effects"]):
-            return None
         task = control.get("task") or {}
-        if task.get("status") != "active":
+        if (
+            state is None
+            or any(e["state"] == "recovery_pending" for e in state["effects"])
+            or task.get("status") != "active"
+        ):
             return None
-        by_attempt = {item["attempt_id"]: item for item in state["work"]}
+        by_attempt = {i["attempt_id"]: i for i in state["work"]}
         for effect in state["effects"]:
             if effect["state"] != "pending":
                 continue
             item = by_attempt[effect["attempt_id"]]
             if (item["task_id"], item["revision"]) != (task.get("id"), task.get("revision")):
-                item["state"] = "stale"
-                effect["state"] = "settled"
+                item["state"], effect["state"] = "stale", "settled"
                 continue
             if not eligible(item):
                 return None
@@ -171,7 +167,6 @@ def claim_launch(session, *, generation: str, eligible=lambda item: True):
 
 
 def settle_launch(session, *, attempt_id: str, generation: str, outcome: str, summary: str):
-    """Commit one terminal result and its pending coordinator event together."""
     if outcome not in {"result_ready", "waiting_user", "failed", "blocked", "cancelled"}:
         raise ValueError("Invalid attempt outcome")
     with edit_control(session=session) as control:
@@ -181,7 +176,7 @@ def settle_launch(session, *, attempt_id: str, generation: str, outcome: str, su
                 continue
             if effect["generation"] != generation:
                 return False
-            item = next(item for item in state["work"] if item["attempt_id"] == attempt_id)
+            item = next(i for i in state["work"] if i["attempt_id"] == attempt_id)
             task = control.get("task") or {}
             current = (item["task_id"], item["revision"]) == (task.get("id"), task.get("revision"))
             item.update(
@@ -204,24 +199,20 @@ def settle_launch(session, *, attempt_id: str, generation: str, outcome: str, su
 
 
 def recover_launches(session, *, generation: str):
-    """Fence abandoned claims without requeueing potentially started work."""
     with edit_control(session=session) as control:
         state = control.get("orchestration")
         if state is None:
             return []
-        by_attempt = {item["attempt_id"]: item for item in state["work"]}
+        by_attempt = {i["attempt_id"]: i for i in state["work"]}
         interrupted = []
         for effect in state["effects"]:
             if effect["state"] == "claimed" and effect["generation"] != generation:
-                effect["state"] = "recovery_pending"
-                attempt_id = effect["attempt_id"]
-                by_attempt[attempt_id]["state"] = "recovery_pending"
-                interrupted.append(attempt_id)
+                effect["state"] = by_attempt[effect["attempt_id"]]["state"] = "recovery_pending"
+                interrupted.append(effect["attempt_id"])
         return interrupted
 
 
 def cancel_queued(session):
-    """Cancel durable intents for the current task that have not been claimed."""
     with edit_control(session=session) as control:
         state = control.get("orchestration") or {}
         task_id = (control.get("task") or {}).get("id")
@@ -236,13 +227,11 @@ def cancel_queued(session):
 
 
 def abandon_interrupted(session, task_id):
-    """Close confirmed interrupted claims without requeueing any attempt."""
     with edit_control(session=session) as control:
         state = control.get("orchestration") or {}
-        attempts = {item["attempt_id"]: item for item in state.get("work", []) if item["task_id"] == task_id}
+        attempts = {i["attempt_id"]: i for i in state.get("work", []) if i["task_id"] == task_id}
         for effect in state.get("effects", []):
-            item = attempts.get(effect["attempt_id"])
-            if item is not None and effect["state"] == "recovery_pending":
+            if (item := attempts.get(effect["attempt_id"])) is not None and effect["state"] == "recovery_pending":
                 item.update(
                     state="failed",
                     outcome="interrupted",
@@ -253,7 +242,6 @@ def abandon_interrupted(session, task_id):
 
 
 def request_stop(session, *, task_id, revision, attempt_id):
-    """Commit a targeted stop before the scheduler signals its live Worker."""
     with edit_control(session=session) as control:
         task = control.get("task") or {}
         if (task.get("id"), task.get("revision")) != (task_id, revision):
@@ -285,25 +273,13 @@ def retry_work(
     active_limit=32,
     parent_call_id: str | None = None,
 ):
-    """Admit one replacement for a confirmed failure or answered question.
-
-    Failed ``explore`` attempts and answered questions follow the M1 rules. A
-    failed ``general`` attempt may additionally be retried as a bounded
-    *repair* (M4 §20.1): repairable failure class, repair budget left, and a
-    failure fingerprint that actually changed since the last repair (B13).
-    """
-    if type(max_auto_retries) is not int or max_auto_retries < 0:
-        raise ValueError("Invalid automatic retry limit")
-    if type(queue_limit) is not int or queue_limit < 1:
-        raise ValueError("Invalid queue limit")
-    if type(active_limit) is not int or active_limit < 1:
-        raise ValueError("Invalid active work limit")
+    _check_int(max_auto_retries, "Invalid automatic retry limit", 0)
+    _check_int(queue_limit, "Invalid queue limit")
+    _check_int(active_limit, "Invalid active work limit")
     with edit_control(session=session) as control:
-        task = control.get("task") or {}
-        if (task.get("id"), task.get("revision"), task.get("status")) != (task_id, revision, "active"):
-            raise ValueError("The parent task is not active at the requested revision")
+        _require_task_rev(control, task_id, revision)
         state = control.get("orchestration") or {}
-        if any(effect["state"] == "recovery_pending" for effect in state.get("effects", [])):
+        if any(e["state"] == "recovery_pending" for e in state.get("effects", [])):
             raise ValueError("Reconcile the previous execution before retrying")
         old = next((row for row in state.get("work", []) if row["attempt_id"] == attempt_id), None)
         if old is None or old["task_id"] != task_id:
@@ -314,8 +290,7 @@ def retry_work(
             return copy.deepcopy(latest)
         if latest is not old:
             raise ValueError("This attempt has been replaced or exhausted its retry limit")
-        continuation = []
-        repair_fingerprint = None
+        continuation, repair_fingerprint = [], None
         questions = [
             q for q in control.get("questions", []) if q.get("trace_id") == old["trace_id"] and q.get("required")
         ]
@@ -326,7 +301,8 @@ def retry_work(
                 raise ValueError("The Worker still needs a directed answer")
             continuation = [{"question": q["question"][:400], "answer": q["answer"][:1600]} for q in questions[-3:]]
         elif old["state"] == "failed" and old.get("outcome") == "failed" and old["revision"] == revision:
-            if old["specification"].get("agent_type") == "explore":
+            agent_type = old["specification"].get("agent_type")
+            if agent_type == "explore":
                 automatic = sum(
                     1
                     for row in lineage
@@ -334,7 +310,7 @@ def retry_work(
                 )
                 if automatic >= max_auto_retries:
                     raise ValueError("This attempt has exhausted its automatic retry limit")
-            elif old["specification"].get("agent_type") == "general":
+            elif agent_type == "general":
                 failure_class = classify_failure(old)
                 if failure_class not in REPAIRABLE_CLASSES:
                     raise ValueError(
@@ -352,31 +328,27 @@ def retry_work(
         else:
             raise ValueError("This attempt cannot be retried automatically")
         _check_capacity(state, task_id, revision, queue_limit)
-        active = {
-            row["work_id"]
-            for row in state["work"]
-            if (row["task_id"], row["revision"]) == (task_id, revision)
-            and row["state"] in {"queued", "starting", "stop_requested", "waiting_user", "result_ready"}
-        }
+        active = _active_work_ids(state, task_id, revision)
         if old["work_id"] not in active and len(active) >= active_limit:
             raise ValueError("The current revision has reached its active work limit")
-        item = {key: copy.deepcopy(old[key]) for key in ("work_id", "task_id", "work_key", "digest", "specification")}
-        item.update(revision=revision, retry_of=attempt_id, continuation=continuation, previous_summary=old["summary"])
+        item = {k: copy.deepcopy(old[k]) for k in ("work_id", "task_id", "work_key", "digest", "specification")}
+        item.update(
+            revision=revision,
+            retry_of=attempt_id,
+            continuation=continuation,
+            previous_summary=old["summary"],
+            run_id=_run_identity(state, session, task_id),
+            **({"parent_call_id": parent_call_id} if parent_call_id else {}),
+        )
         if repair_fingerprint:
             item["repair_of"] = attempt_id
             record_repair(state, old["work_id"], repair_fingerprint)
-        item["run_id"] = _run_identity(state, session, task_id)
-        if parent_call_id:
-            item["parent_call_id"] = parent_call_id
         return _append_attempt(state, item)
 
 
 def note_work(session, *, task_id, revision, attempt_id, note):
-    """Attach bounded context before an attempt is claimed."""
     with edit_control(session=session) as control:
-        task = control.get("task") or {}
-        if (task.get("id"), task.get("revision"), task.get("status")) != (task_id, revision, "active"):
-            raise ValueError("The parent task is not active at the requested revision")
+        _require_task_rev(control, task_id, revision)
         work = (control.get("orchestration") or {}).get("work", [])
         item = next((row for row in work if row["attempt_id"] == attempt_id), None)
         if item is None or (item["task_id"], item["revision"], item["state"]) != (task_id, revision, "queued"):

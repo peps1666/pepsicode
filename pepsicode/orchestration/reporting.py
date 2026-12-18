@@ -14,24 +14,20 @@ _DELIVER = re.compile(
 
 
 def _requires_project(task):
-    requirements = task.get("requirements") or {}
-    return any(requirements.get(key) for key in ("delivery_target", "artifacts", "behavior")) or any(
-        source.get("source") == "caller" for source in task.get("criterion_sources", {}).values()
+    req = task.get("requirements") or {}
+    return any(req.get(k) for k in ("delivery_target", "artifacts", "behavior")) or any(
+        s.get("source") == "caller" for s in task.get("criterion_sources", {}).values()
     )
 
 
 def bind_worker_output(task, kind):
-    """The first accepted assignment fixes the parent deliverable for this revision."""
     output = task.get("orchestration_output") or {}
     if kind == "worker_reports" and _requires_project(task):
         raise ValueError("The parent task requires project delivery")
     if kind and output.get("revision") == task["revision"] and output["kind"] != kind:
         raise ValueError("The current assignments already have a different deliverable")
     if output.get("revision") != task["revision"]:
-        task["orchestration_output"] = {
-            "revision": task["revision"],
-            "kind": kind or "project",
-        }
+        task["orchestration_output"] = {"revision": task["revision"], "kind": kind or "project"}
 
 
 def worker_report_only(task):
@@ -44,7 +40,6 @@ def worker_report_only(task):
 
 
 def restore_worker_output(control):
-    """Keep the deliverable already used by Workers from pre-contract sessions."""
     task = control.get("task") or {}
     if "orchestration_output" in task or not worker_results(control, task):
         return
@@ -59,14 +54,15 @@ def restore_worker_output(control):
 def worker_results(control, task):
     state = control.get("orchestration") or {}
     latest = {
-        item["work_id"]: item
-        for item in state.get("work", [])
-        if (item["task_id"], item["revision"]) == (task["id"], task["revision"])
+        i["work_id"]: i
+        for i in state.get("work", [])
+        if (i["task_id"], i["revision"]) == (task["id"], task["revision"])
     }
+    envs = state.get("environments") or {}
     return [
         {
-            **{key: item[key] for key in ("work_id", "attempt_id", "trace_id", "work_key", "state")},
-            "worktree": (state.get("environments") or {}).get(work_id, {}).get("worktree"),
+            **{k: i[k] for k in ("work_id", "attempt_id", "trace_id", "work_key", "state")},
+            "worktree": envs.get(wid, {}).get("worktree"),
         }
-        for work_id, item in latest.items()
+        for wid, i in latest.items()
     ]

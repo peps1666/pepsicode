@@ -56,16 +56,13 @@ def _own_lock(path, resource):
 
 
 def own_session(session_id):
-    """Hold an OS lock for an orchestration host, including across processes."""
     path = sessions._session_file(session_id).with_suffix(".orchestration.lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     return _own_lock(path, "session")
 
 
 def own_workspace(workspace):
-    """Reserve the real workspace for a single scheduling run."""
     root = Path(tempfile.gettempdir()) / "pepsicode-orchestration-locks"
     root.mkdir(exist_ok=True)
-    identity = os.path.normcase(str(Path(workspace).resolve()))
-    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(os.path.normcase(str(Path(workspace).resolve())).encode("utf-8")).hexdigest()
     return _own_lock(root / f"{digest}.lock", "workspace")

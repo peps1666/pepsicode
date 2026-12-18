@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from collections import defaultdict
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from pepsicode.agents.status import extract_trace_id
@@ -25,6 +26,12 @@ from .state import (
     _stream_entry,
     _summarize_collapsed_tool_body,
     _update_tool_entry,
+)
+
+_ERROR_HINTS = (
+    (("not found", "no such file"), "💡 File not found. Try /ls to see available files"),
+    (("permission", "denied"), "💡 Permission denied. Check file access rights"),
+    (("syntax", "error"), "💡 Error occurred. Review the output and fix issues"),
 )
 
 
@@ -63,33 +70,24 @@ def _truncate_for_display(text: str, max_len: int = 180) -> str:
 def _summarize_tool_input(tool_name: str, tool_input: Any) -> str:
     if isinstance(tool_input, str):
         return _truncate_for_display(" ".join(tool_input.split()).strip())
-
     if isinstance(tool_input, dict):
         path = str(tool_input.get("path", "")).strip()
         path_part = f" path={path}" if path else ""
-
         if tool_name == "patch_file":
-            replacements = tool_input.get("replacements")
-            count = len(replacements) if isinstance(replacements, list) else 0
-            return f"patch_file{path_part} replacements={count}"
+            reps = tool_input.get("replacements")
+            return f"patch_file{path_part} replacements={len(reps) if isinstance(reps, list) else 0}"
         if tool_name == "edit_file":
             return f"edit_file{path_part}"
         if tool_name == "read_file":
-            extras: list[str] = []
-            if tool_input.get("offset") is not None:
-                extras.append(f"offset={tool_input['offset']}")
-            if tool_input.get("limit") is not None:
-                extras.append(f"limit={tool_input['limit']}")
+            extras = [f"{k}={tool_input[k]}" for k in ("offset", "limit") if tool_input.get(k) is not None]
             return f"read_file{path_part}{' ' + ' '.join(extras) if extras else ''}"
         if tool_name == "run_command":
             cmd = str(tool_input.get("command", "")).strip()
-            args = tool_input.get("args")
-            if isinstance(args, list):
-                cmd = " ".join([cmd, *(str(arg) for arg in args)]).strip()
+            if isinstance(raw_args := tool_input.get("args"), list):
+                cmd = " ".join([cmd, *(str(a) for a in raw_args)]).strip()
             return f"run_command{' ' + _truncate_for_display(cmd, 120) if cmd else ''}"
         if path:
             return f"{tool_name}{path_part}"
-
     try:
         return _truncate_for_display(str(tool_input))
     except Exception:
@@ -101,41 +99,18 @@ def _is_file_edit_tool(tool_name: str) -> bool:
 
 
 def _extract_path_from_tool_input(tool_input: Any) -> str | None:
-    if not isinstance(tool_input, dict):
-        return None
-    value = tool_input.get("path")
-    return value if isinstance(value, str) and value.strip() else None
+    if isinstance(tool_input, dict) and isinstance(val := tool_input.get("path"), str) and val.strip():
+        return val
+    return None
 
 
 def summarize_tool_input(tool_name: str, tool_input: Any) -> str:
-    """Generate a human-readable summary of tool input.
-
-    Public wrapper around _summarize_tool_input for external callers.
-
-    Args:
-        tool_name: Name of the tool being called
-        tool_input: Input dictionary passed to the tool
-
-    Returns:
-        Human-readable summary string for display in transcript
-    """
     from . import app
 
     return app._summarize_tool_input(tool_name, tool_input)
 
 
 def summarize_tool_output(tool_name: str, output: str) -> str:
-    """Summarize tool output for collapsed display.
-
-    Picks the first meaningful line and truncates to 140 characters.
-
-    Args:
-        tool_name: Name of the tool (unused but kept for API consistency)
-        output: Full tool output string
-
-    Returns:
-        Truncated summary suitable for collapsed tool display
-    """
     return _summarize_collapsed_tool_body(output)
 
 
@@ -146,7 +121,6 @@ def _start_agent_turn(
     input_text: str,
     prompt_message: ChatMessage | None,
 ) -> None:
-    """Start a streaming turn and route its updates to the terminal state."""
     from . import app
 
     if state.pending_images:
@@ -156,23 +130,14 @@ def _start_agent_turn(
             "images": [*(prompt_message.get("images", []) if prompt_message else []), *state.pending_images],
         }
     images = prompt_message.get("images", []) if prompt_message else []
-    display_input = f"{input_text} [图片 ×{len(images)}]" if images else input_text
-    app._push_transcript_entry(state, kind="user", body=display_input)
-    state.transcript_scroll_offset = 0
-    state.user_scrolled_away = False
-    state.status = "Thinking..."
-    state.is_busy = True
-    state.active_tool_count = 0
-    state._spinner_last_tick_at = 0.0
+    app._push_transcript_entry(state, kind="user", body=f"{input_text} [图片 ×{len(images)}]" if images else input_text)
+    state.transcript_scroll_offset, state.user_scrolled_away = 0, False
+    state.status, state.is_busy, state.active_tool_count, state._spinner_last_tick_at = "Thinking...", True, 0, 0.0
     state.cancellation_event.clear()
-
     rerender()
-
     pending_tool_entries: dict[tuple[str, str | None], list[int]] = defaultdict(list)
-    aggregated_edit_by_key: dict[str, AggregatedEditProgress] = {}
-    aggregated_edit_by_entry_id: dict[int, AggregatedEditProgress] = {}
-
-    # Migrate old sessions once; subsequent turns keep the stable prompt.
+    agg_by_key: dict[str, AggregatedEditProgress] = {}
+    agg_by_id: dict[int, AggregatedEditProgress] = {}
     if not args.messages or args.messages[0].get("_prompt_format") != PROMPT_FORMAT_VERSION:
         system = {
             "role": "system",
@@ -193,20 +158,22 @@ def _start_agent_turn(
         state.session = create_new_session(args.cwd)
     state.latest_usage = None
 
+    def mark_and_render() -> None:
+        state.session_changed.set()
+        _reset_scroll_if_needed(state)
+        rerender()
+
     def finish_thinking() -> None:
-        """Mark the reasoning entry being streamed as complete."""
         with state.stream_lock:
             if state.thinking_entry_id is None:
                 return
-            entry = _merge_stream_fragments(state, state.thinking_entry_id)
-            if entry is not None:
+            if (entry := _merge_stream_fragments(state, state.thinking_entry_id)) is not None:
                 entry.status = None
             state.thinking_entry_id = None
         state.session_changed.set()
         rerender()
 
     def on_token(token: StreamToken) -> None:
-        """Buffer text and reasoning until the UI takes its next snapshot."""
         if token.type == "usage":
             state.latest_usage = token.usage
             rerender()
@@ -219,9 +186,7 @@ def _start_agent_turn(
                         )
                     else:
                         state.stream_fragments.setdefault(state.thinking_entry_id, []).append(token.content)
-                state.session_changed.set()
-                _reset_scroll_if_needed(state)
-                rerender()
+                mark_and_render()
             if token.thinking_block is not None:
                 finish_thinking()
         elif token.type == "text":
@@ -231,68 +196,42 @@ def _start_agent_turn(
                     state.streaming_entry_id = app._push_transcript_entry(state, kind="assistant", body=token.content)
                 elif token.content:
                     state.stream_fragments.setdefault(state.streaming_entry_id, []).append(token.content)
-            state.session_changed.set()
-            _reset_scroll_if_needed(state)
-            rerender()
-
-        elif token.type == "done":
-            # Don't clear streaming state here -- let on_assistant_message
-            # or on_progress_message finalize it to avoid duplicate entries.
-            pass
-
-    def on_assistant_message(content: str) -> None:
-        finish_assistant_message(content, is_error=False)
-
-    def on_error_message(content: str) -> None:
-        finish_assistant_message(content, is_error=True)
+            mark_and_render()
 
     def finish_assistant_message(content: str, *, is_error: bool) -> None:
         status = "error" if is_error else None
         with state.stream_lock:
             if state.streaming_entry_id is not None:
-                # The final response replaces any partially streamed text.
                 state.stream_fragments.pop(state.streaming_entry_id, None)
-                entry = _stream_entry(state, state.streaming_entry_id)
-                if entry is not None:
-                    entry.body = content
-                    entry.status = status
+                if (entry := _stream_entry(state, state.streaming_entry_id)) is not None:
+                    entry.body, entry.status = content, status
                 state.streaming_entry_id = None
             else:
                 app._push_transcript_entry(state, kind="assistant", body=content, status=status)
-        state.session_changed.set()
-        _reset_scroll_if_needed(state)
-        rerender()
+        mark_and_render()
 
     def on_progress_message(content: str) -> None:
         with state.stream_lock:
             if state.streaming_entry_id is not None:
-                # Text emitted before tool calls becomes a progress entry.
-                entry = _merge_stream_fragments(state, state.streaming_entry_id)
-                if entry is not None:
+                if (entry := _merge_stream_fragments(state, state.streaming_entry_id)) is not None:
                     entry.kind = "progress"
                 state.streaming_entry_id = None
             else:
                 app._push_transcript_entry(state, kind="progress", body=content)
-        state.session_changed.set()
-        _reset_scroll_if_needed(state)
-        rerender()
+        mark_and_render()
 
     def on_tool_start(tool_name: str, tool_input: Any, call_id: str | None = None) -> None:
         finish_thinking()
-        state.status = f"Running {tool_name}..."
-        state.active_tool = tool_name
+        state.status, state.active_tool = f"Running {tool_name}...", tool_name
         state.active_tool_count += 1
-        state.tool_start_time = app.time.monotonic()  # Record tool start time
-
+        state.tool_start_time = app.time.monotonic()
         target_path = _extract_path_from_tool_input(tool_input)
-        can_aggregate = _is_file_edit_tool(tool_name) and target_path is not None
-
-        if can_aggregate:
+        summary = app._summarize_tool_input(tool_name, tool_input)
+        if _is_file_edit_tool(tool_name) and target_path is not None:
             key = f"{tool_name}:{target_path}"
-            existing = aggregated_edit_by_key.get(key)
-            if existing:
+            if existing := agg_by_key.get(key):
                 existing.total += 1
-                existing.last_output = app._summarize_tool_input(tool_name, tool_input)
+                existing.last_output = summary
                 entry_id = existing.entry_id
                 _update_tool_entry(
                     state,
@@ -302,33 +241,22 @@ def _start_agent_turn(
                 )
             else:
                 entry_id = app._push_transcript_entry(
-                    state,
-                    kind="tool",
-                    toolName=tool_name,
-                    status="running",
-                    body=app._summarize_tool_input(tool_name, tool_input),
+                    state, kind="tool", toolName=tool_name, status="running", body=summary
                 )
                 progress = app.AggregatedEditProgress(
                     entry_id=entry_id,
                     tool_name=tool_name,
-                    path=target_path or "",
+                    path=target_path,
                     total=1,
                     completed=0,
                     errors=0,
-                    last_output=app._summarize_tool_input(tool_name, tool_input),
+                    last_output=summary,
                 )
-                aggregated_edit_by_key[key] = progress
-                aggregated_edit_by_entry_id[entry_id] = progress
+                agg_by_key[key] = agg_by_id[entry_id] = progress
         else:
             entry_id = app._push_transcript_entry(
-                state,
-                kind="tool",
-                toolName=tool_name,
-                status="running",
-                body=app._summarize_tool_input(tool_name, tool_input),
-                callId=call_id,
+                state, kind="tool", toolName=tool_name, status="running", body=summary, callId=call_id
             )
-
         pending_tool_entries[tool_name, call_id].append(entry_id)
         _reset_scroll_if_needed(state)
         rerender()
@@ -337,76 +265,43 @@ def _start_agent_turn(
         pending = pending_tool_entries.get((tool_name, call_id), [])
         entry_id = pending.pop(0) if pending else None
         if entry_id is not None:
-            aggregated = aggregated_edit_by_entry_id.get(entry_id)
-            if aggregated and aggregated.tool_name == tool_name:
-                aggregated.completed += 1
-                if is_error:
-                    aggregated.errors += 1
-                aggregated.last_output = output
-                done = aggregated.completed >= aggregated.total
+            agg = agg_by_id.get(entry_id)
+            if agg and agg.tool_name == tool_name:
+                agg.completed += 1
+                agg.errors += int(is_error)
+                agg.last_output = output
+                done = agg.completed >= agg.total
+                status = "error" if agg.errors > 0 else ("success" if done else "running")
                 if done:
                     state.recent_tools.append(
-                        {
-                            "name": f"{tool_name} x{aggregated.total}",
-                            "status": "error" if aggregated.errors > 0 else "success",
-                        }
+                        {"name": f"{tool_name} x{agg.total}", "status": "error" if agg.errors > 0 else "success"}
                     )
-                body = (
-                    "\n".join(
-                        [
-                            f"Aggregated {tool_name} for {aggregated.path}",
-                            f"Operations: {aggregated.total}, errors: {aggregated.errors}",
-                            f"Last result: {aggregated.last_output}",
-                        ]
-                    )
-                    if done
-                    else f"Aggregated {tool_name} for {aggregated.path}\nCompleted: {aggregated.completed}/{aggregated.total}"
-                )
-                status = "error" if aggregated.errors > 0 else ("success" if done else "running")
-                if done:
+                    body = f"Aggregated {tool_name} for {agg.path}\nOperations: {agg.total}, errors: {agg.errors}\nLast result: {agg.last_output}"
                     app._finish_tool_entry(state, entry_id, status, body)
-                    aggregated_edit_by_entry_id.pop(entry_id, None)
-                    aggregated_edit_by_key.pop(f"{tool_name}:{aggregated.path}", None)
+                    agg_by_id.pop(entry_id, None)
+                    agg_by_key.pop(f"{tool_name}:{agg.path}", None)
                 else:
-                    _update_tool_entry(state, entry_id, status, body)
+                    _update_tool_entry(
+                        state,
+                        entry_id,
+                        status,
+                        f"Aggregated {tool_name} for {agg.path}\nCompleted: {agg.completed}/{agg.total}",
+                    )
             else:
                 with state.stream_lock:
-                    entry = _stream_entry(state, entry_id)
-                    if entry is not None:
+                    if (entry := _stream_entry(state, entry_id)) is not None:
                         entry.traceId = extract_trace_id(tool_name, output)
-                state.recent_tools.append(
-                    {
-                        "name": tool_name,
-                        "status": "error" if is_error else "success",
-                    }
-                )
-
-                # Error recovery hints
+                state.recent_tools.append({"name": tool_name, "status": "error" if is_error else "success"})
                 display_output = output
                 if is_error:
-                    suggestions = []
-                    output_lower = output.lower()
-                    if "not found" in output_lower or "no such file" in output_lower:
-                        suggestions.append("💡 File not found. Try /ls to see available files")
-                    elif "permission" in output_lower or "denied" in output_lower:
-                        suggestions.append("💡 Permission denied. Check file access rights")
-                    elif "syntax" in output_lower or "error" in output_lower:
-                        suggestions.append("💡 Error occurred. Review the output and fix issues")
-
-                    if suggestions:
-                        display_output = f"ERROR: {output}\n\n" + "\n".join(suggestions)
-                    else:
-                        display_output = f"ERROR: {output}"
-
+                    low = output.lower()
+                    hint = next((msg for keys, msg in _ERROR_HINTS if any(k in low for k in keys)), None)
+                    display_output = f"ERROR: {output}\n\n{hint}" if hint else f"ERROR: {output}"
                 app._finish_tool_entry(state, entry_id, "error" if is_error else "success", display_output)
-
         state.active_tool = None
         remaining = sum(len(v) for v in pending_tool_entries.values())
         state.active_tool_count = remaining
-        if remaining > 0:
-            state.status = f"{remaining} tool(s) still running..."
-        else:
-            state.status = None
+        state.status = f"{remaining} tool(s) still running..." if remaining > 0 else None
         _reset_scroll_if_needed(state)
         rerender()
 
@@ -418,14 +313,12 @@ def _start_agent_turn(
         for item in update["delivered"]:
             app._push_transcript_entry(state, kind="user", body=item.get("display_content") or item["content"])
         with state.stream_lock:
-            state.returned_inputs.extend(item.get("display_content") or item["content"] for item in update["returned"])
+            state.returned_inputs.extend(it.get("display_content") or it["content"] for it in update["returned"])
         rerender()
 
-    session = state.session
-
     def start_input_queue() -> None:
-        record_messages(session, args.messages)
-        state.input_queue.bind_session(session)
+        record_messages(state.session, args.messages)
+        state.input_queue.bind_session(state.session)
         state.input_queue.start(on_input_queue)
 
     input_queue_started = _queue_ui_write(state, start_input_queue)
@@ -447,16 +340,13 @@ def _start_agent_turn(
             else:
                 on_tool_result(data["tool"], data["output"], data["is_error"], call_id)
 
-    # Run agent turn in background thread to keep UI responsive
     agent_result: dict = {"messages": None}
     agent_thread_lock = threading.Lock()
 
     def _run_agent_background():
-        nonlocal agent_result
         try:
             if input_queue_started is not None:
                 input_queue_started.result()
-            # Use streaming agent turn for real-time token output
             with recording_session(state.session):
                 next_messages = app.run_verified_turn(
                     runtime=args.runtime,
@@ -464,15 +354,15 @@ def _start_agent_turn(
                     input_queue=state.input_queue,
                     model=args.model,
                     tools=args.tools,
-                    messages=list(args.messages),  # Copy to avoid race condition
+                    messages=list(args.messages),
                     cwd=args.cwd,
                     permissions=args.permissions,
                     on_token=on_token,
                     on_tool_start=on_tool_start,
                     on_tool_result=on_tool_result,
                     on_tool_event=on_tool_event,
-                    on_assistant_message=on_assistant_message,
-                    on_error_message=on_error_message,
+                    on_assistant_message=partial(finish_assistant_message, is_error=False),
+                    on_error_message=partial(finish_assistant_message, is_error=True),
                     on_progress_message=on_progress_message,
                     context_manager=args.context_manager,
                     cost_tracker=state.cost_tracker,
@@ -482,7 +372,7 @@ def _start_agent_turn(
                     cancellation_event=state.cancellation_event,
                 )
             if args.context_manager:
-                args.context_manager.messages = [dict(message) for message in next_messages]
+                args.context_manager.messages = [dict(m) for m in next_messages]
             with agent_thread_lock:
                 agent_result["messages"] = next_messages
         except Exception as e:
@@ -492,7 +382,6 @@ def _start_agent_turn(
         finally:
             state.input_queue.close()
             args.permissions.end_turn()
-            # Persist context state to disk so /context can read it
             if args.context_manager:
                 try:
                     from pepsicode.context.context_manager import save_context_state
@@ -501,10 +390,7 @@ def _start_agent_turn(
                 except Exception:
                     pass
             _flush_stream_fragments(state)
-            state.active_tool = None
-            state.active_tool_count = 0
-            state._spinner_last_tick_at = 0.0
-            state.status = None
+            state.active_tool, state.active_tool_count, state._spinner_last_tick_at, state.status = None, 0, 0.0, None
             with state.stream_lock:
                 state.streaming_entry_id = None
             finish_thinking()
@@ -514,20 +400,13 @@ def _start_agent_turn(
                 agent_result["done"] = True
             rerender()
 
-    agent_thread = threading.Thread(target=_run_agent_background, daemon=True)
-    agent_thread.start()
-    state.agent_thread = agent_thread
-    # Assign lock BEFORE result -- the main loop checks agent_result first,
-    # so the lock must already be available to avoid AttributeError.
-    state.agent_lock = agent_thread_lock
-    state.agent_result = agent_result
+    state.agent_thread = threading.Thread(target=_run_agent_background, daemon=True)
+    state.agent_lock, state.agent_result = agent_thread_lock, agent_result
+    state.agent_thread.start()
 
 
 def _create_permission_prompt_handler(
-    state: ScreenState,
-    rerender: Callable[[], None],
-    approval_event: threading.Event,
-    approval_result: dict[str, Any],
+    state: ScreenState, rerender: Callable[[], None], approval_event: threading.Event, approval_result: dict[str, Any]
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     from . import app
 
@@ -536,27 +415,19 @@ def _create_permission_prompt_handler(
 
         scope = current_scope()
         approval_event.clear()
-        state.pending_approval = app.PendingApproval(
-            request=request,
-            resolve=lambda r: None,
-        )
-        # Signal the main thread's throttled renderer to show the approval UI.
-        # Do NOT call _render_screen() here -- we're on the agent thread and
-        # writing to stdout concurrently with the main thread would corrupt
-        # the terminal display.  request() only sets a pending flag; the main
-        # event loop's next flush() will do the actual render safely.
+        state.pending_approval = app.PendingApproval(request=request, resolve=lambda r: None)
         rerender()
-        try:
-            while not approval_event.wait(0.05):
-                if scope:
-                    scope.check_cancelled()
-                if state.cancellation_event.is_set():
-                    return {"decision": "deny_once"}
+
+        def cancelled() -> bool:
             if scope:
                 scope.check_cancelled()
-            if state.cancellation_event.is_set():
-                return {"decision": "deny_once"}
-            return approval_result.copy()
+            return state.cancellation_event.is_set()
+
+        try:
+            while not approval_event.wait(0.05):
+                if cancelled():
+                    return {"decision": "deny_once"}
+            return {"decision": "deny_once"} if cancelled() else approval_result.copy()
         finally:
             state.pending_approval = None
             rerender()

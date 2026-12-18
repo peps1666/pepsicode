@@ -1,38 +1,14 @@
-"""Agent trace manager for sub-agent observability.
-
-Records a lightweight tree of sub-agent invocations so callers can see token
-usage, tool-call counts, and wall-clock time per sub-agent -- including nested
-calls.  Mirrors mewcode's TraceManager but kept synchronous and dependency
-free.
-
-Design notes
-------------
-* ``trace_id`` is a short opaque string unique per sub-agent invocation.
-* ``parent_id`` links a sub-agent to its caller (the root agent's id is the
-  ``session_id`` passed to :class:`TraceManager`).
-* Tokens are aggregated bottom-up via :meth:`TraceManager.get_total` so the
-  parent agent's cost reflects everything its children consumed.
-"""
+"""Agent trace manager for sub-agent observability."""
 
 from __future__ import annotations
 
 import secrets
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field, replace
-from typing import Iterator
 
-
-def _new_id() -> str:
-    """Return a short, URL-safe, opaque id."""
-    return secrets.token_hex(16)
-
-
-TRACE_VERSION = 1
-SUMMARY_LIMIT = 2000
-REPORT_LIMIT = 64
-RECENT_TRACE_LIMIT = 128
+TRACE_VERSION, SUMMARY_LIMIT, REPORT_LIMIT, RECENT_TRACE_LIMIT = 1, 2000, 64, 128
 REPORT_STATES = {"progress", "ready", "blocked", "failed", "dropped"}
 EXECUTION_STATES = {
     "starting",
@@ -47,6 +23,10 @@ EXECUTION_STATES = {
     "unknown",
     "interrupted",
 }
+
+
+def _new_id() -> str:
+    return secrets.token_hex(16)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,8 +63,6 @@ class ToolPreview:
 
 @dataclass(slots=True)
 class TraceNode:
-    """A single sub-agent invocation record."""
-
     trace_id: str
     parent_id: str | None
     agent_type: str
@@ -112,29 +90,18 @@ class TraceNode:
 
     @property
     def elapsed_seconds(self) -> float:
-        end = self.ended_at if self.ended_at is not None else time.time()
-        return max(0.0, end - self.started_at)
+        return max(0.0, (self.ended_at if self.ended_at is not None else time.time()) - self.started_at)
 
     def mark_complete(self, status: str = "completed") -> None:
-        self.ended_at = time.time()
-        self.status = status
+        self.ended_at, self.status = time.time(), status
 
 
 class TraceManager:
-    """Thread-safe registry of live and recent traces, with optional session history.
-
-    Thread-safe; cheap to construct.  The agent loop typically holds one
-    instance per session and passes it to the Task tool so every sub-agent
-    invocation is recorded.
-    """
-
     def __init__(self, session_id: str | None = None, *, read_archive: Callable[[], list[dict]] | None = None) -> None:
         self.session_id = session_id or _new_id()
         self._nodes: dict[str, TraceNode] = {}
         self._lock = threading.Lock()
-        self._sequence = 0
-        self._read_archive = read_archive
-        self._has_archive = False
+        self._sequence, self._read_archive, self._has_archive = 0, read_archive, False
         self.persistence_error: str | None = None
 
     def create(
@@ -151,11 +118,6 @@ class TraceManager:
         status: str = "running",
         trace_id: str | None = None,
     ) -> TraceNode:
-        """Register a new sub-agent invocation and return its node.
-
-        ``parent_id`` defaults to the session id so top-level sub-agents are
-        linked to the root agent.
-        """
         node = TraceNode(
             trace_id=trace_id or _new_id(),
             parent_id=parent_id or self.session_id,
@@ -179,10 +141,9 @@ class TraceManager:
     def _update(self, trace_id, change, *, after_exit=False) -> None:
         with self._lock:
             node = self._nodes.get(trace_id)
-            if node is not None and (after_exit or node.ended_at is None):
-                if change(node) is not False:
-                    node.last_activity_at = time.time()
-                    self._sequence += 1
+            if node is not None and (after_exit or node.ended_at is None) and change(node) is not False:
+                node.last_activity_at = time.time()
+                self._sequence += 1
 
     def touch(self) -> None:
         with self._lock:
@@ -201,82 +162,75 @@ class TraceManager:
                 self._sequence += 1
 
     def set_scope(self, trace_id: str, scope_id: str, journal: str | None = None) -> None:
-        def update(node):
-            node.execution_scope_id = scope_id
-            node.journal = journal
-            node.status = "running"
+        def update(n):
+            n.execution_scope_id, n.journal, n.status = scope_id, journal, "running"
 
         self._update(trace_id, update)
 
     def record_tokens(self, trace_id: str, input_tokens: int, output_tokens: int) -> None:
-        """Accumulate token usage reported by the model adapter."""
-
-        def update(node):
-            node.input_tokens += input_tokens or 0
-            node.output_tokens += output_tokens or 0
+        def update(n):
+            n.input_tokens += input_tokens or 0
+            n.output_tokens += output_tokens or 0
 
         self._update(trace_id, update)
 
     def record_tool_call(self, trace_id: str) -> None:
-        """Increment the tool-call counter for a sub-agent."""
-        self._update(trace_id, lambda node: setattr(node, "tool_call_count", node.tool_call_count + 1))
+        self._update(trace_id, lambda n: setattr(n, "tool_call_count", n.tool_call_count + 1))
 
     def activity(self, trace_id: str, activity_id: str, value: Activity | None) -> None:
-        def update(node):
-            activities = tuple(item for item in node.activities if item.id != activity_id)
-            if value is None and len(activities) == len(node.activities):
+        def update(n):
+            activities = tuple(i for i in n.activities if i.id != activity_id)
+            if value is None and len(activities) == len(n.activities):
                 return False
-            node.activities = (*activities, value) if value else activities
+            n.activities = (*activities, value) if value else activities
 
         self._update(trace_id, update, after_exit=value is None and activity_id.startswith("background:"))
 
     def finish_tool(self, trace_id: str, call_id: str, tool: str, status: str, output: str, duration_ms: int) -> None:
-        def update(node):
-            activity = next((item for item in node.activities if item.id == call_id), None)
+        def update(n):
+            act = next((i for i in n.activities if i.id == call_id), None)
             preview = ToolPreview(
                 call_id,
                 tool,
-                activity.summary if activity else tool,
+                act.summary if act else tool,
                 status,
                 output[:500],
                 duration_ms,
-                activity.input_preview if activity else "",
+                act.input_preview if act else "",
             )
-            node.activities = tuple(item for item in node.activities if item.id != call_id)
-            node.recent_tools = (*node.recent_tools[-7:], preview)
+            n.activities = tuple(i for i in n.activities if i.id != call_id)
+            n.recent_tools = (*n.recent_tools[-7:], preview)
 
         self._update(trace_id, update)
 
     def record_report(self, trace_id: str, report: AgentReport) -> None:
-        self._update(trace_id, lambda node: setattr(node, "reports", (*node.reports, report)))
+        self._update(trace_id, lambda n: setattr(n, "reports", (*n.reports, report)))
 
     def rollback_report(self, trace_id: str, report: AgentReport) -> None:
-        self._update(trace_id, lambda node: setattr(node, "reports", tuple(r for r in node.reports if r != report)))
+        self._update(trace_id, lambda n: setattr(n, "reports", tuple(r for r in n.reports if r != report)))
 
     def complete(
         self, trace_id: str, status: str = "completed", reason: str | None = None, *, result_summary: str = ""
     ) -> None:
-        """Mark a sub-agent invocation as finished."""
-
-        def update(node):
-            node.mark_complete(status)
-            node.activities = tuple(item for item in node.activities if item.kind == "background")
-            node.end_reason = reason[:SUMMARY_LIMIT] if reason else None
-            node.result_summary = result_summary[:SUMMARY_LIMIT]
+        def update(n):
+            n.mark_complete(status)
+            n.activities = tuple(i for i in n.activities if i.kind == "background")
+            n.end_reason = reason[:SUMMARY_LIMIT] if reason else None
+            n.result_summary = result_summary[:SUMMARY_LIMIT]
 
         self._update(trace_id, update)
 
     def _snapshot(self) -> tuple[int, dict[str, TraceNode], bool]:
         with self._lock:
-            return self._sequence, {key: replace(node) for key, node in self._nodes.items()}, self._has_archive
+            return self._sequence, {k: replace(v) for k, v in self._nodes.items()}, self._has_archive
 
     def snapshot(self, *, include_history=True) -> tuple[int, list[TraceNode]]:
         sequence, nodes, archived = self._snapshot()
         history = (
             [
-                _decode_node({"session_id": self.session_id, **record})
-                for record in self._read_archive()
-                if record["trace_id"] not in nodes
+                _decode_node({"session_id": self.session_id, **r})
+                for r in self._read_archive()
+                if r["trace_id"] not in nodes
             ]
             if include_history and archived and self._read_archive is not None
             else []
@@ -294,27 +248,22 @@ class TraceManager:
 
     def serialize(self) -> dict:
         sequence, nodes, archived = self._snapshot()
-        history = []
-        if archived and self._read_archive is not None:
-            history = [record for record in self._read_archive() if record["trace_id"] not in nodes]
+        history = (
+            [r for r in self._read_archive() if r["trace_id"] not in nodes] if archived and self._read_archive else []
+        )
         return {
             "version": TRACE_VERSION,
             "sequence": sequence,
-            "records": [*history, *(asdict(node) for node in nodes.values())],
+            "records": [*history, *(asdict(n) for n in nodes.values())],
         }
 
     def retain_recent(self, committed: list[dict]) -> None:
-        """Release old settled records only after their session snapshot is on disk."""
         if self._read_archive is None:
             return
         with self._lock:
-            settled = [
-                record["trace_id"]
-                for record in committed
-                if record.get("ended_at") is not None and not record.get("activities")
-            ]
-            for trace_id in settled[:-RECENT_TRACE_LIMIT]:
-                self._nodes.pop(trace_id, None)
+            settled = [r["trace_id"] for r in committed if r.get("ended_at") is not None and not r.get("activities")]
+            for tid in settled[:-RECENT_TRACE_LIMIT]:
+                self._nodes.pop(tid, None)
                 self._has_archive = True
 
     def restore(self, data: dict) -> None:
@@ -331,59 +280,53 @@ class TraceManager:
             raise ValueError("Invalid Agent trace data")
         nodes = {}
         for record in records:
-            node = _decode_node({"session_id": self.session_id, **record})
+            n = _decode_node({"session_id": self.session_id, **record})
             if (
-                node.session_id != self.session_id
-                or not isinstance(node.trace_id, str)
-                or not 0 < len(node.trace_id) <= 64
-                or node.trace_id in nodes
-                or node.status not in EXECUTION_STATES
-                or not isinstance(node.task, str)
-                or len(node.task) > SUMMARY_LIMIT
-                or not isinstance(node.name, str)
-                or len(node.name) > 160
-                or not isinstance(node.result_summary, str)
-                or len(node.result_summary) > SUMMARY_LIMIT
-                or len(node.recent_tools) > 8
+                n.session_id != self.session_id
+                or not isinstance(n.trace_id, str)
+                or not 0 < len(n.trace_id) <= 64
+                or n.trace_id in nodes
+                or n.status not in EXECUTION_STATES
+                or not isinstance(n.task, str)
+                or len(n.task) > SUMMARY_LIMIT
+                or not isinstance(n.name, str)
+                or len(n.name) > 160
+                or not isinstance(n.result_summary, str)
+                or len(n.result_summary) > SUMMARY_LIMIT
+                or len(n.recent_tools) > 8
                 or any(
-                    len(item.output) > 500 or len(item.input_preview) > 500 or len(item.summary) > 240
-                    for item in node.recent_tools
+                    len(i.output) > 500 or len(i.input_preview) > 500 or len(i.summary) > 240 for i in n.recent_tools
                 )
-                or any(len(item.summary) > 240 or len(item.input_preview) > 500 for item in node.activities)
-                or any(type(value) not in {int, float} for value in (node.started_at, node.last_activity_at))
-                or (node.ended_at is not None and type(node.ended_at) not in {int, float})
-                or len(node.reports) > REPORT_LIMIT
+                or any(len(i.summary) > 240 or len(i.input_preview) > 500 for i in n.activities)
+                or any(type(v) not in {int, float} for v in (n.started_at, n.last_activity_at))
+                or (n.ended_at is not None and type(n.ended_at) not in {int, float})
+                or len(n.reports) > REPORT_LIMIT
                 or any(
-                    item.status not in REPORT_STATES
-                    or not isinstance(item.summary, str)
-                    or len(item.summary) > SUMMARY_LIMIT
-                    for item in node.reports
+                    i.status not in REPORT_STATES or not isinstance(i.summary, str) or len(i.summary) > SUMMARY_LIMIT
+                    for i in n.reports
                 )
             ):
                 raise ValueError("Invalid Agent trace record")
-            if node.ended_at is None or node.activities:
-                node.status = "interrupted"
-                node.end_reason = "Host restarted before execution or background work settled."
-                node.ended_at = node.ended_at or node.last_activity_at
-                node.activities = ()
+            if n.ended_at is None or n.activities:
+                n.status, n.end_reason = "interrupted", "Host restarted before execution or background work settled."
+                n.ended_at, n.activities = n.ended_at or n.last_activity_at, ()
                 sequence += 1
-            nodes[node.trace_id] = node
+            nodes[n.trace_id] = n
         with self._lock:
             self._nodes, self._sequence = nodes, sequence
         self.retain_recent(records)
 
     def get(self, trace_id: str) -> TraceNode | None:
         with self._lock:
-            node = self._nodes.get(trace_id)
-            if node is not None:
+            if (node := self._nodes.get(trace_id)) is not None:
                 return replace(node)
             archived = self._has_archive
         if archived and self._read_archive is not None:
             return next(
                 (
-                    _decode_node({"session_id": self.session_id, **item})
-                    for item in self._read_archive()
-                    if item["trace_id"] == trace_id
+                    _decode_node({"session_id": self.session_id, **i})
+                    for i in self._read_archive()
+                    if i["trace_id"] == trace_id
                 ),
                 None,
             )
@@ -393,56 +336,36 @@ class TraceManager:
         return self.snapshot()[1]
 
     def get_total(self, trace_id: str | None = None) -> dict[str, int]:
-        """Aggregate token usage for ``trace_id`` and all its descendants.
-
-        When ``trace_id`` is ``None`` the session root is used so the total
-        reflects every sub-agent that ran.  The starting node's own tokens are
-        included in the sum.
-        """
-        nodes = self.all_nodes()
-
-        if trace_id is None:
-            target_id: str | None = self.session_id
-        else:
-            target_id = trace_id
-
-        # Collect the starting node (if it exists) plus all descendants.
-        collected: list[TraceNode] = []
-        start_node = next((n for n in nodes if n.trace_id == target_id), None)
-        if start_node is not None:
-            collected.append(start_node)
+        nodes, target = self.all_nodes(), self.session_id if trace_id is None else trace_id
+        collected = [n for n in nodes if n.trace_id == target][:1]
 
         def _children(parent: str | None) -> Iterator[TraceNode]:
-            for node in nodes:
-                if node.parent_id == parent:
-                    yield node
-                    yield from _children(node.trace_id)
+            for n in nodes:
+                if n.parent_id == parent:
+                    yield n
+                    yield from _children(n.trace_id)
 
-        collected.extend(_children(target_id))
-
-        total_input = sum(n.input_tokens for n in collected)
-        total_output = sum(n.output_tokens for n in collected)
-        total_tools = sum(n.tool_call_count for n in collected)
+        collected.extend(_children(target))
         return {
-            "input_tokens": total_input,
-            "output_tokens": total_output,
-            "tool_call_count": total_tools,
+            "input_tokens": sum(n.input_tokens for n in collected),
+            "output_tokens": sum(n.output_tokens for n in collected),
+            "tool_call_count": sum(n.tool_call_count for n in collected),
         }
 
     def format_summary(self, trace_id: str | None = None) -> str:
-        """Render a one-line summary suitable for appending to tool output."""
-        totals = self.get_total(trace_id)
-        return (
-            f"[trace: in={totals['input_tokens']} out={totals['output_tokens']} tool_calls={totals['tool_call_count']}]"
-        )
+        t = self.get_total(trace_id)
+        return f"[trace: in={t['input_tokens']} out={t['output_tokens']} tool_calls={t['tool_call_count']}]"
 
 
 def _decode_node(record: dict) -> TraceNode:
-    values = dict(record)
-    values["activities"] = tuple(Activity(**item) for item in values.get("activities", ()))
-    values["reports"] = tuple(AgentReport(**item) for item in values.get("reports", ()))
-    values["recent_tools"] = tuple(ToolPreview(**item) for item in values.get("recent_tools", ()))
-    return TraceNode(**values)
+    return TraceNode(
+        **{
+            **record,
+            "activities": tuple(Activity(**i) for i in record.get("activities", ())),
+            "reports": tuple(AgentReport(**i) for i in record.get("reports", ())),
+            "recent_tools": tuple(ToolPreview(**i) for i in record.get("recent_tools", ())),
+        }
+    )
 
 
 __all__ = ["TraceManager", "TraceNode"]

@@ -1,17 +1,4 @@
-"""WebSocket server exposing pepsicode's agent loop to external clients.
-
-Runs the synchronous :func:`run_agent_turn_stream` in a background thread and
-bridges its callbacks to asynchronous WebSocket events.  Permission prompts are
-forwarded to the client as ``permission/request`` events; the client must reply
-with a ``tool/approve`` request whose ``id`` matches the prompt id.
-
-Usage::
-
-    python -m pepsicode.server --port 8765
-
-The server listens on ``ws://127.0.0.1:<port>`` and speaks the JSON-RPC
-envelope defined in :mod:`pepsicode.server.protocol`.
-"""
+"""WebSocket server exposing pepsicode's agent loop to external clients."""
 
 from __future__ import annotations
 
@@ -29,13 +16,10 @@ from typing import Any
 # Retain the original app bindings for patching and direct imports.
 from pepsicode.agents.status import session_trace_view
 from pepsicode.cli.cli_commands import expand_prompt_command, get_slash_commands, prompt_catalog  # noqa: F401
-from pepsicode.config import (  # noqa: F401 - re-exported for test monkeypatching
-    load_runtime_config,
-    save_mini_code_settings,
-)
+from pepsicode.config import load_runtime_config, save_mini_code_settings  # noqa: F401
 from pepsicode.context.context_manager import ContextManager  # noqa: F401
-from pepsicode.context.prompt import build_session_prompt  # noqa: F401 - re-exported for test monkeypatching
-from pepsicode.core.agent_loop import run_agent_turn_stream  # noqa: F401 - re-exported for test monkeypatching
+from pepsicode.context.prompt import build_session_prompt  # noqa: F401
+from pepsicode.core.agent_loop import run_agent_turn_stream  # noqa: F401
 from pepsicode.core.session import (  # noqa: F401
     SessionData,
     list_sessions,
@@ -53,7 +37,7 @@ from pepsicode.core.session_tree import (  # noqa: F401
 )
 from pepsicode.core.verification import (  # noqa: F401
     restore_verification_state,
-    run_verified_turn,  # noqa: F401 - re-exported for test monkeypatching
+    run_verified_turn,
     snapshot_verification_state,
 )
 from pepsicode.hooks import create_hook_engine  # noqa: F401
@@ -92,7 +76,6 @@ __all__ = [
     "ServiceApprovalBackend",
     "main",
 ]
-
 logger = get_logger("server")
 
 
@@ -106,28 +89,23 @@ class PepsiCodeServer(ServiceLifecycle):
         allowed_origins=None,
         service_host: Any | None = None,
     ) -> None:
-        self.port = port
-        self.host = host
+        self.port, self.host = port, host
         self.token = token or os.environ.get("PEPSI_CODE_SERVER_TOKEN") or secrets.token_urlsafe(32)
         if allowed_origins is None:
             allowed_origins = json.loads(os.environ.get("PEPSI_CODE_SERVER_ORIGINS", '["null", "file://"]'))
         if not isinstance(allowed_origins, (list, set, tuple)) or not all(
-            isinstance(origin, str) and origin and origin != "*" for origin in allowed_origins
+            isinstance(o, str) and o and o != "*" for o in allowed_origins
         ):
             raise ValueError("Server origins must be an explicit array of origins")
         self.allowed_origins = set(allowed_origins)
         self._sessions: set[ClientSession] = set()
         self._bound_port: int | None = None
-        # Service mode (M3): sessions are owned by the ServiceHost and survive
-        # client disconnects.  None means the classic per-connection mode.
         self.service_host = service_host
         self._shutdown_event: asyncio.Event | None = None
         self._shutdown_task: asyncio.Task | None = None
 
     async def handle_ws(self, websocket: Any) -> None:
-        """Main WebSocket message loop for one client connection."""
-        auth = await authenticate(websocket, self.token, self.allowed_origins)
-        if auth is None:
+        if (auth := await authenticate(websocket, self.token, self.allowed_origins)) is None:
             return
         cwd = self.service_host.workspace if self.service_host is not None else str(Path.cwd())
         attachment = ConnectionSession(
@@ -136,31 +114,34 @@ class PepsiCodeServer(ServiceLifecycle):
         loop = asyncio.get_running_loop()
 
         async def emit(event_name: str, data: dict[str, Any]) -> None:
-            msg = protocol.make_event(event_name, data)
             try:
-                await websocket.send(json.dumps(msg, ensure_ascii=False, default=str))
+                await websocket.send(json.dumps(protocol.make_event(event_name, data), ensure_ascii=False, default=str))
             except Exception as error:  # noqa: BLE001
                 logger.warning("Failed to send event %s: %s", event_name, error)
-            if self.service_host is not None:
-                # Service mode journals key events so detached clients can
-                # catch up after reconnecting.
-                attached = attachment.session
-                if attached is not None and attached.session_data is not None and event_name in JOURNALED_EVENTS:
-                    self.service_host.record_event(attached.session_data.session_id, event_name, data)
+            if (
+                self.service_host is not None
+                and (s := attachment.session) is not None
+                and s.session_data is not None
+                and event_name in JOURNALED_EVENTS
+            ):
+                self.service_host.record_event(s.session_data.session_id, event_name, data)
 
-        cancellation = attachment.session._cancellation_event if attachment.session is not None else None
-        bridge = RemotePermissionBridge(loop, emit, cancellation)
+        bridge = RemotePermissionBridge(
+            loop, emit, attachment.session._cancellation_event if attachment.session else None
+        )
         if attachment.session is not None:
             attachment.session._bridge = bridge
             self._sessions.add(attachment.session)
-
-        # Defer initialization until the first session/create request so the
-        # client can pick a cwd.  But we need a default cwd to start.
         try:
             from pepsicode.build_info import build_identity
             from pepsicode.version import VERSION
 
-            ready = {"cwd": cwd, "version": VERSION, "build": build_identity(), "capabilities": {"orchestration": 1}}
+            ready: dict[str, Any] = {
+                "cwd": cwd,
+                "version": VERSION,
+                "build": build_identity(),
+                "capabilities": {"orchestration": 1},
+            }
             if self.service_host is not None:
                 ready.update(
                     {
@@ -177,18 +158,15 @@ class PepsiCodeServer(ServiceLifecycle):
             last = None
             while True:
                 await asyncio.sleep(0.25)
-                session = attachment.session
-                if session is None:
-                    continue
-                data = session.session_data
-                if data is None:
-                    continue
-                if (data.session_id, data.agent_traces.sequence) == last:
+                if (
+                    (s := attachment.session) is None
+                    or (data := s.session_data) is None
+                    or (data.session_id, data.agent_traces.sequence) == last
+                ):
                     continue
                 view = await asyncio.to_thread(session_trace_view, data, live_first=True)
                 key = (view["session_id"], view["sequence"])
-                current = attachment.session
-                if current is not None and data is current.session_data and key != last:
+                if attachment.session is not None and data is attachment.session.session_data and key != last:
                     last = key
                     await emit("agent/update", view)
 
@@ -196,7 +174,7 @@ class PepsiCodeServer(ServiceLifecycle):
         try:
             async for raw in websocket:
                 try:
-                    message = json.loads(raw)
+                    msg = json.loads(raw)
                 except json.JSONDecodeError:
                     await websocket.send(
                         json.dumps(
@@ -206,24 +184,15 @@ class PepsiCodeServer(ServiceLifecycle):
                         )
                     )
                     continue
-
-                kind = message.get("kind", "request")
-                if kind == "request":
-                    await self._handle_request(message, attachment, bridge, emit, websocket, loop)
-                elif kind == "response":
-                    # Client replying to a permission request
-                    prompt_id = message.get("id")
-                    result = message.get("result", {})
-                    if prompt_id and isinstance(result, dict):
-                        bridge.resolve(str(prompt_id), result)
+                if (kind := msg.get("kind", "request")) == "request":
+                    await self._handle_request(msg, attachment, bridge, emit, websocket, loop)
+                elif kind == "response" and (pid := msg.get("id")) and isinstance(res := msg.get("result", {}), dict):
+                    bridge.resolve(str(pid), res)
         finally:
             publisher.cancel()
             await asyncio.gather(publisher, return_exceptions=True)
             if attachment.session is not None:
-                if self.service_mode:
-                    await self._detach_session(attachment.session, bridge)
-                else:
-                    await self._close_session(attachment.session, bridge)
+                await (self._detach_session if self.service_mode else self._close_session)(attachment.session, bridge)
 
     async def _handle_request(
         self,
@@ -234,46 +203,29 @@ class PepsiCodeServer(ServiceLifecycle):
         websocket: Any,
         loop: asyncio.AbstractEventLoop,
     ) -> None:
-        req_id = request.get("id", 0)
-        method = request.get("method", "")
-        params = request.get("params", {})
-        # Direct callers (tests, embeddings) may pass a bare ClientSession;
-        # the WebSocket loop passes the per-connection attachment holder.
+        req_id, method, params = request.get("id", 0), request.get("method", ""), request.get("params", {})
         attachment = target if isinstance(target, ConnectionSession) else ConnectionSession(target)
         session = attachment.session
-
-        # turn/run is long-running: don't block the WebSocket loop.
-        # Run it as a background task and send the response when done.
         if method in {"turn/run", "turn/regenerate"}:
             if session is None or session._closing or session._background_tasks or session._turn_lock.locked():
-                await websocket.send(
-                    json.dumps(
-                        protocol.make_response(
-                            req_id,
-                            error=protocol.make_error(
-                                protocol.ERR_INTERNAL, "A turn is already running or the connection is closing"
-                            ),
-                        )
-                    )
+                err = protocol.make_error(
+                    protocol.ERR_INTERNAL, "A turn is already running or the connection is closing"
                 )
+                await websocket.send(json.dumps(protocol.make_response(req_id, error=err)))
                 return
             session._cancellation_event.clear()
             if method == "turn/regenerate":
                 params = {"regenerate_entry_id": params.get("entry_id")}
             params = {**params, "_orchestration_client": attachment.orchestration}
-
-            def on_queue_update(update: dict[str, Any]) -> None:
-                asyncio.run_coroutine_threadsafe(emit("input/queue", update), loop)
-
-            session.input_queue.start(on_queue_update)
+            session.input_queue.start(lambda u: asyncio.run_coroutine_threadsafe(emit("input/queue", u), loop))
             task = asyncio.create_task(self._run_turn_background(req_id, params, session, emit, websocket, loop))
             session._background_tasks.add(task)
             task.add_done_callback(session._background_tasks.discard)
             return
-
         try:
-            result = await self._dispatch(method, params, attachment, bridge, emit, loop)
-            response = protocol.make_response(req_id, result=result)
+            response = protocol.make_response(
+                req_id, result=await self._dispatch(method, params, attachment, bridge, emit, loop)
+            )
         except Exception as error:  # noqa: BLE001
             logger.exception("Error handling %s", method)
             response = protocol.make_response(req_id, error=protocol.make_error(protocol.ERR_INTERNAL, str(error)))
@@ -282,7 +234,6 @@ class PepsiCodeServer(ServiceLifecycle):
         except Exception as error:  # noqa: BLE001
             logger.warning("Failed to send response for %s: %s", method, error)
         if method == "session/detach" and "error" not in response:
-            # An explicit detach ends this control connection cleanly.
             try:
                 await websocket.close()
             except Exception as error:
@@ -297,7 +248,6 @@ class PepsiCodeServer(ServiceLifecycle):
         websocket: Any,
         loop: asyncio.AbstractEventLoop,
     ) -> None:
-        """Run a turn in the background, send response when complete."""
         await turn_runner.run_turn_background(self, req_id, params, session, emit, websocket, loop)
 
     async def _dispatch(
@@ -312,13 +262,8 @@ class PepsiCodeServer(ServiceLifecycle):
         return await rpc_handlers.dispatch(self, method, params, target, bridge, emit, loop)
 
     async def _run_turn(
-        self,
-        params: dict[str, Any],
-        session: ClientSession,
-        emit: Any,
-        loop: asyncio.AbstractEventLoop,
+        self, params: dict[str, Any], session: ClientSession, emit: Any, loop: asyncio.AbstractEventLoop
     ) -> dict[str, Any]:
-        """Run an agent turn in a worker thread, streaming events back."""
         return await turn_runner.run_turn(self, params, session, emit, loop)
 
     def _record_service_turn_notifications(self, session: ClientSession, task: dict[str, Any] | None) -> None:
@@ -333,7 +278,6 @@ class PepsiCodeServer(ServiceLifecycle):
         return await local_commands.handle_local_command(user_input, session, emit)
 
     async def start(self) -> None:
-        """Start the WebSocket server."""
         try:
             import websockets
         except ImportError:
@@ -348,20 +292,19 @@ class PepsiCodeServer(ServiceLifecycle):
                     logger.exception("Client handler error")
 
         logger.info("Starting pepsicode server on ws://%s:%d", self.host, self.port)
-        shutdown_event = asyncio.Event()
-        self._shutdown_event = shutdown_event
-        background_tasks: set[asyncio.Task[Any]] = set()
+        self._shutdown_event = shutdown_event = asyncio.Event()
+        bg: set[asyncio.Task[Any]] = set()
         try:
             async with websockets.serve(
                 handler, self.host, self.port, origins=[None, *self.allowed_origins], max_size=50 * 1024 * 1024
             ) as listener:
-                bound_port = next(iter(listener.sockets)).getsockname()[1]
-                self._bound_port = bound_port
-                print(f"pepsicode server listening on ws://{self.host}:{bound_port}", flush=True)
+                self._bound_port = next(iter(listener.sockets)).getsockname()[1]
+                print(f"pepsicode server listening on ws://{self.host}:{self._bound_port}", flush=True)
                 if self.service_mode:
-                    background_tasks.add(asyncio.create_task(self._connector_loop()))
-                    background_tasks.add(asyncio.create_task(self._health_loop()))
-                    background_tasks.add(asyncio.create_task(self._startup_auto_resume()))
+                    bg.update(
+                        asyncio.create_task(coro)
+                        for coro in (self._connector_loop(), self._health_loop(), self._startup_auto_resume())
+                    )
                 run_forever: asyncio.Future[Any] = asyncio.ensure_future(asyncio.Future())
                 shutdown_wait = asyncio.create_task(shutdown_event.wait())
                 try:
@@ -370,15 +313,11 @@ class PepsiCodeServer(ServiceLifecycle):
                     run_forever.cancel()
                     shutdown_wait.cancel()
         finally:
-            for task in background_tasks:
-                task.cancel()
-            await asyncio.gather(*background_tasks, return_exceptions=True)
+            for t in bg:
+                t.cancel()
+            await asyncio.gather(*bg, return_exceptions=True)
             await asyncio.gather(
-                *(
-                    self._close_session(session, session._bridge)
-                    for session in list(self._sessions)
-                    if session._bridge is not None
-                )
+                *(self._close_session(s, s._bridge) for s in list(self._sessions) if s._bridge is not None)
             )
 
 
@@ -388,14 +327,11 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="Host to bind")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     args = parser.parse_args()
-
     if not os.environ.get("PEPSI_CODE_SERVER_TOKEN"):
         parser.error("Set PEPSI_CODE_SERVER_TOKEN before starting the standalone server")
-
     setup_logging(level=args.log_level)
-    server = PepsiCodeServer(port=args.port, host=args.host)
     try:
-        asyncio.run(server.start())
+        asyncio.run(PepsiCodeServer(port=args.port, host=args.host).start())
     except KeyboardInterrupt:
         logger.info("Server shutdown requested")
     finally:

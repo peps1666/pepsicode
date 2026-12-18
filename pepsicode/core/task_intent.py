@@ -37,10 +37,9 @@ def apply_user_instruction(task, input_id, content, *, delivered):
     if not delivered:
         if not any(item["id"] == input_id for item in pending):
             pending.append({"id": input_id, "classification": proposed})
-        _project(task)  # Pending input may narrow, never widen.
+        _project(task)
         return True
     before = copy.deepcopy(task["delivered_intent"])
-    # A supplemental fact or a plain "continue" cannot remove restrictions.
     if proposed["read_only_request"] or proposed["kind"] != "answer":
         task["delivered_intent"] = proposed
     task.setdefault("classification_history", []).append(
@@ -60,8 +59,6 @@ def apply_user_instruction(task, input_id, content, *, delivered):
     task["file_mentions"] = [item for item in task.get("file_mentions", []) if item["path"] not in paths] + [
         item for item in additions if item["role"] != "reference" or item["path"] not in existing_paths
     ]
-    # New output inference can add a constraint; input/delete/reference roles
-    # never manufacture an existence requirement. Explicit constraints survive.
     task["required_artifacts"] = [
         item
         for item in task.get("required_artifacts", [])

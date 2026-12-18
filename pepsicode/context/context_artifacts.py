@@ -12,8 +12,7 @@ from pepsicode.atomic_io import atomic_write_text
 
 ARTIFACT_ID_PATTERN = re.compile(r"^ctx_[0-9a-f]{24}$")
 ARTIFACT_REFERENCE_PATTERN = re.compile(r"\bctx_[0-9a-f]{24}\b")
-DEFAULT_ARTIFACT_READ_CHARS = 12_000
-MAX_ARTIFACT_READ_CHARS = 20_000
+DEFAULT_ARTIFACT_READ_CHARS, MAX_ARTIFACT_READ_CHARS = 12_000, 20_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,8 +26,6 @@ class ContextArtifact:
 
 
 class ContextArtifactStore:
-    """Content-addressed, workspace-local artifact storage."""
-
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root).resolve()
 
@@ -44,8 +41,7 @@ class ContextArtifactStore:
         return candidate
 
     def _path_for(self, artifact_id: str) -> Path:
-        safe_id = self._validate_id(artifact_id)
-        path = (self.root / f"{safe_id}.txt").resolve()
+        path = (self.root / f"{self._validate_id(artifact_id)}.txt").resolve()
         try:
             path.relative_to(self.root)
         except ValueError as error:
@@ -59,30 +55,18 @@ class ContextArtifactStore:
         self.root.mkdir(parents=True, exist_ok=True)
         if not target.exists():
             atomic_write_text(target, content, newline="")
-        return ContextArtifact(
-            artifact_id=artifact_id,
-            tool_name=tool_name,
-            path=str(target),
-            size_chars=len(content),
-            sha256=digest,
-            created_at=target.stat().st_mtime,
-        )
+        return ContextArtifact(artifact_id, tool_name, str(target), len(content), digest, target.stat().st_mtime)
 
     def read_chunk(
-        self,
-        artifact_id: str,
-        *,
-        offset: int = 0,
-        max_chars: int = DEFAULT_ARTIFACT_READ_CHARS,
+        self, artifact_id: str, *, offset: int = 0, max_chars: int = DEFAULT_ARTIFACT_READ_CHARS
     ) -> tuple[str, int, int]:
         if offset < 0:
             raise ValueError("offset must be non-negative")
-        limit = max(1, min(int(max_chars), MAX_ARTIFACT_READ_CHARS))
         target = self._path_for(artifact_id)
         if not target.is_file():
             raise FileNotFoundError(f"Context artifact not found: {artifact_id}")
         content = target.read_text(encoding="utf-8")
-        end = min(len(content), offset + limit)
+        end = min(len(content), offset + max(1, min(int(max_chars), MAX_ARTIFACT_READ_CHARS)))
         return content[offset:end], len(content), end
 
     def exists(self, artifact_id: str) -> bool:
@@ -94,8 +78,7 @@ class ContextArtifactStore:
     def cleanup(self, max_age_days: int = 30) -> int:
         if not self.root.is_dir():
             return 0
-        cutoff = time.time() - max(0, max_age_days) * 86_400
-        removed = 0
+        cutoff, removed = time.time() - max(0, max_age_days) * 86_400, 0
         for path in self.root.glob("ctx_*.txt"):
             if path.is_file() and path.stat().st_mtime < cutoff:
                 path.unlink()
@@ -104,33 +87,22 @@ class ContextArtifactStore:
 
 
 def prepare_tool_result(
-    *,
-    tool_name: str,
-    output: str,
-    budget_chars: int,
-    artifact_store: ContextArtifactStore | None,
+    *, tool_name: str, output: str, budget_chars: int, artifact_store: ContextArtifactStore | None
 ) -> str:
-    """Bound a tool result while preserving the complete output as an artifact."""
     budget = max(1_000, int(budget_chars))
     if len(output) <= budget:
         return output
-
-    artifact: ContextArtifact | None = None
+    artifact = None
     if artifact_store is not None:
         try:
             artifact = artifact_store.save(tool_name, output)
         except OSError:
             artifact = None
-
-    # Keep a conservative fixed allowance for metadata/separators so the
-    # returned value never exceeds the tool's advertised character budget.
     remaining = max(200, budget - 400)
     head_size = remaining // 2
-    tail_size = remaining - head_size
-    head = output[:head_size]
-    tail = output[-tail_size:]
+    head, tail = output[:head_size], output[-(remaining - head_size) :]
     removed = max(0, len(output) - len(head) - len(tail))
-    artifact_lines = (
+    art_lines = (
         [
             f"Artifact: {artifact.artifact_id}",
             "Use read_context_artifact with offset/max_chars to inspect the full result in chunks.",
@@ -141,7 +113,7 @@ def prepare_tool_result(
     return "\n".join(
         [
             f"[Tool output bounded: {len(output):,} chars; {removed:,} chars omitted from context]",
-            *artifact_lines,
+            *art_lines,
             "",
             "--- head ---",
             head,

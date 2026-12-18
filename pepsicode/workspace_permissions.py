@@ -1,5 +1,3 @@
-"""User-controlled defaults for new sessions in individual workspaces."""
-
 from __future__ import annotations
 
 import json
@@ -11,11 +9,7 @@ from pepsicode.config import PEPSI_CODE_DIR
 
 WORKSPACE_PERMISSIONS_PATH = PEPSI_CODE_DIR / "workspace-permissions.json"
 ACCESS_MODES = frozenset({"ask", "auto", "full_access"})
-_LEGACY_WORKSPACE_MODES = {
-    "trust_commands": "auto",
-    "default": "ask",
-    "read_only": "ask",
-}
+_LEGACY_WORKSPACE_MODES = {"trust_commands": "auto", "default": "ask", "read_only": "ask"}
 
 
 def _workspace_key(workspace: str) -> str:
@@ -39,10 +33,7 @@ def get_workspace_default(workspace: str) -> str:
     except (OSError, ValueError):
         return "auto"
     if isinstance(mode, str):
-        if mode in ACCESS_MODES:
-            return mode
-        if mode in _LEGACY_WORKSPACE_MODES:
-            return _LEGACY_WORKSPACE_MODES[mode]
+        return mode if mode in ACCESS_MODES else _LEGACY_WORKSPACE_MODES.get(mode, "auto")
     return "auto"
 
 

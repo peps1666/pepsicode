@@ -43,8 +43,13 @@ from pepsicode.orchestration.store import (
 )
 
 
+def _pos_int(value, name):
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 def _deliver_results(session, on_result, *, batch_reports=False):
-    """Offer current pending results until the callback stops acknowledging them."""
     while True:
         task = session.task_control.get("task") or {}
         if task.get("status") not in {"active", "waiting_user"}:
@@ -52,27 +57,20 @@ def _deliver_results(session, on_result, *, batch_reports=False):
         state = session.task_control.get("orchestration") or {}
         identity = task["id"], task["revision"]
         pending = [
-            event
-            for event in state.get("events", [])
-            if event["state"] == "pending" and (event["task_id"], event["revision"]) == identity
+            e for e in state.get("events", []) if e["state"] == "pending" and (e["task_id"], e["revision"]) == identity
         ]
-        if not pending:
-            return
-        if (
+        if not pending or (
             batch_reports
             and task["status"] == "active"
-            and all(event["kind"] == "result_ready" for event in pending)
+            and all(e["kind"] == "result_ready" for e in pending)
             and any(
-                (item["task_id"], item["revision"]) == identity
-                and item["state"] in {"queued", "starting", "stop_requested"}
-                for item in state["work"]
+                (i["task_id"], i["revision"]) == identity and i["state"] in {"queued", "starting", "stop_requested"}
+                for i in state["work"]
             )
         ):
             return
         first = pending[0]
         on_result(session, first["attempt_id"])
-        # A callback can elect to leave results pending, for example when
-        # the coordinator cannot accept any more input.
         if first["state"] == "pending":
             return
 
@@ -89,26 +87,8 @@ def run_pending(
     is_read_only=lambda item: False,
     input_queue=None,
 ):
-    """Run pending intents with a trusted executor and serial result callback.
-
-    The host loads state after acquiring ownership. execute(item) runs on a
-    worker thread and returns (outcome, summary). on_result(session, attempt_id)
-    runs on the host thread after commit and may admit more work. The caller
-    supplies execution policy, budgets and cancellation. This function only
-    coordinates launch and settlement. Both OS ownership locks remain held
-    during the callbacks.
-
-    Concurrent runs cannot share a workspace. Within a run, work is exclusive
-    unless the host classifies it as read-only. is_read_only must be a pure
-    host policy, not a model assertion.
-
-    An opt-in host can supply coordinate(session, tools, attempt_id) in place
-    of on_result. Set start_turn to request an initial callback with no
-    attempt ID. The host owns model invocation and delivery acknowledgement.
-    Supply worker in place of execute to use the managed child Agent.
-    """
-    if max_workers is not None and (type(max_workers) is not int or max_workers < 1):
-        raise ValueError("max_workers must be a positive integer")
+    if max_workers is not None:
+        _pos_int(max_workers, "max_workers")
     if (execute is None) == (worker is None):
         raise ValueError("Supply one Worker executor")
     if (on_result is None) == (coordinate is None) or (start_turn and coordinate is None):
@@ -150,23 +130,16 @@ def run_owned(
     event_max_delay_ms=None,
     runtime=None,
 ):
-    """Run under the host's existing session and workspace ownership locks."""
-    orchestration = (runtime or {}).get("orchestration") or {}
-    if max_workers is None:
-        max_workers = orchestration.get("maxConcurrentWorkers", 3)
-    if type(max_workers) is not int or max_workers < 1:
-        raise ValueError("max_workers must be a positive integer")
-    max_total_workers = orchestration.get("maxTotalActiveWorkers")
-    if max_total_workers is not None and (type(max_total_workers) is not int or max_total_workers < 1):
-        raise ValueError("max_total_workers must be a positive integer")
-    if activation_limit is None:
-        activation_limit = orchestration.get("maxCoordinatorActivations", 20)
-    if type(activation_limit) is not int or activation_limit < 1:
-        raise ValueError("activation_limit must be a positive integer")
-    if event_debounce_ms is None:
-        event_debounce_ms = orchestration.get("eventDebounceMs", 250)
-    if event_max_delay_ms is None:
-        event_max_delay_ms = orchestration.get("eventMaxDelayMs", 1000)
+    orch = (runtime or {}).get("orchestration") or {}
+    max_workers = _pos_int(orch.get("maxConcurrentWorkers", 3) if max_workers is None else max_workers, "max_workers")
+    max_total_workers = orch.get("maxTotalActiveWorkers")
+    if max_total_workers is not None:
+        _pos_int(max_total_workers, "max_total_workers")
+    activation_limit = _pos_int(
+        orch.get("maxCoordinatorActivations", 20) if activation_limit is None else activation_limit, "activation_limit"
+    )
+    event_debounce_ms = orch.get("eventDebounceMs", 250) if event_debounce_ms is None else event_debounce_ms
+    event_max_delay_ms = orch.get("eventMaxDelayMs", 1000) if event_max_delay_ms is None else event_max_delay_ms
     for name, value in (("event_debounce_ms", event_debounce_ms), ("event_max_delay_ms", event_max_delay_ms)):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
             raise ValueError(f"{name} must be a non-negative finite number")
@@ -174,39 +147,32 @@ def run_owned(
         raise ValueError("event_max_delay_ms must be >= event_debounce_ms")
     generation = uuid.uuid4().hex
     if recover_launches(session, generation=generation) or any(
-        effect["state"] == "recovery_pending"
-        for effect in session.task_control.get("orchestration", {}).get("effects", [])
+        e["state"] == "recovery_pending" for e in session.task_control.get("orchestration", {}).get("effects", [])
     ):
         return False
     control = session.task_control
-    task = control.get("task") or {}
-    state = control.get("orchestration") or {}
+    task, state = control.get("task") or {}, control.get("orchestration") or {}
     prepared_process = worker is not None and worker.prepared_process
     if not prepared_process and any(
-        item["state"] == "queued"
-        and (item["task_id"], item["revision"]) == (task.get("id"), task.get("revision"))
-        and item["work_id"] in state.get("environments", {})
-        for item in state.get("work", [])
+        i["state"] == "queued"
+        and (i["task_id"], i["revision"]) == (task.get("id"), task.get("revision"))
+        and i["work_id"] in state.get("environments", {})
+        for i in state.get("work", [])
     ):
         raise RuntimeError("Managed worktree assignments require the M2 Worker process executor")
+    sched_kw = dict(
+        start_turn=start_turn,
+        coordinate=coordinate,
+        batch_results=batch_results,
+        prepare_coordinate=prepare_coordinate,
+        runtime=runtime,
+        activation_limit=activation_limit,
+        event_debounce_ms=event_debounce_ms,
+        event_max_delay_ms=event_max_delay_ms,
+        max_total_workers=max_total_workers,
+    )
     if worker is None:
-        _schedule(
-            session,
-            execute,
-            on_result,
-            max_workers,
-            is_read_only,
-            generation,
-            start_turn=start_turn,
-            coordinate=coordinate,
-            batch_results=batch_results,
-            prepare_coordinate=prepare_coordinate,
-            runtime=runtime,
-            activation_limit=activation_limit,
-            event_debounce_ms=event_debounce_ms,
-            event_max_delay_ms=event_max_delay_ms,
-            max_total_workers=max_total_workers,
-        )
+        _schedule(session, execute, on_result, max_workers, is_read_only, generation, **sched_kw)
     else:
 
         def parallel_safe(item):
@@ -230,19 +196,11 @@ def run_owned(
                     max_workers,
                     parallel_safe,
                     generation,
-                    start_turn=start_turn,
-                    coordinate=coordinate,
                     scope=worker.scope,
                     input_queue=input_queue,
                     steering_safe=lambda: not (worker.hooks and worker.hooks.has_command_actions()),
-                    batch_results=batch_results,
-                    prepare_coordinate=prepare_coordinate,
-                    runtime=runtime,
                     launch_isolation=worker.isolation,
-                    activation_limit=activation_limit,
-                    event_debounce_ms=event_debounce_ms,
-                    event_max_delay_ms=event_max_delay_ms,
-                    max_total_workers=max_total_workers,
+                    **sched_kw,
                 )
             finally:
                 if worker.scope.cancellation_event.is_set():
@@ -251,7 +209,6 @@ def run_owned(
 
 
 def _collect_finished(ready, active, finished, debounce_ms, max_delay_ms):
-    """Drain completed futures and coalesce arrivals inside the debounce window."""
     while len(finished) < len(active):
         try:
             extra = ready.get_nowait()
@@ -260,12 +217,8 @@ def _collect_finished(ready, active, finished, debounce_ms, max_delay_ms):
         if extra is None:
             break
         finished.append(extra)
-    debounce = debounce_ms / 1000.0
-    deadline = time.monotonic() + max_delay_ms / 1000.0
-    while debounce > 0 and len(finished) < len(active):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
+    debounce, deadline = debounce_ms / 1000.0, time.monotonic() + max_delay_ms / 1000.0
+    while debounce > 0 and len(finished) < len(active) and (remaining := deadline - time.monotonic()) > 0:
         try:
             extra = ready.get(timeout=min(debounce, remaining))
         except Empty:
@@ -278,11 +231,7 @@ def _collect_finished(ready, active, finished, debounce_ms, max_delay_ms):
 
 class _WorkerControls:
     def __init__(self, session):
-        self.session = session
-        self.stops = {}
-        self.ready = SimpleQueue()
-        self.lock = RLock()
-        self.open = True
+        self.session, self.stops, self.ready, self.lock, self.open = session, {}, SimpleQueue(), RLock(), True
 
     def cancel(self, task_id, revision, attempt_id):
         with self.lock:
@@ -297,8 +246,9 @@ class _WorkerControls:
         with self.lock, self.session._tree_lock:
             control = self.session.task_control
             task = control.get("task") or {}
-            work = (control.get("orchestration") or {}).get("work", [])
-            item = next((item for item in work if item["trace_id"] == trace_id), None)
+            item = next(
+                (i for i in (control.get("orchestration") or {}).get("work", []) if i["trace_id"] == trace_id), None
+            )
             if item is None:
                 raise ValueError("No Worker matches this trace ID")
             return self.cancel(task.get("id"), task.get("revision"), item["attempt_id"])
@@ -326,22 +276,16 @@ def _current_revision_rows(session, key):
 def _has_pending_launch(session):
     pending_ids = {row["attempt_id"] for row in _current_revision_rows(session, "work") if row["state"] == "queued"}
     return any(
-        effect["state"] == "pending" and effect["attempt_id"] in pending_ids
-        for effect in (session.task_control.get("orchestration") or {}).get("effects", [])
+        e["state"] == "pending" and e["attempt_id"] in pending_ids
+        for e in (session.task_control.get("orchestration") or {}).get("effects", [])
     )
 
 
 class _SchedulerState:
     def __init__(self, session, execute, generation, scope, controls, is_read_only, max_total_workers):
-        self.session = session
-        self.execute = execute
-        self.generation = generation
-        self.scope = scope
-        self.controls = controls
-        self.is_read_only = is_read_only
-        self.max_total_workers = max_total_workers
-        self.active = {}
-        self.failure = None
+        self.session, self.execute, self.generation = session, execute, generation
+        self.scope, self.controls, self.is_read_only = scope, controls, is_read_only
+        self.max_total_workers, self.active, self.failure = max_total_workers, {}, None
 
     def can_continue(self):
         return self.scope is None or not (self.scope.cancellation_event.is_set() or self.scope.has_unknown)
@@ -355,9 +299,7 @@ class _SchedulerState:
         settled = settle_launch(
             self.session, attempt_id=attempt_id, generation=self.generation, outcome=outcome, summary=summary
         )
-        return settled and any(
-            event["attempt_id"] == attempt_id for event in _current_revision_rows(self.session, "events")
-        )
+        return settled and any(e["attempt_id"] == attempt_id for e in _current_revision_rows(self.session, "events"))
 
     def prepare(self, candidate, isolation, worker_timeout):
         from pepsicode.orchestration.environment import prepare_owned
@@ -366,41 +308,37 @@ class _SchedulerState:
             prepare_owned(
                 self.session, candidate["work_id"], scope=self.scope, isolation=isolation, worker_timeout=worker_timeout
             )
+            return True, None
         except (ValueError, RuntimeError, OSError) as error:
             if self.scope is not None and self.scope.has_unknown:
                 self.failure = error
                 return False, None
-            attempt_id = candidate["attempt_id"]
-            claimed = None
+            attempt_id, claimed = candidate["attempt_id"], None
             with self.controls.lock:
                 if self.can_continue():
                     claimed = claim_launch(
-                        self.session,
-                        generation=self.generation,
-                        eligible=lambda row: row["attempt_id"] == attempt_id,
+                        self.session, generation=self.generation, eligible=lambda row: row["attempt_id"] == attempt_id
                     )
             if claimed is None:
                 self.failure = error
                 return False, None
-            permission_denied = isinstance(error, PermissionError)
+            denied = isinstance(error, PermissionError)
             evidence = json.dumps(
                 {
                     "stage": "prepare",
-                    "class": "permission" if permission_denied else "environment",
+                    "class": "permission" if denied else "environment",
                     "check": "prepare_owned",
                     "output": str(error)[:1000],
                 },
                 ensure_ascii=False,
             )
-            settled = self.settle(attempt_id, "blocked" if permission_denied else "failed", evidence)
+            settled = self.settle(attempt_id, "blocked" if denied else "failed", evidence)
             return False, attempt_id if settled else None
-        return True, None
 
     def launch(self, pool, candidate):
         if not _try_acquire_host_slot(self.max_total_workers):
             return False
-        item = None
-        submitted = False
+        item, submitted = None, False
         try:
             with self.controls.lock:
                 if self.can_continue():
@@ -414,10 +352,7 @@ class _SchedulerState:
                         stop = self.controls.stops[item["attempt_id"]] = Event()
             if item is None:
                 return bool(candidate and candidate["state"] == "cancelled")
-            if self.scope is None:
-                future = pool.submit(self.execute, item)
-            else:
-                future = pool.submit(self.execute, item, stop)
+            future = pool.submit(self.execute, item) if self.scope is None else pool.submit(self.execute, item, stop)
             submitted = True
         finally:
             if not submitted:
@@ -448,8 +383,6 @@ class _SchedulerState:
         wake = []
         for future in finished:
             attempt_id, _ = self.active.pop(future)
-            # Unexpected executor exceptions leave the durable claim unsettled.
-            # Stop admitting work while still settling confirmed sibling results.
             try:
                 if self.settle(attempt_id, *future.result()) and self.failure is None:
                     wake.append(attempt_id)
@@ -490,24 +423,24 @@ def _schedule(
     worker_timeout = ((runtime or {}).get("orchestration") or {}).get("workerTimeoutSeconds", 300)
 
     def notify(session, attempt_id):
-        if not state.can_continue():
-            return
-        if scope is not None and attempt_id is not None and not claim_activation(session, limit=activation_limit):
+        if not state.can_continue() or (
+            scope is not None and attempt_id is not None and not claim_activation(session, limit=activation_limit)
+        ):
             return
         if coordinate is None:
             on_result(session, attempt_id)
-        else:
-            if prepare_coordinate is not None:
-                prepare_coordinate(session)
-            with coordinator_turn(
-                session,
-                cancel=controls.cancel if scope is not None else None,
-                admitted_only=prepare_coordinate is not None,
-                require_deliverable=prepare_coordinate is not None,
-                runtime=runtime,
-                workspace_owned=True,
-            ) as tools:
-                coordinate(session, tools, attempt_id)
+            return
+        if prepare_coordinate is not None:
+            prepare_coordinate(session)
+        with coordinator_turn(
+            session,
+            cancel=controls.cancel if scope is not None else None,
+            admitted_only=prepare_coordinate is not None,
+            require_deliverable=prepare_coordinate is not None,
+            runtime=runtime,
+            workspace_owned=True,
+        ) as tools:
+            coordinate(session, tools, attempt_id)
 
     def deliver(attempt_ids):
         if state.failure is not None or not attempt_ids:

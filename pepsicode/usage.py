@@ -1,5 +1,3 @@
-"""Shared usage telemetry. Input buckets are mutually exclusive."""
-
 from __future__ import annotations
 
 from typing import Any
@@ -34,8 +32,6 @@ def usage_snapshot(context_manager: Any, usage: dict[str, Any] | None) -> dict[s
         "input_total": prompt_tokens(usage) if usage and "input_tokens" in usage else None,
         "cache_read": usage.get("cache_read_tokens") if usage else None,
         "cache_write": usage.get("cache_write_tokens") if usage else None,
-        # Provider usage does not include an authoritative dollar charge. Do
-        # not apply the generic fallback price to an unknown model/provider.
         "cost_usd": None,
         "context": context,
     }

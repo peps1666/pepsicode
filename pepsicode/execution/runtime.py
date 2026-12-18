@@ -38,10 +38,9 @@ from pepsicode.llm.cost_tracker import CostTracker
 def _recover(scope, previous):
     if isinstance(previous, dict) and previous.get("usage_uncertain") and scope.budget:
         scope.budget.unmetered = True
-    calls = recover_execution_calls(scope.cwd, previous)
-    for call in calls:
-        scope.unresolved[call["call_id"]] = call
-    if calls:
+    if calls := recover_execution_calls(scope.cwd, previous):
+        for call in calls:
+            scope.unresolved[call["call_id"]] = call
         scope.state = "unknown"
         scope.record("recovery/pending", calls=calls)
 
@@ -53,7 +52,6 @@ def scoped_turn(
     checkpoint_messages: Callable[[Sequence[Any]], None] | None = None,
     checkpoint_execution: Callable[[dict], None] | None = None,
 ):
-    """Own the turn's policy and journal, using host session callbacks by default."""
     load_previous = session_bridge.previous_execution if previous_execution is None else previous_execution
     save_messages = session_bridge.checkpoint_messages if checkpoint_messages is None else checkpoint_messages
     save_execution = session_bridge.checkpoint_execution if checkpoint_execution is None else checkpoint_execution
@@ -65,10 +63,10 @@ def scoped_turn(
         runtime = kwargs.get("runtime")
         if not isinstance(runtime, dict):
             runtime = getattr(kwargs.get("model"), "runtime", {})
-        if not isinstance(runtime, dict):
-            runtime = {}
-        owns_task = parent is None or str(kwargs.get("agent_scope", "main")).startswith("subagent")
-        if parent is not None and not str(kwargs.get("agent_scope", "main")).startswith("subagent"):
+        runtime = runtime if isinstance(runtime, dict) else {}
+        is_sub = str(kwargs.get("agent_scope", "main")).startswith("subagent")
+        owns_task = parent is None or is_sub
+        if parent is not None and not is_sub:
             scope = parent
         elif parent is not None:
             scope = parent.child(kwargs.get("cwd"), kwargs.get("permissions"), kwargs.get("cancellation_event"))
@@ -79,13 +77,15 @@ def scoped_turn(
             scope.request_limit = min(limit, kwargs.get("max_steps") or limit)
         else:
             cwd = kwargs["cwd"]
-            tracker = kwargs.get("cost_tracker") or CostTracker()
-            limit = kwargs.get("cost_limit_usd", runtime.get("budgetLimitUsd"))
             scope = ExecutionScope(
                 cwd,
                 kwargs.get("permissions"),
                 kwargs.get("cancellation_event"),
-                RequestBudget(tracker, limit, runtime.get("modelRequestLimit", 200)),
+                RequestBudget(
+                    kwargs.get("cost_tracker") or CostTracker(),
+                    kwargs.get("cost_limit_usd", runtime.get("budgetLimitUsd")),
+                    runtime.get("modelRequestLimit", 200),
+                ),
                 control=runtime.setdefault("_taskControl", {}),
                 policy_checkpoint=runtime.get("_servicePolicyCheckpoint"),
             )
@@ -101,8 +101,7 @@ def scoped_turn(
                 raise ValueError("repeatToolThresholds must be increasing unique integers >= 2")
             scope.repeat_thresholds = tuple(thresholds)
             _recover(scope, load_previous(runtime))
-            timeout = runtime.get("taskTimeout")
-            if timeout is not None:
+            if (timeout := runtime.get("taskTimeout")) is not None:
                 if (
                     isinstance(timeout, bool)
                     or not isinstance(timeout, (int, float))
@@ -118,6 +117,7 @@ def scoped_turn(
                 scope.input_queue = kwargs["input_queue"]
             if scope.cancellation_event is None:
                 scope.cancellation_event = threading.Event()
+            kwargs.setdefault("cancellation_event", scope.cancellation_event)
             if kwargs.get("cancellation_event") is None:
                 kwargs["cancellation_event"] = scope.cancellation_event
             if kwargs.get("cost_tracker") is None and scope.budget:
@@ -155,13 +155,11 @@ def scoped_turn(
                         if scope.has_unknown
                         else "cancelled"
                         if scope.cancellation_event.is_set()
-                        else (
-                            "awaiting_user"
-                            if last.get("awaitingUser")
-                            else "failed"
-                            if last.get("isError")
-                            else "succeeded"
-                        )
+                        else "awaiting_user"
+                        if last.get("awaitingUser")
+                        else "failed"
+                        if last.get("isError")
+                        else "succeeded"
                     )
                     scope.record("task/settled", state=scope.state)
                 if owns_task and scope.has_unknown and isinstance(result, list):
@@ -170,9 +168,8 @@ def scoped_turn(
                         "use execution_status to reconcile with evidence and approval."
                     )
                     result.append({"role": "assistant", "content": notice, "isError": True, "turnStatus": "unknown"})
-                    callback = kwargs.get("on_error_message")
-                    if callback:
-                        callback(notice)
+                    if cb := kwargs.get("on_error_message"):
+                        cb(notice)
                 return result
             except BaseException as error:
                 if owns_task:

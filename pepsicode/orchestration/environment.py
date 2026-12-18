@@ -68,15 +68,14 @@ def _current_item(session, work_id):
 
 
 def validate_prepared_environment(session, item, scope):
-    """Revalidate the saved checkout before a Worker uses it."""
-    environment = session.task_control["orchestration"]["environments"][item["work_id"]]
+    env = session.task_control["orchestration"]["environments"][item["work_id"]]
     repo = Path(session.workspace).resolve()
     checkout = _literal(repo / ".pepsi-code" / "m2" / item["work_id"] / "checkout")
-    if is_directory_environment(environment):
+    if is_directory_environment(env):
         if (
-            environment["state"] != "prepared"
-            or environment["revision"] != item["revision"]
-            or Path(environment["worktree"]) != checkout
+            env["state"] != "prepared"
+            or env["revision"] != item["revision"]
+            or Path(env["worktree"]) != checkout
             or not checkout.is_dir()
         ):
             raise ValueError("The Worker environment does not match the current assignment")
@@ -84,31 +83,29 @@ def validate_prepared_environment(session, item, scope):
             _literal(checkout / name)
     else:
         if (
-            environment["state"] != "prepared"
-            or environment["revision"] != item["revision"]
-            or environment["branch"] != f"codex/m2-{item['work_id']}"
-            or Path(environment["worktree"]) != checkout
-            or not Path(environment["repository"]).is_relative_to(repo)
+            env["state"] != "prepared"
+            or env["revision"] != item["revision"]
+            or env["branch"] != f"codex/m2-{item['work_id']}"
+            or Path(env["worktree"]) != checkout
+            or not Path(env["repository"]).is_relative_to(repo)
         ):
             raise ValueError("The Worker environment does not match the current assignment")
-        context = ToolContext(str(repo), permissions=scope.permissions, execution=scope)
-        _verify_checkout(context, environment)
+        _verify_checkout(ToolContext(str(repo), permissions=scope.permissions, execution=scope), env)
     runtime = _literal(checkout.parent / "runtime")
     if any(
-        Path(environment["directories"].get(name, "")) != (target := _literal(runtime / name)) or not target.is_dir()
+        Path(env["directories"].get(name, "")) != (target := _literal(runtime / name)) or not target.is_dir()
         for name in _ENV_DIRS
     ):
         raise ValueError("A Worker runtime directory is missing or changed")
-    return str(checkout), dict(environment["directories"])
+    return str(checkout), dict(env["directories"])
 
 
 def prepare_environment(session_id, work_id, *, scope, base_sha, isolation="workspace"):
-    """Prepare one queued work item's environment and return its durable manifest."""
     if isolation not in {"workspace", "hardened"}:
         raise ValueError("Unknown Worker isolation level")
-    if isolation == "hardened" and sys.platform != "linux":
-        raise ValueError("Only workspace isolation is available for managed preparation")
     if isolation == "hardened":
+        if sys.platform != "linux":
+            raise ValueError("Only workspace isolation is available for managed preparation")
         BubblewrapBackend()
     if not isinstance(work_id, str) or not _WORK_ID.fullmatch(work_id):
         raise ValueError("Invalid managed work ID")
@@ -127,34 +124,18 @@ def prepare_environment(session_id, work_id, *, scope, base_sha, isolation="work
 
 
 def _repair_baseline(session):
-    """Latest integration record for the current task revision, when usable.
-
-    After a combined integration fails acceptance, its recorded head is the
-    newest traceable baseline: it contains every candidate's committed output,
-    so repair attempts dispatched for the same revision continue from it
-    instead of restarting from the main workspace. Conflicted or unknown
-    integrations have no head and never qualify (B15).
-    """
     task = session.task_control.get("task") or {}
     state = session.task_control.get("orchestration") or {}
-    records = [
-        record
-        for record in (state.get("integrations") or {}).values()
-        if (record.get("task_id"), record.get("revision")) == (task.get("id"), task.get("revision"))
-    ]
-    if not records:
-        return None
     latest = None
-    for record in records:  # insertion-ordered; a later record wins a timestamp tie
-        if latest is None or (record.get("created_at") or 0.0) >= (latest.get("created_at") or 0.0):
+    for record in (state.get("integrations") or {}).values():
+        if (record.get("task_id"), record.get("revision")) == (task.get("id"), task.get("revision")) and (
+            latest is None or (record.get("created_at") or 0.0) >= (latest.get("created_at") or 0.0)
+        ):
             latest = record
-    if latest.get("state") != "acceptance_failed" or not latest.get("head_sha"):
-        return None
-    return latest
+    return latest if latest and latest.get("state") == "acceptance_failed" and latest.get("head_sha") else None
 
 
 def prepare_owned(session, work_id, *, scope, isolation, base_sha=None, worker_timeout=_DEFAULT_WORKER_TIMEOUT):
-    """Prepare a queued WorkItem while the caller owns the workspace and session."""
     if isolation == "hardened":
         BubblewrapBackend()
     repo = Path(session.workspace).resolve()
@@ -168,8 +149,8 @@ def prepare_owned(session, work_id, *, scope, isolation, base_sha=None, worker_t
         scope.check_cancelled()
         if scope.has_unknown:
             raise PermissionError("Reconcile the earlier execution before preparing a worktree")
-        journal_path = scope.journal.path.resolve()
-        if journal_path.parent != execution_journal_dir(scope.cwd) or journal_path.suffix != ".jsonl":
+        jpath = scope.journal.path.resolve()
+        if jpath.parent != execution_journal_dir(scope.cwd) or jpath.suffix != ".jsonl":
             raise ValueError("The preparation journal must belong to this workspace")
         saved = session.task_control["orchestration"].get("environments", {}).get(work_id)
         if is_directory_environment(saved) or (
@@ -178,8 +159,7 @@ def prepare_owned(session, work_id, *, scope, isolation, base_sha=None, worker_t
             and (not (repo / ".git").exists() or not has_worktree_baseline(context, str(repo)))
         ):
             return _prepare_directory(session, item, context, repo, isolation=isolation, worker_timeout=worker_timeout)
-        top = _git(context, repo, "rev-parse", "--show-toplevel").stdout.strip()
-        if Path(top).resolve() != repo:
+        if Path(_git(context, repo, "rev-parse", "--show-toplevel").stdout.strip()).resolve() != repo:
             raise ValueError("Prepare a managed worktree from the repository root")
         common = Path(
             _git(context, repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
@@ -187,20 +167,14 @@ def prepare_owned(session, work_id, *, scope, isolation, base_sha=None, worker_t
         if common == repo or not common.is_relative_to(repo):
             raise ValueError("Managed preparation requires Git metadata inside the repository workspace")
         with own_workspace(common):
+            base_integration = None
             if base_sha is None:
                 if saved:
-                    base_sha = saved["base_sha"]
-                    base_integration = saved.get("base_integration")
+                    base_sha, base_integration = saved["base_sha"], saved.get("base_integration")
+                elif (baseline := _repair_baseline(session)) is not None:
+                    base_sha, base_integration = baseline["head_sha"], baseline["integration_id"]
                 else:
-                    baseline = _repair_baseline(session)
-                    if baseline is not None:
-                        base_sha = baseline["head_sha"]
-                        base_integration = baseline["integration_id"]
-                    else:
-                        base_sha = _git(context, repo, "rev-parse", "HEAD").stdout.strip()
-                        base_integration = None
-            else:
-                base_integration = None
+                    base_sha = _git(context, repo, "rev-parse", "HEAD").stdout.strip()
             return _prepare(
                 session,
                 item,
@@ -215,13 +189,11 @@ def prepare_owned(session, work_id, *, scope, isolation, base_sha=None, worker_t
 
 
 def _prepare_directory(session, item, context, repo, *, isolation="workspace", worker_timeout=_DEFAULT_WORKER_TIMEOUT):
-    """Prepare a directory-isolated Worker workspace when no Git baseline exists."""
     work_id = item["work_id"]
     saved = session.task_control["orchestration"].get("environments", {}).get(work_id)
     root, checkout, paths = environment_paths(repo, work_id)
-    if saved:
-        if saved["state"] == "prepare_failed" and not saved.get("effect_unknown") and not root.exists():
-            saved = None
+    if saved and saved["state"] == "prepare_failed" and not saved.get("effect_unknown") and not root.exists():
+        saved = None
     if saved:
         if saved["state"] != "prepared":
             raise ValueError("Previous environment preparation requires review")
@@ -235,7 +207,6 @@ def _prepare_directory(session, item, context, repo, *, isolation="workspace", w
         for name in (".venv", "node_modules"):
             _literal(checkout / name)
         return resume_environment(session, item, saved, paths)
-
     if root.exists():
         raise ValueError("An unowned managed environment path already exists")
     baseline_files = snapshot_directory_files(repo)
@@ -282,27 +253,22 @@ def _prepare(
         "lockfile_digests": _lockfile_digests(context, repo, base_sha),
         "base_integration": base_integration,
     }
-    if saved:
-        if saved["state"] == "prepare_failed" and not saved.get("effect_unknown") and not checkout.exists():
-            if root.exists():
-                shutil.rmtree(root, ignore_errors=True)
-            saved = None
+    if saved and saved["state"] == "prepare_failed" and not saved.get("effect_unknown") and not checkout.exists():
+        if root.exists():
+            shutil.rmtree(root, ignore_errors=True)
+        saved = None
     if saved:
         if saved["state"] != "prepared":
             raise ValueError("Previous environment preparation requires review")
         if any(
-            saved.get(key) != value
-            for key, value in manifest.items()
-            if key not in {"revision", "workspace_kind", "resource_limits"}
+            saved.get(k) != v for k, v in manifest.items() if k not in {"revision", "workspace_kind", "resource_limits"}
         ):
             raise ValueError("Saved managed environment does not match the requested identity")
         _verify_checkout(context, saved)
         return resume_environment(session, item, saved, paths)
-
     if root.exists():
         raise ValueError("An unowned managed environment path already exists")
-    commit = _git(context, repo, "rev-parse", "--verify", f"{base_sha}^{{commit}}").stdout.strip()
-    if commit != base_sha:
+    if _git(context, repo, "rev-parse", "--verify", f"{base_sha}^{{commit}}").stdout.strip() != base_sha:
         raise ValueError("Base SHA must refer to a commit")
     if _git(context, repo, "ls-tree", "--name-only", base_sha, "--", ".env", "settings.local.json").stdout.strip():
         raise ValueError("The requested baseline contains local configuration files")
@@ -325,8 +291,7 @@ def _prepare(
         if install_dependencies(item, context, repo, checkout, manifest):
             steps.append("dependencies")
         if isolation == "hardened":
-            sandbox = BubblewrapBackend()
-            probe = sandbox.confine(
+            probe = BubblewrapBackend().confine(
                 ["/usr/bin/python3", "-I", "-c", "pass"], SandboxPolicy(SandboxMode.WORKSPACE_WRITE, str(checkout))
             )
             process.run(probe.argv, context=context, cwd=checkout, check=True, capture_output=True, timeout=10)

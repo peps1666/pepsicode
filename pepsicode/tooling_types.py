@@ -1,5 +1,3 @@
-"""Shared tool data types with no execution or registry dependencies."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -8,8 +6,6 @@ from typing import Any
 
 
 class ToolCapability(str, Enum):
-    """Tool capability flags."""
-
     READ_ONLY = "read_only"
     SESSION_METADATA = "session_metadata"
     DESTRUCTIVE = "destructive"
@@ -68,8 +64,6 @@ class ToolContext:
     cancellation_event: Any | None = None
     environment: dict[str, str] | None = None
     command_is_argv: bool = False
-    # Session memory manager, when the caller has one.  save_memory writes
-    # through this instance so the next system prompt sees the new entry.
     memory: Any | None = None
     execution: Any | None = None
     external_grant: tuple[str, str] | None = None

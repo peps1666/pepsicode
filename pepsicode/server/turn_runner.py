@@ -25,12 +25,10 @@ logger = get_logger("server")
 
 
 def record_service_turn_notifications(server: Any, session: ClientSession, task: dict[str, Any] | None) -> None:
-    """Queue outbox notifications for unanswered questions and task deliveries."""
     host = server.service_host
     if host is None or session.session_data is None:
         return
-    sid = session.session_data.session_id
-    control = session.session_data.task_control or {}
+    sid, control = session.session_data.session_id, session.session_data.task_control or {}
     questions = [
         q for q in control.get("questions", []) if isinstance(q, dict) and q.get("status") != "answered" and q.get("id")
     ]
@@ -40,36 +38,31 @@ def record_service_turn_notifications(server: Any, session: ClientSession, task:
             title=f"Question awaiting reply ({q['id']})",
             body=str(q.get("question", ""))[:300],
         )
-    orchestration = control.get("orchestration") or {}
-    deliveries = [d for d in (orchestration.get("deliveries") or {}).values() if isinstance(d, dict)]
+    orch = control.get("orchestration") or {}
+    deliveries = [d for d in (orch.get("deliveries") or {}).values() if isinstance(d, dict)]
     delivered_info = ((task or {}).get("acceptance") or {}).get("delivered") or {}
     if (task and task.get("status") == "complete") or deliveries:
-        task_id = (task or {}).get("id", "task")
-        revision = (task or {}).get("revision", 1)
-        version_key = (
+        task_id, rev = (task or {}).get("id", "task"), (task or {}).get("revision", 1)
+        ver = (
             delivered_info.get("head_sha")
             or (deliveries[-1].get("head_sha") if deliveries else "")
             or (task or {}).get("status", "delivered")
         )
-        evidence_count = len((task or {}).get("evidence") or [])
-        uncertain_ids = [d.get("delivery_id", "") for d in deliveries if d.get("status") == "uncertain"]
-        pending_actions = [f"question:{q['id']}" for q in questions] + [
-            f"reconcile:{did}" for did in uncertain_ids if did
+        pending = [f"question:{q['id']}" for q in questions] + [
+            f"reconcile:{did}"
+            for d in deliveries
+            if d.get("status") == "uncertain" and (did := d.get("delivery_id", ""))
         ]
-        retained_envs = sum(
-            1
-            for env in (orchestration.get("environments") or {}).values()
-            if isinstance(env, dict) and env.get("state") != "pruned"
+        retained = sum(
+            1 for e in (orch.get("environments") or {}).values() if isinstance(e, dict) and e.get("state") != "pruned"
         )
         body = (
-            f"status={(task or {}).get('status', 'delivered')}; "
-            f"version={str(version_key)[:12]}; "
-            f"evidence={evidence_count}; "
-            f"pending_actions={','.join(pending_actions) or 'none'}; "
-            f"retained_environments={retained_envs}"
+            f"status={(task or {}).get('status', 'delivered')}; version={str(ver)[:12]}; "
+            f"evidence={len((task or {}).get('evidence') or [])}; pending_actions={','.join(pending) or 'none'}; "
+            f"retained_environments={retained}"
         )
         host.notify(
-            dedup_key=f"delivery:{sid}:{task_id}:r{revision}:{version_key}",
+            dedup_key=f"delivery:{sid}:{task_id}:r{rev}:{ver}",
             title=f"Task delivery summary ({task_id})",
             body=body[:500],
         )
@@ -84,10 +77,8 @@ async def run_turn_background(
     websocket: Any,
     loop: asyncio.AbstractEventLoop,
 ) -> None:
-    """Run a turn in the background and send the RPC response when complete."""
     try:
-        result = await run_turn(server, params, session, emit, loop)
-        response = protocol.make_response(req_id, result=result)
+        response = protocol.make_response(req_id, result=await run_turn(server, params, session, emit, loop))
     except Exception as error:  # noqa: BLE001
         logger.exception("Error in turn/run")
         session.input_queue.close()
@@ -116,66 +107,56 @@ def _prepare_turn_runtime(server: Any, params: dict[str, Any], session: ClientSe
         from pepsicode.core.task_acceptance import validate_criteria
 
         validate_criteria(params["acceptance"])
-    answer_to = params.get("answer_to", [])
     if params.get("task_requirements") is not None:
         from pepsicode.core.task_acceptance import validate_requirements
 
         validate_requirements(params["task_requirements"])
-    if not isinstance(answer_to, list) or not all(isinstance(item, str) and item for item in answer_to):
+    answer_to = params.get("answer_to", [])
+    if not isinstance(answer_to, list) or not all(isinstance(i, str) and i for i in answer_to):
         raise ValueError("answer_to must be an array of question IDs")
     if session.model is None:
         raise RuntimeError("Session not initialized. Call session/create first.")
     runtime: dict[str, Any] | None = session.runtime
     if not params.get("_orchestration_client", True) and (runtime or {}).get("orchestration", {}).get("enabled"):
-        orchestration = session.session_data.task_control.get("orchestration", {}) if session.session_data else {}
-        if server.service_mode or any(row["state"] != "settled" for row in orchestration.get("effects", [])):
+        orch = session.session_data.task_control.get("orchestration", {}) if session.session_data else {}
+        if server.service_mode or any(r["state"] != "settled" for r in orch.get("effects", [])):
             raise ValueError("This client does not support asynchronous orchestration; update the client")
-        base_runtime = dict(runtime or {})
-        runtime = {**base_runtime, "orchestration": {**base_runtime["orchestration"], "enabled": False}}
-    host = server.service_host
-    if host is not None:
+        base = dict(runtime or {})
+        runtime = {**base, "orchestration": {**base["orchestration"], "enabled": False}}
+    if (host := server.service_host) is not None:
         if not host.storage_ok():
             raise ValueError("Service event storage is failing; new work is paused until the operator clears the fault")
-        policy, effective, policy_reason = host.policy_effective()
+        policy, effective, reason = host.policy_effective()
         if not effective:
-            raise PermissionError(f"Unattended policy is not effective: {policy_reason}")
+            raise PermissionError(f"Unattended policy is not effective: {reason}")
         runtime = dict(runtime or {})
-
-        def check_service_policy(**checkpoint_context: Any) -> None:
-            check_policy_checkpoint(host.load_policy(), **checkpoint_context)
-
-        runtime["_servicePolicyCheckpoint"] = check_service_policy
+        runtime["_servicePolicyCheckpoint"] = lambda **ctx: check_policy_checkpoint(host.load_policy(), **ctx)
         for setting, key in (
             ("modelRequestLimit", "max_requests"),
             ("budgetLimitUsd", "max_cost_usd"),
             ("taskTimeout", "max_duration_seconds"),
         ):
-            cap = policy["limits"].get(key)
-            if cap is not None:
-                configured = runtime.get(setting)
-                if configured is None and setting == "modelRequestLimit":
-                    configured = 200
-                runtime[setting] = cap if configured is None else min(cap, configured)
+            if (cap := policy["limits"].get(key)) is not None:
+                cfg = runtime.get(setting, 200 if setting == "modelRequestLimit" else None)
+                runtime[setting] = cap if cfg is None else min(cap, cfg)
     return runtime
 
 
 async def _prepare_turn_input(
     server: Any, params: dict[str, Any], session: ClientSession, emit: Any
 ) -> dict[str, Any] | None:
-    """Handle local commands or append the next input to the running branch."""
-    answer_to = params.get("answer_to", [])
-    user_input = params.get("input", "").strip()
+    answer_to, user_input = params.get("answer_to", []), params.get("input", "").strip()
     if not answer_to and user_input.partition(" ")[0] == "/answer":
         parts = user_input.split(maxsplit=2)
         if len(parts) != 3:
             raise ValueError("Usage: /answer <question-id> <reply>")
         answer_to, user_input = [parts[1]], parts[2]
-    regeneration = not answer_to and ("regenerate_entry_id" in params or user_input == "/retry")
-    regenerated_prompt = None
-    if regeneration:
+    regen = not answer_to and ("regenerate_entry_id" in params or user_input == "/retry")
+    regen_prompt = None
+    if regen:
         session.snapshot()
         data = session.require_session_data()
-        regenerated_prompt, user_input = regenerate_session(data, params.get("regenerate_entry_id"))
+        regen_prompt, user_input = regenerate_session(data, params.get("regenerate_entry_id"))
         session.messages = list(cast(list[ChatMessage], data.messages))
         if session.context_manager:
             session.context_manager.select_branch(
@@ -183,53 +164,47 @@ async def _prepare_turn_input(
             )
     if not user_input:
         raise ValueError("Missing 'input' parameter")
-
-    if not answer_to and not regeneration and user_input.split()[0] in BRANCH_METHODS:
-        command, entry_id = parse_branch_command(user_input)
-        if entry_id is None and command != "/clone":
+    if not answer_to and not regen and user_input.split()[0] in BRANCH_METHODS:
+        cmd, entry_id = parse_branch_command(user_input)
+        if entry_id is None and cmd != "/clone":
             session.snapshot()
-            output = format_tree(session.require_session_data(), users_only=command == "/fork")
+            out = format_tree(session.require_session_data(), users_only=cmd == "/fork")
             await emit("message/start", {})
-            await emit("message/end", {"content": output})
+            await emit("message/end", {"content": out})
             await emit("turn/end", {"status": "ok"})
-            return {"output": output}
-        branch_result: dict[str, Any] = await server._change_branch(
-            BRANCH_METHODS[command], {"entry_id": entry_id}, session, emit
-        )
+            return {"output": out}
+        res: dict[str, Any] = await server._change_branch(BRANCH_METHODS[cmd], {"entry_id": entry_id}, session, emit)
         await emit("turn/end", {"status": "ok"})
-        return branch_result
-
-    prompt_message = None if answer_to else regenerated_prompt or expand_prompt_command(user_input, session.cwd)
-    if user_input.startswith("/") and prompt_message is None and not answer_to:
-        cmd_result: dict[str, Any] = await server._handle_local_command(user_input, session, emit)
-        content = cmd_result.get("output")
-        if cmd_result.get("status") == "unknown_command":
+        return res
+    prompt_msg = None if answer_to else regen_prompt or expand_prompt_command(user_input, session.cwd)
+    if user_input.startswith("/") and prompt_msg is None and not answer_to:
+        cmd_res: dict[str, Any] = await server._handle_local_command(user_input, session, emit)
+        content = cmd_res.get("output")
+        if cmd_res.get("status") == "unknown_command":
             content = f"Unknown command: {user_input.split()[0]}. Use /help or /commands."
-        if cmd_result.get("status") == "plan_mode":
-            content = f"Plan mode active. Plan file: {cmd_result['plan_file']}"
+        elif cmd_res.get("status") == "plan_mode":
+            content = f"Plan mode active. Plan file: {cmd_res['plan_file']}"
         if content:
             await emit("message/start", {})
-            await emit("message/end", {"content": content, "is_error": cmd_result.get("status") == "unknown_command"})
+            await emit("message/end", {"content": content, "is_error": cmd_res.get("status") == "unknown_command"})
         await emit("turn/end", {"status": "ok"})
-        return cmd_result
-
+        return cmd_res
     if answer_to:
         from pepsicode.core.task_control import pending_questions
 
         data = session.require_session_data()
         with recording_session(data):
-            control = data.task_control
-            task = control.get("task") or {}
-            if not set(answer_to) <= {q["id"] for q in pending_questions(control, task.get("id"))}:
+            ctrl = data.task_control
+            if not set(answer_to) <= {q["id"] for q in pending_questions(ctrl, (ctrl.get("task") or {}).get("id"))}:
                 raise ValueError("Question is no longer pending in the current task")
-    session.messages.append(cast(ChatMessage, prompt_message or {"role": "user", "content": user_input}))
+    session.messages.append(cast(ChatMessage, prompt_msg or {"role": "user", "content": user_input}))
     if answer_to:
         cast(dict[str, Any], session.messages[-1]).setdefault("source", {"kind": "human", "id": uuid.uuid4().hex})[
             "answerTo"
         ] = answer_to
     if session.session_data is not None:
         record_messages(session.session_data, cast(list[dict[str, Any]], session.messages))
-    if regeneration:
+    if regen:
         if session.runtime is not None:
             session.runtime.pop("_lastVerification", None)
         await emit("session/view", session.conversation_view())
@@ -239,81 +214,61 @@ async def _prepare_turn_input(
 def _build_stream_callbacks(
     session: ClientSession, emit: Any, loop: asyncio.AbstractEventLoop
 ) -> tuple[ThinkingStream, dict[str, Any]]:
-    # Token streaming: accumulate and emit deltas
     message_started = False
-    thinking = ThinkingStream(lambda name, data: asyncio.run_coroutine_threadsafe(emit(name, data), loop))
+
+    def send(name: str, data: dict[str, Any]) -> None:
+        asyncio.run_coroutine_threadsafe(emit(name, data), loop)
+
+    thinking = ThinkingStream(send)
 
     def on_token(token: Any) -> None:
         nonlocal message_started
         thinking.consume(token)
         if token.type == "usage":
-            asyncio.run_coroutine_threadsafe(
-                emit("usage/update", usage_snapshot(session.context_manager, token.usage)), loop
-            )
-            return
-        if token.type != "text":
-            return
-        if not message_started:
-            message_started = True
-            asyncio.run_coroutine_threadsafe(emit("message/start", {}), loop)
-        asyncio.run_coroutine_threadsafe(emit("message/delta", {"text": token.content}), loop)
+            send("usage/update", usage_snapshot(session.context_manager, token.usage))
+        elif token.type == "text":
+            if not message_started:
+                message_started = True
+                send("message/start", {})
+            send("message/delta", {"text": token.content})
 
     def on_tool_event(event_name: str, data: dict[str, Any]) -> None:
         thinking.finish()
         if isinstance(data.get("output"), str):
             data = {**data, "output": data["output"][:10000]}
-        asyncio.run_coroutine_threadsafe(emit(event_name, data), loop)
+        send(event_name, data)
 
-    def on_tool_start(tool_name: str, tool_input: dict[str, Any]) -> None:
-        asyncio.run_coroutine_threadsafe(
-            emit("tool/call", {"tool": tool_name, "input": tool_input, "status": "running"}), loop
-        )
-
-    def on_tool_result(tool_name: str, output: str, is_error: bool) -> None:
-        asyncio.run_coroutine_threadsafe(
-            emit(
-                "tool/result",
-                {"tool": tool_name, "output": output[:5000], "is_error": is_error, "status": "done"},
-            ),
-            loop,
-        )
-
-    def on_assistant_message(content: str) -> None:
-        finish_assistant_message(content, is_error=False)
-
-    def on_error_message(content: str) -> None:
-        finish_assistant_message(content, is_error=True)
-
-    def finish_assistant_message(content: str, *, is_error: bool) -> None:
+    def finish_msg(content: str, *, is_error: bool) -> None:
         nonlocal message_started
         thinking.finish("interrupted" if is_error else "completed")
         if not message_started:
-            message_started = True
-            asyncio.run_coroutine_threadsafe(emit("message/start", {}), loop)
-        asyncio.run_coroutine_threadsafe(emit("message/end", {"content": content, "is_error": is_error}), loop)
+            send("message/start", {})
+        send("message/end", {"content": content, "is_error": is_error})
         message_started = False
 
-    def on_progress_message(content: str) -> None:
+    def on_progress(content: str) -> None:
         nonlocal message_started
         thinking.finish("cancelled" if session._cancellation_event.is_set() else "completed")
         if message_started:
-            asyncio.run_coroutine_threadsafe(emit("message/end", {"content": content, "role": "progress"}), loop)
+            send("message/end", {"content": content, "role": "progress"})
             message_started = False
         else:
-            asyncio.run_coroutine_threadsafe(emit("progress/message", {"content": content}), loop)
+            send("progress/message", {"content": content})
 
     def on_usage(usage: dict[str, Any]) -> None:
-        asyncio.run_coroutine_threadsafe(emit("cost/update", session.cost_snapshot()), loop)
-        asyncio.run_coroutine_threadsafe(emit("usage/update", usage_snapshot(session.context_manager, usage)), loop)
+        send("cost/update", session.cost_snapshot())
+        send("usage/update", usage_snapshot(session.context_manager, usage))
 
     return thinking, {
         "on_token": on_token,
         "on_tool_event": on_tool_event,
-        "on_tool_start": on_tool_start,
-        "on_tool_result": on_tool_result,
-        "on_assistant_message": on_assistant_message,
-        "on_error_message": on_error_message,
-        "on_progress_message": on_progress_message,
+        "on_tool_start": lambda name, inp: send("tool/call", {"tool": name, "input": inp, "status": "running"}),
+        "on_tool_result": lambda name, out, err: send(
+            "tool/result", {"tool": name, "output": out[:5000], "is_error": err, "status": "done"}
+        ),
+        "on_assistant_message": lambda c: finish_msg(c, is_error=False),
+        "on_error_message": lambda c: finish_msg(c, is_error=True),
+        "on_progress_message": on_progress,
         "on_usage": on_usage,
     }
 
@@ -321,56 +276,49 @@ def _build_stream_callbacks(
 async def _finalize_turn(server: Any, session: ClientSession, emit: Any) -> dict[str, Any]:
     if session.session_data is not None:
         try:
-            # save_session records the tree during persistence; avoid recording it twice here.
             session.snapshot(record_tree=False)
             await emit("session/saved", {"session_id": session.session_data.session_id})
         except Exception as error:  # noqa: BLE001
             logger.warning("Failed to save session: %s", error)
         await emit("session/view", session.conversation_view())
-
     execution = (
         (session.runtime or {}).get("_lastExecution")
         or (session.session_data.execution_state if session.session_data else None)
         or {}
     )
-    turn_status = execution.get("state", "cancelled" if session._cancellation_event.is_set() else "completed")
-    if turn_status == "succeeded":
-        turn_status = "completed"
+    status = execution.get("state", "cancelled" if session._cancellation_event.is_set() else "completed")
+    status = "completed" if status == "succeeded" else status
     task = session.session_data.task_control.get("task") if session.session_data else None
     if task and task["status"] not in {"complete", "answered", "active"}:
-        turn_status = task["status"]
+        status = task["status"]
     if server.service_host is not None and session.session_data is not None:
         server._record_service_turn_notifications(session, task)
     await emit(
         "turn/end",
         {
-            "status": turn_status,
+            "status": status,
             "execution": execution,
             "task": task,
             "messages": len(session.messages),
             "verification": (session.runtime or {}).get("_lastVerification"),
         },
     )
-
-    last_assistant = next((m for m in reversed(session.messages) if m.get("role") == "assistant"), None)
+    last_asst = next((m for m in reversed(session.messages) if m.get("role") == "assistant"), None)
     return {
-        "status": turn_status,
+        "status": status,
         "messages": len(session.messages),
-        "last_message": last_assistant.get("content", "") if last_assistant else "",
+        "last_message": last_asst.get("content", "") if last_asst else "",
     }
 
 
 async def run_turn(
-    server: Any,
-    params: dict[str, Any],
-    session: ClientSession,
-    emit: Any,
-    loop: asyncio.AbstractEventLoop,
+    server: Any, params: dict[str, Any], session: ClientSession, emit: Any, loop: asyncio.AbstractEventLoop
 ) -> dict[str, Any]:
-    """Run an agent turn in a worker thread, streaming events back."""
-    runtime = _prepare_turn_runtime(server, params, session)
-    host = server.service_host
-    permissions = session.require_permissions()
+    runtime, host, perms = (
+        _prepare_turn_runtime(server, params, session),
+        server.service_host,
+        session.require_permissions(),
+    )
     async with session._turn_lock:
         if session._closing:
             raise ValueError("Connection is closing")
@@ -379,21 +327,15 @@ async def run_turn(
             return {"status": "cancelled", "messages": len(session.messages)}
         if session._worker_active.is_set():
             raise ValueError("The previous turn is still finishing")
-        result = await _prepare_turn_input(server, params, session, emit)
-        if result is not None:
+        if (result := await _prepare_turn_input(server, params, session, emit)) is not None:
             return result
-
         if not session.input_queue.accepting:
             if session.session_data is not None:
                 session.input_queue.bind_session(session.session_data)
-
-            def on_queue_update(update: dict[str, Any]) -> None:
-                asyncio.run_coroutine_threadsafe(emit("input/queue", update), loop)
-
-            session.input_queue.start(on_queue_update)
+            session.input_queue.start(lambda u: asyncio.run_coroutine_threadsafe(emit("input/queue", u), loop))
         if host is not None and session.session_data is not None:
             host.flush_pending_external(session.session_data.session_id)
-        permissions.begin_turn()
+        perms.begin_turn()
         session._rebuild_system_prompt()
         if session.context_manager is not None:
             session.context_manager.messages = list(cast(list[dict[str, Any]], session.messages))
@@ -406,29 +348,31 @@ async def run_turn(
         def run_turn_sync() -> list[ChatMessage]:
             try:
                 with recording_session(session.session_data):
-                    result = verified_runner(
-                        runtime=runtime,
-                        task_kind=params.get("task_kind"),
-                        acceptance=params.get("acceptance"),
-                        task_requirements=params.get("task_requirements"),
-                        runner=runner,
-                        input_queue=session.input_queue,
-                        cancellation_event=session._cancellation_event,
-                        on_verification=lambda report: asyncio.run_coroutine_threadsafe(
-                            emit("verification/update", report), loop
+                    return cast(
+                        list[ChatMessage],
+                        verified_runner(
+                            runtime=runtime,
+                            task_kind=params.get("task_kind"),
+                            acceptance=params.get("acceptance"),
+                            task_requirements=params.get("task_requirements"),
+                            runner=runner,
+                            input_queue=session.input_queue,
+                            cancellation_event=session._cancellation_event,
+                            on_verification=lambda r: asyncio.run_coroutine_threadsafe(
+                                emit("verification/update", r), loop
+                            ),
+                            model=session.model,
+                            tools=session.tools,
+                            messages=list(session.messages),
+                            cwd=session.cwd,
+                            permissions=perms,
+                            context_manager=session.context_manager,
+                            cost_tracker=session.cost_tracker,
+                            hook_engine=session.hook_engine,
+                            memory=session.memory_manager,
+                            **callbacks,
                         ),
-                        model=session.model,
-                        tools=session.tools,
-                        messages=list(session.messages),
-                        cwd=session.cwd,
-                        permissions=permissions,
-                        context_manager=session.context_manager,
-                        cost_tracker=session.cost_tracker,
-                        hook_engine=session.hook_engine,
-                        memory=session.memory_manager,
-                        **callbacks,
                     )
-                    return cast(list[ChatMessage], result)
             finally:
                 thinking.finish("cancelled" if session._cancellation_event.is_set() else "interrupted")
                 session._worker_active.clear()
@@ -441,23 +385,19 @@ async def run_turn(
             session._worker_active.clear()
             executor.shutdown(wait=False)
             raise
-        turn_future = asyncio.wrap_future(future)
-        session._current_turn_task = turn_future
-
+        session._current_turn_task = asyncio.wrap_future(future)
         try:
-            new_messages = await turn_future
-            session.messages = new_messages
-            session_runtime = session.runtime
-            if runtime is not session_runtime and session_runtime is not None and runtime is not None:
+            session.messages = await session._current_turn_task
+            if runtime is not session.runtime and session.runtime is not None and runtime is not None:
                 for key in ("_lastExecution", "_lastVerification"):
                     if key in runtime:
-                        session_runtime[key] = runtime[key]
+                        session.runtime[key] = runtime[key]
                     else:
-                        session_runtime.pop(key, None)
+                        session.runtime.pop(key, None)
         except asyncio.CancelledError:
             await emit("turn/end", {"status": "cancelled"})
             return {"status": "cancelled", "messages": len(session.messages)}
         finally:
-            permissions.end_turn()
+            perms.end_turn()
             executor.shutdown(wait=False)
         return await _finalize_turn(server, session, emit)

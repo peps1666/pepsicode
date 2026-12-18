@@ -12,12 +12,8 @@ from typing import Any
 
 
 class ExecutionJournal:
-    """Append-before-dispatch events; an unfinished operation has an unknown outcome."""
-
     def __init__(self, path: Path):
-        self.path = path
-        self._lock = threading.RLock()
-        self._dir_ready = False
+        self.path, self._lock, self._dir_ready = path, threading.RLock(), False
 
     @staticmethod
     def _requires_fsync(event: str, data: dict[str, Any]) -> bool:
@@ -25,13 +21,10 @@ class ExecutionJournal:
             return bool(data.get("mutating", True))
         if event in {"recovery/pending", "tool/reconciled"} or event.endswith(("/prepared", "/committed")):
             return True
-        if event == "tool/settled":
-            return data.get("state") == "unknown" or data.get("effect_state") == "unknown"
-        return False
+        return event == "tool/settled" and (data.get("state") == "unknown" or data.get("effect_state") == "unknown")
 
     def append(self, event: str, **data: Any) -> None:
-        record = {"event": event, "time": time.time(), **data}
-        payload = json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n"
+        payload = json.dumps({"event": event, "time": time.time(), **data}, ensure_ascii=False, allow_nan=False) + "\n"
         sync = self._requires_fsync(event, data)
         with self._lock:
             if not self._dir_ready:
@@ -49,46 +42,42 @@ class ExecutionJournal:
         with Path(path).open(encoding="utf-8") as stream:
             for line in stream:
                 try:
-                    record = json.loads(line)
+                    records.append(json.loads(line))
                 except json.JSONDecodeError:
-                    # Only an unterminated final record can be a torn tail.
                     if line.endswith("\n") or stream.read():
                         raise ValueError("Execution journal contains a corrupt committed record") from None
                     break
-                records.append(record)
         return records
 
     @classmethod
     def interrupted_calls(cls, path: Path) -> list[dict]:
-        pending = {}
-        finished_background = set()
-        for record in cls.read(path):
-            if record["event"] == "recovery/pending":
-                pending.update({call["call_id"]: call for call in record["calls"]})
-            elif record["event"] == "tool/started":
-                pending[record["call_id"]] = record
-            elif record["event"] == "tool/reconciled":
-                pending.pop(record["call_id"], None)
-            elif record["event"] == "background/settled" and record.get("state") == "completed":
-                finished_background.add(record["call_id"])
-                pending.pop(record["call_id"], None)
-            elif record["event"] == "tool/settled":
-                if record.get("state") == "running" and record["call_id"] in finished_background:
-                    pending.pop(record["call_id"], None)
-                if record.get("state") not in {"unknown", "running"} and record.get("effect_state") != "unknown":
-                    pending.pop(record["call_id"], None)
+        pending, finished_bg = {}, set()
+        for r in cls.read(path):
+            ev = r["event"]
+            if ev == "recovery/pending":
+                pending.update({c["call_id"]: c for c in r["calls"]})
+            elif ev == "tool/started":
+                pending[r["call_id"]] = r
+            elif ev == "tool/reconciled":
+                pending.pop(r["call_id"], None)
+            elif ev == "background/settled" and r.get("state") == "completed":
+                finished_bg.add(r["call_id"])
+                pending.pop(r["call_id"], None)
+            elif ev == "tool/settled":
+                if (r.get("state") == "running" and r["call_id"] in finished_bg) or (
+                    r.get("state") not in {"unknown", "running"} and r.get("effect_state") != "unknown"
+                ):
+                    pending.pop(r["call_id"], None)
         return [
-            {**record, "state": "unknown", "retry": "inspect external state before retrying mutations"}
-            for record in pending.values()
+            {**r, "state": "unknown", "retry": "inspect external state before retrying mutations"}
+            for r in pending.values()
         ]
 
 
 def execution_journal_dir(cwd: str) -> Path:
-    """Keep per-workspace journals outside the user's project tree."""
     from pepsicode import config
 
-    workspace = os.path.normcase(str(Path(cwd).resolve()))
-    digest = hashlib.sha256(workspace.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(os.path.normcase(str(Path(cwd).resolve())).encode("utf-8")).hexdigest()
     return (config.PEPSI_CODE_DIR / "executions" / digest).resolve()
 
 
@@ -102,7 +91,6 @@ def recover_execution_calls(cwd, previous):
     try:
         return ExecutionJournal.interrupted_calls(path)
     except (OSError, ValueError, KeyError, TypeError) as error:
-        # A missing/corrupt audit trail cannot prove that effects did not run.
         return [
             {
                 "call_id": previous.get("task_id", "unreadable-journal"),

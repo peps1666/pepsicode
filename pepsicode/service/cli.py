@@ -1,22 +1,4 @@
-"""CLI for the resident service (M3 §19.1).
-
-Commands:
-
-- ``start``   — spawn a detached service process for the workspace (refuses
-                while the manual-stop marker exists unless ``--clear-stop``).
-- ``stop``    — explicit stop via authenticated RPC; persists the manual-stop
-                marker so a watchdog cannot restart the service.
-- ``status``  — read the persisted service identity and pid liveness.
-- ``health``  — read the latest component-health snapshot.
-- ``attach``  — attach a terminal console to a resident session (M3 §19.1);
-                exiting the console detaches and leaves running turns alone.
-- ``foreground`` — run the service in this process (the entry point a real
-                service manager such as NSSM or systemd calls directly).
-
-The service binds to loopback only and requires a token; ``start`` writes the
-token to ``.pepsi-code/service/token`` (best-effort 0600) so configured
-clients can read it without it crossing a terminal scrollback.
-"""
+"""CLI for the resident service."""
 
 from __future__ import annotations
 
@@ -33,9 +15,7 @@ from pepsicode.logging_config import get_logger, setup_logging
 from pepsicode.service import state as service_state
 
 logger = get_logger("service")
-
-_START_TIMEOUT = 20.0
-_STOP_TIMEOUT = 15.0
+_START_TIMEOUT, _STOP_TIMEOUT = 20.0, 15.0
 
 
 def _token_path(workspace: str | Path) -> Path:
@@ -53,11 +33,15 @@ def _write_token_file(workspace: str | Path, token: str) -> None:
         logger.warning("Could not persist the service token file: %s", error)
 
 
-def _read_token(workspace: str | Path) -> str | None:
+def _read_text_token(path: Path) -> str | None:
     try:
-        return _token_path(workspace).read_text(encoding="utf-8").strip() or None
+        return path.read_text(encoding="utf-8").strip() or None
     except OSError:
         return None
+
+
+def _read_token(workspace: str | Path) -> str | None:
+    return _read_text_token(_token_path(workspace))
 
 
 def _load_settings(workspace: Path) -> dict:
@@ -70,27 +54,12 @@ def _load_settings(workspace: Path) -> dict:
 
 
 def _service_foreground_command(workspace: Path, port: int) -> list[str]:
-    if getattr(sys, "frozen", False):
-        return [
-            sys.executable,
-            "service",
-            "foreground",
-            "--workspace",
-            str(workspace),
-            "--port",
-            str(port),
-        ]
-    return [
-        sys.executable,
-        "-I",
-        "-m",
-        "pepsicode.service",
-        "foreground",
-        "--workspace",
-        str(workspace),
-        "--port",
-        str(port),
-    ]
+    prefix = (
+        [sys.executable, "service"]
+        if getattr(sys, "frozen", False)
+        else [sys.executable, "-I", "-m", "pepsicode.service"]
+    )
+    return [*prefix, "foreground", "--workspace", str(workspace), "--port", str(port)]
 
 
 def cmd_start(args: argparse.Namespace) -> int:
@@ -101,29 +70,26 @@ def cmd_start(args: argparse.Namespace) -> int:
     except service_state.ServiceStateError as error:
         print(error)
         return 1
-    running = service_state.running_service(workspace)
-    if running:
+    if running := service_state.running_service(workspace):
         print(f"Service already running (pid {running['pid']}, generation {running.get('generation', '')[:8]}).")
         return 1
     port = args.port if args.port is not None else int((settings.get("service") or {}).get("port", 0))
     token = secrets.token_urlsafe(32)
     log_path = service_state.service_dir(workspace) / "service.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "PEPSI_CODE_SERVER_TOKEN": token}
-    command = _service_foreground_command(workspace, port)
-    kwargs: dict = {}
-    if os.name == "nt":
-        kwargs["creationflags"] = (
-            subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
-            | subprocess.DETACHED_PROCESS  # type: ignore[attr-defined]
-            | subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
-        )
-    else:
-        kwargs["start_new_session"] = True
+    kwargs: dict = (
+        {
+            "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP
+            | subprocess.DETACHED_PROCESS
+            | subprocess.CREATE_NO_WINDOW
+        }  # type: ignore[attr-defined]
+        if os.name == "nt"
+        else {"start_new_session": True}
+    )
     with open(log_path, "ab") as log_stream:
         process = subprocess.Popen(
-            command,
-            env=env,
+            _service_foreground_command(workspace, port),
+            env={**os.environ, "PEPSI_CODE_SERVER_TOKEN": token},
             stdout=log_stream,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -151,32 +117,27 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 def cmd_stop(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).resolve()
-    state = service_state.running_service(workspace)
-    if state is None:
+    if (state := service_state.running_service(workspace)) is None:
         print("Service is not running.")
         return 0
-    token = _read_token(workspace)
-    if token is None:
+    if (token := _read_token(workspace)) is None:
         print("Service token file is missing; cannot issue an authenticated shutdown.")
         return 1
     if not _rpc_shutdown(int(state["port"]), token):
         print("Shutdown request failed; the service may already be stopping.")
         return 1
     deadline = time.monotonic() + _STOP_TIMEOUT
-    while time.monotonic() < deadline:
-        if service_state.running_service(workspace) is None:
-            break
+    while time.monotonic() < deadline and service_state.running_service(workspace) is not None:
         time.sleep(0.2)
-    marker = service_state.read_manual_stop(workspace)
-    if marker:
-        print("Service stopped; the manual-stop marker will block automatic restarts.")
-    else:
-        print("Service stopped.")
+    print(
+        "Service stopped; the manual-stop marker will block automatic restarts."
+        if service_state.read_manual_stop(workspace)
+        else "Service stopped."
+    )
     return 0
 
 
 def _rpc_shutdown(port: int, token: str) -> bool:
-    """Send an authenticated ``service/shutdown`` request; returns success."""
     try:
         from websockets.sync.client import connect
     except ImportError:
@@ -185,8 +146,7 @@ def _rpc_shutdown(port: int, token: str) -> bool:
     try:
         with connect(f"ws://127.0.0.1:{port}", open_timeout=5, close_timeout=5) as ws:
             ws.send(json.dumps({"kind": "request", "id": 1, "method": "connection/auth", "params": {"token": token}}))
-            auth = json.loads(ws.recv(timeout=5))
-            if not auth.get("result", {}).get("authenticated"):
+            if not json.loads(ws.recv(timeout=5)).get("result", {}).get("authenticated"):
                 print("Authentication failed")
                 return False
             ws.send(json.dumps({"kind": "request", "id": 2, "method": "service/shutdown", "params": {}}))
@@ -199,22 +159,24 @@ def _rpc_shutdown(port: int, token: str) -> bool:
 
 def cmd_status(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).resolve()
-    state = service_state.read_state(workspace)
     running = service_state.running_service(workspace)
-    marker = service_state.read_manual_stop(workspace)
-    payload = {
-        "running": running is not None,
-        "state": state,
-        "manual_stop": marker,
-        "health": service_state.read_health(workspace),
-    }
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                "running": running is not None,
+                "state": service_state.read_state(workspace),
+                "manual_stop": service_state.read_manual_stop(workspace),
+                "health": service_state.read_health(workspace),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0 if running is not None else 1
 
 
 def cmd_health(args: argparse.Namespace) -> int:
-    workspace = Path(args.workspace).resolve()
-    health = service_state.read_health(workspace)
+    health = service_state.read_health(Path(args.workspace).resolve())
     if health is None:
         print("No health snapshot available; is the service running?")
         return 1
@@ -223,7 +185,6 @@ def cmd_health(args: argparse.Namespace) -> int:
 
 
 def cmd_foreground(args: argparse.Namespace) -> int:
-    """Run the service in this process — the service-manager entry point."""
     from contextlib import ExitStack
 
     from pepsicode.orchestration.runtime import own_workspace
@@ -239,15 +200,15 @@ def cmd_foreground(args: argparse.Namespace) -> int:
             print(error)
             return 1
         return _run_foreground(args, workspace)
-    return 1
 
 
 def _run_foreground(args: argparse.Namespace, workspace: Path) -> int:
+    import asyncio
+
     from pepsicode.server.app import PepsiCodeServer
     from pepsicode.service.host import ServiceHost
 
-    token = os.environ.get("PEPSI_CODE_SERVER_TOKEN")
-    if not token:
+    if not (token := os.environ.get("PEPSI_CODE_SERVER_TOKEN")):
         raise SystemExit("Set PEPSI_CODE_SERVER_TOKEN before running the service in the foreground")
     setup_logging(level=args.log_level)
     settings = _load_settings(workspace)
@@ -257,11 +218,7 @@ def _run_foreground(args: argparse.Namespace, workspace: Path) -> int:
     host = ServiceHost(str(workspace), runtime, token=token, port=port, generation=generation)
     server = PepsiCodeServer(port=port, host="127.0.0.1", token=token, service_host=host)
 
-    import asyncio
-
     async def announce() -> None:
-        # Persist the identity (pid/generation/bound port) once the listener
-        # is up so `start` can report readiness and clients can connect.
         while server._bound_port is None:
             await asyncio.sleep(0.05)
         service_state.write_running_state(
@@ -269,13 +226,13 @@ def _run_foreground(args: argparse.Namespace, workspace: Path) -> int:
         )
 
     async def run() -> None:
-        import websockets  # noqa: F401 — fail fast when the dependency is missing
+        import websockets  # noqa: F401
 
-        announce_task = asyncio.create_task(announce())
+        task = asyncio.create_task(announce())
         try:
             await server.start()
         finally:
-            announce_task.cancel()
+            task.cancel()
 
     try:
         asyncio.run(run())
@@ -288,32 +245,20 @@ def _run_foreground(args: argparse.Namespace, workspace: Path) -> int:
 
 
 def _resolve_attach_token(workspace: Path, token_file: str | None) -> str | None:
-    if token_file:
-        try:
-            return Path(token_file).read_text(encoding="utf-8").strip() or None
-        except OSError:
-            return None
-    env_token_file = os.environ.get("PEPSICODE_SERVICE_TOKEN_FILE")
-    if env_token_file:
-        try:
-            return Path(env_token_file).read_text(encoding="utf-8").strip() or None
-        except OSError:
-            return None
+    if path := (token_file or os.environ.get("PEPSICODE_SERVICE_TOKEN_FILE")):
+        return _read_text_token(Path(path))
     return _read_token(workspace)
 
 
 def cmd_attach(args: argparse.Namespace) -> int:
-    """Attach a terminal console to the resident service (M3 §19.1)."""
     workspace = Path(args.workspace).resolve()
-    running = service_state.running_service(workspace)
     url = args.url or os.environ.get("PEPSICODE_SERVICE_URL")
     if not url:
-        if running is None:
+        if (running := service_state.running_service(workspace)) is None:
             print("Service is not running; start it first: python -m pepsicode.service start")
             return 1
         url = f"ws://127.0.0.1:{int(running['port'])}"
-    token = _resolve_attach_token(workspace, args.token_file)
-    if token is None:
+    if (token := _resolve_attach_token(workspace, args.token_file)) is None:
         print("Service token unavailable; pass --token-file or set PEPSICODE_SERVICE_TOKEN_FILE")
         return 1
     from pepsicode.tui.service_console import run_service_console
@@ -321,46 +266,33 @@ def cmd_attach(args: argparse.Namespace) -> int:
     return run_service_console(url=url, token=token, session_id=args.session, list_only=args.list)
 
 
-def _add_workspace(sub: argparse.ArgumentParser) -> None:
-    sub.add_argument("--workspace", default=str(Path.cwd()), help="Workspace the service owns")
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="pepsicode resident service (M3)")
     sub = parser.add_subparsers(dest="command", required=True)
-
-    start = sub.add_parser("start", help="Start the service as a detached process")
-    _add_workspace(start)
-    start.add_argument("--port", type=int, default=None)
-    start.add_argument("--clear-stop", action="store_true", help="Authorize starting over a manual stop")
-    start.set_defaults(func=cmd_start)
-
-    stop = sub.add_parser("stop", help="Stop the service explicitly (blocks watchdog restarts)")
-    _add_workspace(stop)
-    stop.set_defaults(func=cmd_stop)
-
-    status = sub.add_parser("status", help="Show the persisted service identity and pid state")
-    _add_workspace(status)
-    status.set_defaults(func=cmd_status)
-
-    health = sub.add_parser("health", help="Show the latest component-health snapshot")
-    _add_workspace(health)
-    health.set_defaults(func=cmd_health)
-
-    attach = sub.add_parser("attach", help="Attach a terminal console to a resident session")
-    _add_workspace(attach)
-    attach.add_argument("--session", default=None, metavar="SESSION_ID|latest", help="Session to attach (default: ask)")
-    attach.add_argument("--list", action="store_true", help="List resident sessions and exit")
-    attach.add_argument("--url", default=None, help="Override the service URL (ws://host:port)")
-    attach.add_argument("--token-file", default=None, help="Override the service token file path")
-    attach.set_defaults(func=cmd_attach)
-
-    fg = sub.add_parser("foreground", help="Run the service in this process (for service managers)")
-    _add_workspace(fg)
-    fg.add_argument("--port", type=int, default=None)
-    fg.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
-    fg.set_defaults(func=cmd_foreground)
-
+    specs = (
+        ("start", "Start the service as a detached process", cmd_start),
+        ("stop", "Stop the service explicitly (blocks watchdog restarts)", cmd_stop),
+        ("status", "Show the persisted service identity and pid state", cmd_status),
+        ("health", "Show the latest component-health snapshot", cmd_health),
+        ("attach", "Attach a terminal console to a resident session", cmd_attach),
+        ("foreground", "Run the service in this process (for service managers)", cmd_foreground),
+    )
+    parsers = {}
+    for name, help_text, fn in specs:
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("--workspace", default=str(Path.cwd()), help="Workspace the service owns")
+        p.set_defaults(func=fn)
+        parsers[name] = p
+    parsers["start"].add_argument("--port", type=int, default=None)
+    parsers["start"].add_argument("--clear-stop", action="store_true", help="Authorize starting over a manual stop")
+    parsers["attach"].add_argument(
+        "--session", default=None, metavar="SESSION_ID|latest", help="Session to attach (default: ask)"
+    )
+    parsers["attach"].add_argument("--list", action="store_true", help="List resident sessions and exit")
+    parsers["attach"].add_argument("--url", default=None, help="Override the service URL (ws://host:port)")
+    parsers["attach"].add_argument("--token-file", default=None, help="Override the service token file path")
+    parsers["foreground"].add_argument("--port", type=int, default=None)
+    parsers["foreground"].add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     args = parser.parse_args(argv)
     return int(args.func(args) or 0)
 

@@ -23,16 +23,12 @@ def _resolve_git_head_file(cwd_path: Path) -> Path | None:
         except (OSError, IndexError):
             return None
         if first_line.startswith("gitdir:"):
-            raw = first_line[len("gitdir:") :].strip()
-            git_dir = Path(raw)
-            if not git_dir.is_absolute():
-                git_dir = (cwd_path / git_dir).resolve()
-            return git_dir / "HEAD"
+            git_dir = Path(first_line[7:].strip())
+            return (git_dir if git_dir.is_absolute() else (cwd_path / git_dir).resolve()) / "HEAD"
     return None
 
 
 def _git_branch(cwd_path: Path) -> str | None:
-    """Return the current git branch by reading .git/HEAD directly (no subprocess)."""
     head_file = _resolve_git_head_file(cwd_path)
     if head_file is None:
         return None
@@ -43,9 +39,7 @@ def _git_branch(cwd_path: Path) -> str | None:
     if not head:
         return None
     if head.startswith("ref:"):
-        ref = head[len("ref:") :].strip()
-        prefix = "refs/heads/"
-        return ref[len(prefix) :] if ref.startswith(prefix) else ref
+        return head[4:].strip().removeprefix("refs/heads/")
     return "HEAD"
 
 
@@ -55,23 +49,18 @@ def _top_level_entries_preview(cwd_path: Path) -> str:
         mtime_ns = cwd_path.stat().st_mtime_ns
     except OSError:
         return ""
-    cached = _TOP_ENTRIES_CACHE.get(key)
-    if cached is not None and cached[0] == mtime_ns:
+    if (cached := _TOP_ENTRIES_CACHE.get(key)) is not None and cached[0] == mtime_ns:
         return cached[1]
     try:
         with os.scandir(cwd_path) as it:
             entries = sorted(
-                entry.name + ("/" if entry.is_dir(follow_symlinks=True) else "")
-                for entry in it
-                if not entry.name.startswith(".")
+                e.name + ("/" if e.is_dir(follow_symlinks=True) else "") for e in it if not e.name.startswith(".")
             )
     except OSError:
         return ""
-    preview = ""
-    if entries:
-        preview = ", ".join(entries[:20])
-        if len(entries) > 20:
-            preview += f", … (+{len(entries) - 20} more)"
+    preview = (
+        (", ".join(entries[:20]) + (f", … (+{len(entries) - 20} more)" if len(entries) > 20 else "")) if entries else ""
+    )
     if len(_TOP_ENTRIES_CACHE) >= 64:
         _TOP_ENTRIES_CACHE.clear()
     _TOP_ENTRIES_CACHE[key] = (mtime_ns, preview)
@@ -79,32 +68,20 @@ def _top_level_entries_preview(cwd_path: Path) -> str:
 
 
 def _environment_info(cwd_path: Path) -> str:
-    """Assemble a dynamic environment section (OS, Python, git, top entries).
-
-    Mirrors Claude Code's dynamically assembled prompt so the agent adapts to
-    the project it is actually running in.
-    """
     lines = [
         "## Environment",
         f"- OS: {platform.system()} {platform.release()}",
         f"- Python: {sys.version.split()[0]}",
         f"- CWD: {cwd_path}",
     ]
-    branch = _git_branch(cwd_path)
-    if branch:
+    if branch := _git_branch(cwd_path):
         lines.append(f"- Git branch: {branch}")
-    preview = _top_level_entries_preview(cwd_path)
-    if preview:
+    if preview := _top_level_entries_preview(cwd_path):
         lines.append(f"- Top-level entries: {preview}")
     return "\n".join(lines)
 
 
 def _engineering_governance_rules() -> str:
-    r"""Return engineering governance rules as system prompt section.
-
-    These rules are mandatory and apply to all code generation activities.
-    Based on: D:\Desktop\engineering-governance
-    """
     return """## Engineering Governance Rules (MANDATORY)
 
 These rules apply to ALL code you write. No exceptions.
@@ -182,36 +159,17 @@ def build_system_prompt(
     *,
     dynamic_sections: list[str] | None = None,
 ) -> str:
-    cwd_path = Path(cwd)
-    permission_summary = permission_summary or []
-    extras = extras or {}
-
-    def add_dynamic(text: str) -> None:
-        (parts if dynamic_sections is None else dynamic_sections).append(text)
-
+    permission_summary, extras = permission_summary or [], extras or {}
     parts = [load_harness_instructions()]
-    add_dynamic(f"Current cwd: {cwd}")
-
-    # Dynamic environment section (always included, cheap, project-aware).
-    add_dynamic(_environment_info(cwd_path))
-
-    # Engineering governance rules — OPT-IN only.  Enabled when the project or
-    # global config sets "governance": true, or PEPSI_CODE_GOVERNANCE=1.  These
-    # rules are project-specific and otherwise inappropriate / token-costly.
-    governance_enabled = bool(extras.get("governance")) or os.environ.get("PEPSI_CODE_GOVERNANCE") in {
-        "1",
-        "true",
-        "True",
-    }
-    if governance_enabled:
+    target = parts if dynamic_sections is None else dynamic_sections
+    target.extend([f"Current cwd: {cwd}", _environment_info(Path(cwd))])
+    if bool(extras.get("governance")) or os.environ.get("PEPSI_CODE_GOVERNANCE") in {"1", "true", "True"}:
         parts.append(_engineering_governance_rules())
-
     if permission_summary:
-        add_dynamic("Permission context:\n" + "\n".join(permission_summary))
-
+        target.append("Permission context:\n" + "\n".join(permission_summary))
     if extras.get("planMode"):
         plan_path = str(extras.get("planFilePath") or "(not initialized)")
-        add_dynamic(
+        target.append(
             f"""PLAN MODE IS ACTIVE. This overrides all general instructions to modify or execute.
 You must only investigate and produce an implementation plan. Do not modify the workspace, run commands, change configuration, create commits, or call side-effecting tools.
 
@@ -230,80 +188,60 @@ Workflow:
 Never treat ordinary edit approval as permission to bypass Plan mode."""
         )
     else:
-        add_dynamic(
+        target.append(
             """PLAN MODE IS INACTIVE. Earlier plan-mode reminders no longer apply.
 BUILD MODE IS ACTIVE. For requests to implement, fix, or create, investigate as needed and carry the work through implementation and appropriate verification within the current authorization.
 For complex feature, refactor, or bugfix tasks (or when executing an approved plan with a TDD section), follow TDD (Red -> Green -> Refactor): write or update automated tests first and confirm the expected failure when feasible before writing the minimal implementation to pass them, then run relevant verification. Keep simple edits, docs-only updates, and read-only questions lightweight.
 Preserve existing changes, follow project conventions, and ask when a consequential decision or additional authorization is needed. Report actual results and any remaining limitations. For read-only questions, answer without making changes."""
         )
-
-    skills = extras.get("skills", [])
-    if skills:
-        add_dynamic(
+    if skills := extras.get("skills", []):
+        target.append(
             "Available skills:\n"
-            + "\n".join(f"- {skill['name']}: {skill['description']}" for skill in skills)
-            + "\n\n"
-            + "When a task matches one of the descriptions above, call load_skill with that skill name "
-            + "first, then follow the instructions it returns. Only these skills exist; do not invent others."
+            + "\n".join(f"- {s['name']}: {s['description']}" for s in skills)
+            + "\n\nWhen a task matches one of the descriptions above, call load_skill with that skill name "
+            "first, then follow the instructions it returns. Only these skills exist; do not invent others."
         )
     else:
-        add_dynamic(
-            "Available skills:\n"
-            + "- none discovered\n"
-            + "Skills are directories containing a SKILL.md, discovered under .pepsi-code/skills/ or ~/.pepsi-code/skills/."
+        target.append(
+            "Available skills:\n- none discovered\n"
+            "Skills are directories containing a SKILL.md, discovered under .pepsi-code/skills/ or ~/.pepsi-code/skills/."
         )
-
-    mcp_servers = extras.get("mcpServers", [])
-    if mcp_servers:
-        add_dynamic(
+    if mcp_servers := extras.get("mcpServers", []):
+        target.append(
             "Configured MCP servers:\n"
             + "\n".join(
-                "- "
-                + server["name"]
-                + f": {server['status']}, tools={server['toolCount']}"
-                + (f", resources={server['resourceCount']}" if server.get("resourceCount") is not None else "")
-                + (f", prompts={server['promptCount']}" if server.get("promptCount") is not None else "")
-                + (f", protocol={server['protocol']}" if server.get("protocol") else "")
-                + (f" ({server['error']})" if server.get("error") else "")
-                for server in mcp_servers
+                f"- {s['name']}: {s['status']}, tools={s['toolCount']}"
+                + (f", resources={s['resourceCount']}" if s.get("resourceCount") is not None else "")
+                + (f", prompts={s['promptCount']}" if s.get("promptCount") is not None else "")
+                + (f", protocol={s['protocol']}" if s.get("protocol") else "")
+                + (f" ({s['error']})" if s.get("error") else "")
+                for s in mcp_servers
             )
         )
-        if any(server.get("status") == "connected" for server in mcp_servers):
-            add_dynamic(
+        if any(s.get("status") == "connected" for s in mcp_servers):
+            target.append(
                 "Connected MCP tools are already exposed in the tool list with names prefixed like mcp__server__tool. Use list_mcp_resources/read_mcp_resource and list_mcp_prompts/get_mcp_prompt when a server exposes those capabilities."
             )
-        # Only advertise the thinking tools we can name exactly.  The
-        # registered name is mcp__<server>__<tool> and may have been
-        # truncated, so it is read back from the server summary rather than
-        # guessed here.
         thinking_tools = [
-            tool_name
-            for server in mcp_servers
-            if server.get("status") == "connected"
-            and any(marker in server.get("name", "").lower() for marker in ("sequential", "branch-thinking", "think"))
-            for tool_name in (server.get("toolNames") or [])
-            if "think" in tool_name.lower()
+            tn
+            for s in mcp_servers
+            if s.get("status") == "connected"
+            and any(m in s.get("name", "").lower() for m in ("sequential", "branch-thinking", "think"))
+            for tn in (s.get("toolNames") or [])
+            if "think" in tn.lower()
         ]
         if thinking_tools:
-            add_dynamic(
+            target.append(
                 "A structured-thinking MCP server is connected. Use "
-                + " or ".join(f"'{name}'" for name in thinking_tools)
+                + " or ".join(f"'{n}'" for n in thinking_tools)
                 + " to work through problems that benefit from explicit step-by-step reasoning: "
                 "breaking down complex implementations, multi-step debugging, architectural trade-offs, "
                 "and migration or refactoring planning."
             )
-
-    # Managed sessions refresh instructions as a recorded projection before each
-    # model request. Standalone callers receive them in the returned prompt.
-    if dynamic_sections is None:
-        instructions = load_agent_instructions(cwd)
-        if instructions:
-            parts.append(instructions)
-
-    memory_context = extras.get("memory_context")
-    if memory_context:
-        add_dynamic(f"Project Memory & Context:\n{memory_context}")
-
+    if dynamic_sections is None and (instructions := load_agent_instructions(cwd)):
+        parts.append(instructions)
+    if memory_context := extras.get("memory_context"):
+        target.append(f"Project Memory & Context:\n{memory_context}")
     return "\n\n".join(parts)
 
 
@@ -319,12 +257,6 @@ def build_session_prompt(
     plan_file_path: str | None = None,
     dynamic_sections: list[str] | None = None,
 ) -> str:
-    """Build the system prompt used by every session entry point.
-
-    Memory is read from the session's ``MemoryManager`` on each call, so a
-    ``save_memory`` from the previous turn is visible on the next one. CLI,
-    TUI, and the desktop server all go through this function.
-    """
     extras: dict[str, Any] = {
         "skills": skills or [],
         "mcpServers": mcp_servers or [],

@@ -11,40 +11,16 @@ from pathlib import Path
 from pepsicode.python_runtime import project_python
 from pepsicode.tools.run_command import COMMAND_TIMEOUT
 
-DEFAULT_EXCLUDES = {
-    ".git",
-    ".hg",
-    ".svn",
-    "node_modules",
-    ".venv",
-    "venv",
-    "env",
-    "dist",
-    "build",
-    "__pycache__",
-    ".tox",
-    ".pepsi-code",
-    ".evals",
-    ".eval-work",
-}
+
+def _words(s: str) -> set[str]:
+    return set(s.split())
+
+
+DEFAULT_EXCLUDES = _words(
+    ".git .hg .svn node_modules .venv venv env dist build __pycache__ .tox .pepsi-code .evals .eval-work"
+)
 NON_CODE_EXTENSIONS = frozenset(
-    {
-        ".md",
-        ".markdown",
-        ".txt",
-        ".rst",
-        ".adoc",
-        ".csv",
-        ".svg",
-        ".png",
-        ".jpg",
-        ".jpeg",
-        ".gif",
-        ".webp",
-        ".ico",
-        ".pdf",
-        ".docx",
-    }
+    _words(".md .markdown .txt .rst .adoc .csv .svg .png .jpg .jpeg .gif .webp .ico .pdf .docx")
 )
 PYTHON_EXTENSIONS = frozenset({".py", ".pyi", ".toml", ".ini", ".cfg"})
 PACKAGE_LOCKS = {
@@ -84,31 +60,25 @@ def _configured_checks(root: Path, configured) -> list[Check]:
             or not argv
             or not isinstance(argv[0], str)
             or not argv[0]
-            or not all(isinstance(arg, str) and "\0" not in arg for arg in argv)
+            or not all(isinstance(a, str) and "\0" not in a for a in argv)
         ):
             raise ValueError("Verification command must be a non-empty argv array, not a shell string")
-        relative = item.get("cwd", ".")
-        if not isinstance(relative, str):
+        if not isinstance(rel := item.get("cwd", "."), str):
             raise ValueError("Verification cwd must be a string")
-        path = (root / relative).resolve()
+        path = (root / rel).resolve()
         path.relative_to(root)
         if not path.is_dir():
-            raise ValueError(f"Verification directory does not exist: {relative}")
-        environment = item.get("env", {})
-        if not isinstance(environment, dict) or not all(
-            isinstance(k, str) and isinstance(v, str) and "\0" not in k + v and "=" not in k
-            for k, v in environment.items()
+            raise ValueError(f"Verification directory does not exist: {rel}")
+        env = item.get("env", {})
+        if not isinstance(env, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and "\0" not in k + v and "=" not in k for k, v in env.items()
         ):
             raise ValueError("Verification env must map environment names to strings")
         timeout = command_timeout(item["timeout"], "command timeout") if "timeout" in item else None
         codes = item.get("noTestsExitCodes", [])
-        if not isinstance(codes, list) or not all(
-            isinstance(code, int) and not isinstance(code, bool) for code in codes
-        ):
+        if not isinstance(codes, list) or not all(isinstance(c, int) and not isinstance(c, bool) for c in codes):
             raise ValueError("noTestsExitCodes must be an array of integers")
-        checks.append(
-            Check(str(item.get("name", " ".join(argv))), argv, str(path), dict(environment), timeout, tuple(codes))
-        )
+        checks.append(Check(str(item.get("name", " ".join(argv))), argv, str(path), dict(env), timeout, tuple(codes)))
     return checks
 
 
@@ -128,72 +98,68 @@ def _package_manager(package: Path, root: Path, manifests: dict, override) -> st
         if override not in PACKAGE_LOCKS:
             raise ValueError("verificationDiscovery.packageManager must be npm, pnpm, yarn or bun")
         return str(override)
-    current = package
+    cur = package
     while True:
-        declaration = manifests.get(current, {}).get("packageManager")
-        if declaration is not None:
-            if not isinstance(declaration, str) or declaration.split("@", 1)[0] not in PACKAGE_LOCKS:
-                raise ValueError(f"Unsupported packageManager in {current}; configure verificationCommands explicitly")
-            return declaration.split("@", 1)[0]
-        found = [
-            manager for manager, names in PACKAGE_LOCKS.items() if any((current / name).is_file() for name in names)
-        ]
+        if (decl := manifests.get(cur, {}).get("packageManager")) is not None:
+            if not isinstance(decl, str) or decl.split("@", 1)[0] not in PACKAGE_LOCKS:
+                raise ValueError(f"Unsupported packageManager in {cur}; configure verificationCommands explicitly")
+            return decl.split("@", 1)[0]
+        found = [m for m, names in PACKAGE_LOCKS.items() if any((cur / n).is_file() for n in names)]
         if len(found) > 1:
             raise ValueError(
-                f"Conflicting package manager lockfiles in {current}; set verificationDiscovery.packageManager"
+                f"Conflicting package manager lockfiles in {cur}; set verificationDiscovery.packageManager"
             )
         if found:
             return found[0]
-        if current == root:
+        if cur == root:
             return "npm"
-        current = current.parent
+        cur = cur.parent
 
 
 def discover_checks(cwd: str, configured=None, discovery=None) -> list[Check]:
     root = Path(cwd).resolve()
     if configured is not None:
         return _configured_checks(root, configured)
-    options = {} if discovery is None else discovery
-    if not isinstance(options, dict):
+    opts = {} if discovery is None else discovery
+    if not isinstance(opts, dict):
         raise ValueError("verificationDiscovery must be an object")
-    depth = options.get("maxDepth", 6)
-    limit = options.get("maxDirectories", 2000)
-    for name, value, minimum in (("maxDepth", depth, 0), ("maxDirectories", limit, 1)):
-        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-            raise ValueError(f"verificationDiscovery.{name} must be an integer >= {minimum}")
-    excludes = options.get("exclude", [])
-    scripts = options.get("scripts", ["typecheck", "lint", "test", "build"])
-    for name, values in (("exclude", excludes), ("scripts", scripts)):
-        if not isinstance(values, list) or not all(isinstance(value, str) and value for value in values):
+    depth, limit = opts.get("maxDepth", 6), opts.get("maxDirectories", 2000)
+    for name, val, lo in (("maxDepth", depth, 0), ("maxDirectories", limit, 1)):
+        if isinstance(val, bool) or not isinstance(val, int) or val < lo:
+            raise ValueError(f"verificationDiscovery.{name} must be an integer >= {lo}")
+    excludes, scripts = opts.get("exclude", []), opts.get("scripts", ["typecheck", "lint", "test", "build"])
+    for name, vals in (("exclude", excludes), ("scripts", scripts)):
+        if not isinstance(vals, list) or not all(isinstance(v, str) and v for v in vals):
             raise ValueError(f"verificationDiscovery.{name} must be an array of non-empty strings")
-    excluded = DEFAULT_EXCLUDES | set(excludes)
-    manifests = {}
-    python_projects = {root}
-    python_tests: list[Path] = []
-    pytest_projects = set()
-    for visited, (parent, directories, files) in enumerate(os.walk(root), start=1):
+    excluded, manifests, py_projects, py_tests, pytest_projects = (
+        DEFAULT_EXCLUDES | set(excludes),
+        {},
+        {root},
+        [],
+        set(),
+    )
+    for visited, (parent, dirs, files) in enumerate(os.walk(root), start=1):
         if visited > limit:
             raise ValueError(
                 "Verification discovery directory limit reached; narrow discovery or configure verificationCommands"
             )
         path = Path(parent)
-        relative = path.relative_to(root)
-        directories[:] = (
+        dirs[:] = (
             sorted(
-                name
-                for name in directories
-                if name not in excluded
-                and (path / name).relative_to(root).as_posix() not in excluded
-                and not (path / name).is_symlink()
+                n
+                for n in dirs
+                if n not in excluded
+                and (path / n).relative_to(root).as_posix() not in excluded
+                and not (path / n).is_symlink()
             )
-            if len(relative.parts) < depth
+            if len(path.relative_to(root).parts) < depth
             else []
         )
         names = set(files)
         if "package.json" in names:
             manifests[path] = _read_manifest(path / "package.json", root)
-        if names.intersection({"pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini"}):
-            python_projects.add(path)
+        if names & {"pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini"}:
+            py_projects.add(path)
         if "pytest.ini" in names:
             pytest_projects.add(path)
         if "pyproject.toml" in names:
@@ -205,47 +171,40 @@ def discover_checks(cwd: str, configured=None, discovery=None) -> list[Check]:
                 raise ValueError(f"Cannot read {manifest}: {error}") from error
             if "pytest" in data.get("tool", {}):
                 pytest_projects.add(path)
-        python_tests.extend(
-            path / name
-            for name in files
-            if name.endswith(".py")
-            and (name.startswith("test_") or name.endswith("_test.py"))
-            and not (path / name).is_symlink()
+        py_tests.extend(
+            path / n
+            for n in files
+            if n.endswith(".py") and (n.startswith("test_") or n.endswith("_test.py")) and not (path / n).is_symlink()
         )
-    for test in python_tests:
-        owners = [project for project in python_projects if test.is_relative_to(project)]
-        pytest_projects.add(max(owners, key=lambda project: len(project.parts)))
+    for test in py_tests:
+        pytest_projects.add(max((p for p in py_projects if test.is_relative_to(p)), key=lambda p: len(p.parts)))
     checks = [
         Check(
-            "Python tests" if package == root else f"{package.relative_to(root).as_posix()}: Python tests",
-            [project_python(str(package)), "-m", "pytest", "-q"],
-            str(package),
+            "Python tests" if pkg == root else f"{pkg.relative_to(root).as_posix()}: Python tests",
+            [project_python(str(pkg)), "-m", "pytest", "-q"],
+            str(pkg),
             no_tests_exit_codes=(5,),
         )
-        for package in sorted(pytest_projects)
+        for pkg in sorted(pytest_projects)
     ]
-    for package, data in sorted(manifests.items()):
-        commands = data.get("scripts", {})
-        if not isinstance(commands, dict):
-            raise ValueError(f"scripts must be an object in {package / 'package.json'}")
-        selected = list(
-            dict.fromkeys(
-                script for script in scripts if isinstance(commands.get(script), str) and commands[script].strip()
-            )
-        )
-        if not selected:
+    for pkg, data in sorted(manifests.items()):
+        cmds = data.get("scripts", {})
+        if not isinstance(cmds, dict):
+            raise ValueError(f"scripts must be an object in {pkg / 'package.json'}")
+        if not (
+            selected := list(dict.fromkeys(s for s in scripts if isinstance(cmds.get(s), str) and cmds[s].strip()))
+        ):
             continue
-        manager = _package_manager(package, root, manifests, options.get("packageManager"))
-        for script in selected:
-            label = package.name if package == root else package.relative_to(root).as_posix()
-            checks.append(Check(f"{label}: {script}", [manager, "run", script], str(package), {"CI": "1"}))
+        mgr = _package_manager(pkg, root, manifests, opts.get("packageManager"))
+        label = pkg.name if pkg == root else pkg.relative_to(root).as_posix()
+        checks.extend(Check(f"{label}: {s}", [mgr, "run", s], str(pkg), {"CI": "1"}) for s in selected)
     return checks
 
 
 def _normalize_changed_path(root: Path, raw: str) -> Path | None:
     try:
-        candidate = Path(raw)
-        resolved = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
+        cand = Path(raw)
+        resolved = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
         resolved.relative_to(root)
         return resolved
     except (OSError, ValueError):
@@ -253,62 +212,42 @@ def _normalize_changed_path(root: Path, raw: str) -> Path | None:
 
 
 def is_docs_only_changes(root: Path, changed_paths) -> bool:
-    """Return True when every recorded mutation targets documentation or static assets."""
     if not changed_paths:
         return False
-    resolved_any = False
     for raw in changed_paths:
-        if raw is None:
+        if (
+            raw is None
+            or (res := _normalize_changed_path(root, raw)) is None
+            or res.suffix.lower() not in NON_CODE_EXTENSIONS
+        ):
             return False
-        resolved = _normalize_changed_path(root, raw)
-        if resolved is None:
-            return False
-        resolved_any = True
-        if resolved.suffix.lower() not in NON_CODE_EXTENSIONS:
-            return False
-    return resolved_any
+    return True
 
 
 def filter_checks_for_paths(checks: list[Check], root: Path, changed_paths) -> list[Check]:
-    """Scope auto-discovered checks to packages/ecosystems touched by changed_paths."""
-    if not checks or not changed_paths or any(path is None for path in changed_paths):
+    if not checks or not changed_paths or any(p is None for p in changed_paths):
         return checks
-    resolved: list[Path] = []
-    for raw in changed_paths:
-        target = _normalize_changed_path(root, raw)
-        if target is None:
-            return checks
-        resolved.append(target)
-    if not resolved:
+    resolved = [_normalize_changed_path(root, raw) for raw in changed_paths]
+    if not resolved or any(p is None for p in resolved):
         return checks
-    if all(path.suffix.lower() in NON_CODE_EXTENSIONS for path in resolved):
+    paths = [p for p in resolved if p is not None]
+    if all(p.suffix.lower() in NON_CODE_EXTENSIONS for p in paths):
         return []
-
     root = root.resolve()
-    subpackage_cwds = sorted(
-        {Path(check.cwd).resolve() for check in checks if Path(check.cwd).resolve() != root},
+    subs = sorted(
+        {Path(c.cwd).resolve() for c in checks if Path(c.cwd).resolve() != root},
         key=lambda p: len(p.parts),
         reverse=True,
     )
-
     selected: list[Check] = []
-    for check in checks:
-        check_cwd = Path(check.cwd).resolve()
-        is_python = check.name == "Python tests" or check.name.endswith(": Python tests")
-        if check_cwd != root:
-            if any(path.is_relative_to(check_cwd) for path in resolved):
-                selected.append(check)
-            continue
-        if is_python:
-            # Root Python checks apply when Python/config files outside JS-only subpackages changed.
-            if any(
-                path.suffix.lower() in PYTHON_EXTENSIONS
-                and not any(path.is_relative_to(sub) and sub != check_cwd for sub in subpackage_cwds)
-                for path in resolved
-            ):
-                selected.append(check)
-            continue
-        # Root JS/other package check: applies when files outside nested subpackages changed.
-        if any(not any(path.is_relative_to(sub) for sub in subpackage_cwds) for path in resolved):
-            selected.append(check)
+    for c in checks:
+        c_cwd = Path(c.cwd).resolve()
+        if c_cwd != root:
+            if any(p.is_relative_to(c_cwd) for p in paths):
+                selected.append(c)
+        elif c.name == "Python tests" or c.name.endswith(": Python tests"):
+            if any(p.suffix.lower() in PYTHON_EXTENSIONS and not any(p.is_relative_to(s) for s in subs) for p in paths):
+                selected.append(c)
+        elif any(not any(p.is_relative_to(s) for s in subs) for p in paths):
+            selected.append(c)
     return selected or checks

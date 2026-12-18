@@ -1,15 +1,12 @@
-"""Content-free comparison of provider request components recorded in journals.
-
-The API does not expose its internal serialization or tokenization. These
-structural differences are diagnostics, not a prediction of cached tokens.
-"""
+"""Content-free comparison of provider request components recorded in journals."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 _PUBLIC_KEYS = frozenset(
     {
@@ -32,25 +29,21 @@ _PUBLIC_KEYS = frozenset(
 
 
 def first_difference(before: Any, after: Any, path: str = "") -> str | None:
-    """Return the first differing JSON path, including appended elements."""
     if type(before) is not type(after):
         return path or "$"
     if isinstance(before, dict):
-        for key in list(before) + [key for key in after if key not in before]:
-            # Tool arguments and arbitrary JSON keys may themselves contain secrets.
+        for key in list(before) + [k for k in after if k not in before]:
             label = key if key in _PUBLIC_KEYS else "key#" + hashlib.sha256(str(key).encode()).hexdigest()[:12]
             child = f"{path}.{label}" if path else label
             if key not in before or key not in after:
                 return str(child)
-            difference = first_difference(before[key], after[key], child)
-            if difference is not None:
-                return difference
+            if (diff := first_difference(before[key], after[key], child)) is not None:
+                return diff
         return None
     if isinstance(before, list):
-        for index, (left, right) in enumerate(zip(before, after)):
-            difference = first_difference(left, right, f"{path}[{index}]")
-            if difference is not None:
-                return difference
+        for idx, (left, right) in enumerate(zip(before, after)):
+            if (diff := first_difference(left, right, f"{path}[{idx}]")) is not None:
+                return diff
         return f"{path}[{min(len(before), len(after))}]" if len(before) != len(after) else None
     if before == after:
         return None
@@ -61,7 +54,7 @@ def first_difference(before: Any, after: Any, path: str = "") -> str | None:
 
 
 def compare_bodies(before: dict[str, Any], after: dict[str, Any]) -> dict[str, str | None]:
-    return {key: first_difference(before.get(key), after.get(key), key) for key in ("system", "tools", "messages")}
+    return {k: first_difference(before.get(k), after.get(k), k) for k in ("system", "tools", "messages")}
 
 
 def message_change(before: dict[str, Any], after: dict[str, Any]) -> str:
@@ -86,24 +79,18 @@ def message_change(before: dict[str, Any], after: dict[str, Any]) -> str:
 
 
 def load_journals(paths: Iterable[str | Path]) -> list[dict[str, Any]]:
-    files: list[Path] = []
-    for item in paths:
-        path = Path(item)
-        files.extend(sorted(path.glob("*.jsonl")) if path.is_dir() else [path])
+    files = [p for item in paths for p in (sorted(Path(item).glob("*.jsonl")) if Path(item).is_dir() else [Path(item)])]
     records = []
     for path in dict.fromkeys(p.resolve() for p in files):
         with path.open(encoding="utf-8") as stream:
-            for line in stream:
-                if line.strip():
-                    records.append({**json.loads(line), "_journal": str(path)})
+            records.extend({**json.loads(line), "_journal": str(path)} for line in stream if line.strip())
     return sorted(records, key=lambda r: r.get("time", 0))
 
 
 def _usage(usage: Any) -> dict[str, Any] | None:
     if not isinstance(usage, dict) or "input_tokens" not in usage:
         return None
-    read = usage.get("cache_read_tokens")
-    write = usage.get("cache_write_tokens")
+    read, write = usage.get("cache_read_tokens"), usage.get("cache_write_tokens")
     total = usage["input_tokens"] + (read or 0) + (write or 0)
     return {
         "input_total": total,
@@ -118,24 +105,28 @@ def compare_prepared(records: Iterable[dict[str, Any]], *, include_cross_task: b
     records = list(records)
     if all(isinstance(r.get("time"), (int, float)) for r in records):
         records.sort(key=lambda r: r["time"])
-    prepared = [r for r in records if r.get("event") == "model/prepared" and isinstance(r.get("body"), dict)]
     outcomes = {r.get("request_id"): r for r in records if r.get("event") in {"model/settled", "model/failed"}}
-
-    def failed(record: dict[str, Any]) -> bool:
-        outcome = outcomes.get(record.get("request_id"), {})
-        return outcome.get("event") == "model/failed" or (outcome.get("status") or 0) >= 400
-
-    prepared = [r for r in prepared if not failed(r)]
-    positions = {id(record): index for index, record in enumerate(records)}
+    prepared = [
+        r
+        for r in records
+        if r.get("event") == "model/prepared"
+        and isinstance(r.get("body"), dict)
+        and not (
+            (out := outcomes.get(r.get("request_id"), {})).get("event") == "model/failed"
+            or (out.get("status") or 0) >= 400
+        )
+    ]
+    positions = {id(r): i for i, r in enumerate(records)}
     result = []
     for a, b in zip(prepared, prepared[1:]):
         cross_task = a.get("task_id") != b.get("task_id")
         if cross_task and not include_cross_task:
             continue
-        diffs = compare_bodies(a["body"], b["body"])
-        change = message_change(a["body"], b["body"])
-        model_changed = a["body"].get("model") != b["body"].get("model")
-        endpoint_changed = a.get("endpoint") != b.get("endpoint")
+        diffs, change = compare_bodies(a["body"], b["body"]), message_change(a["body"], b["body"])
+        model_changed, endpoint_changed = (
+            a["body"].get("model") != b["body"].get("model"),
+            a.get("endpoint") != b.get("endpoint"),
+        )
         intact = (
             not model_changed
             and not endpoint_changed
@@ -144,15 +135,13 @@ def compare_prepared(records: Iterable[dict[str, Any]], *, include_cross_task: b
             and change != "changed"
         )
         invalidates = (
-            (
-                "endpoint"
-                if endpoint_changed
-                else "model"
-                if model_changed
-                else (next((k for k in ("tools", "system", "messages") if diffs[k] is not None), "") or None)
-            )
-            if not intact
-            else None
+            None
+            if intact
+            else "endpoint"
+            if endpoint_changed
+            else "model"
+            if model_changed
+            else (next((k for k in ("tools", "system", "messages") if diffs[k] is not None), "") or None)
         )
         outcome = outcomes.get(b.get("request_id"), {})
         result.append(
@@ -169,11 +158,11 @@ def compare_prepared(records: Iterable[dict[str, Any]], *, include_cross_task: b
                 "prefix_intact": intact,
                 "invalidates_from": invalidates,
                 "prefix_breaks": [
-                    {"reason": "tool-discovery", "added_count": event.get("added_count")}
-                    for event in records[positions[id(a)] + 1 : positions[id(b)]]
-                    if event.get("event") == "model/prefix-break"
-                    and event.get("reason") == "tool-discovery"
-                    and event.get("task_id") == b.get("task_id")
+                    {"reason": "tool-discovery", "added_count": e.get("added_count")}
+                    for e in records[positions[id(a)] + 1 : positions[id(b)]]
+                    if e.get("event") == "model/prefix-break"
+                    and e.get("reason") == "tool-discovery"
+                    and e.get("task_id") == b.get("task_id")
                 ],
                 "status": "settled" if outcome.get("event") == "model/settled" else "unknown",
                 "usage": _usage(outcome.get("usage")),

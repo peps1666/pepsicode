@@ -22,12 +22,7 @@ from pepsicode.core.task_control import pending_questions
 from pepsicode.llm.mock_model import MockModelAdapter
 from pepsicode.llm.providers import model_settings_snapshot
 from pepsicode.logging_config import get_logger
-from pepsicode.runtime_bootstrap import (
-    BRANCH_METHODS,
-    parse_branch_command,
-    regenerate_session,
-    select_session_branch,
-)
+from pepsicode.runtime_bootstrap import BRANCH_METHODS, parse_branch_command, regenerate_session, select_session_branch
 from pepsicode.tooling import ToolContext
 from pepsicode.types import ChatMessage
 
@@ -35,24 +30,11 @@ if TYPE_CHECKING:
     from pepsicode.acp.server import AcpSession
 
 logger = get_logger("acp")
-
-# Commands that rely on terminal TUI chrome or local clipboard/image paths.
-_EXCLUDED_ACP_COMMANDS = frozenset(
-    {
-        "/exit",
-        "/clear",
-        "/panel",
-        "/paste-image",
-        "/image",
-        "/transcript-save",
-    }
-)
+_EXCLUDED_ACP_COMMANDS = frozenset({"/exit", "/clear", "/panel", "/paste-image", "/image", "/transcript-save"})
 
 
 @dataclass(slots=True)
 class SlashCommandResult:
-    """Outcome of inspecting or executing a leading ``/`` input in ACP."""
-
     handled: bool
     output: str = ""
     prompt_override: str | None = None
@@ -64,143 +46,93 @@ class SlashCommandResult:
     plan_changed: bool = False
 
 
-def _extract_usage_hint(name: str, usage: str) -> str:
-    stripped = usage.strip()
-    if stripped.startswith(name):
-        return stripped[len(name) :].strip()
-    return ""
-
-
 def build_available_commands(cwd: str) -> list[dict[str, Any]]:
-    """Build the ACP ``availableCommands`` list from PepsiCode built-in and custom commands."""
-    ordered_names: list[str] = []
-    descriptions: dict[str, str] = {}
+    ordered: list[str] = []
+    descs: dict[str, str] = {}
     hints: dict[str, list[str]] = {}
-
-    for command in get_slash_commands(cwd):
-        if command.name in _EXCLUDED_ACP_COMMANDS:
+    for cmd in get_slash_commands(cwd):
+        if cmd.name in _EXCLUDED_ACP_COMMANDS or not (acp_name := cmd.name.lstrip("/").strip()):
             continue
-        acp_name = command.name.lstrip("/").strip()
-        if not acp_name:
-            continue
-        if acp_name not in descriptions:
-            ordered_names.append(acp_name)
-            descriptions[acp_name] = command.description
-            hints[acp_name] = []
-        hint = _extract_usage_hint(command.name, command.usage)
-        if not hint and acp_name == "resume":
-            hint = "[latest | <session-id>]"
+        if acp_name not in descs:
+            ordered.append(acp_name)
+            descs[acp_name], hints[acp_name] = cmd.description, []
+        usage = cmd.usage.strip()
+        hint = usage[len(cmd.name) :].strip() if usage.startswith(cmd.name) else ""
+        hint = hint or ("[latest | <session-id>]" if acp_name == "resume" else "")
         if hint and hint not in hints[acp_name]:
             hints[acp_name].append(hint)
-
-    result: list[dict[str, Any]] = []
-    for acp_name in ordered_names:
-        entry: dict[str, Any] = {
-            "name": acp_name,
-            "description": descriptions[acp_name],
-        }
-        if hints[acp_name]:
-            entry["input"] = {"hint": " | ".join(hints[acp_name])}
-        result.append(entry)
-    return result
+    return [
+        {"name": n, "description": descs[n], **({"input": {"hint": " | ".join(hints[n])}} if hints[n] else {})}
+        for n in ordered
+    ]
 
 
 def _handle_resume_command(user_text: str, session: AcpSession) -> SlashCommandResult:
-    arg = user_text[len("/resume") :].strip()
-    if not arg:
+    if not (arg := user_text[len("/resume") :].strip()):
         sessions = list_sessions(workspace=session.cwd)[:20]
-        output = format_session_list(sessions)
-        if sessions:
-            output += "\n\nUse `/resume latest` or `/resume <session-id>` to load a session."
-        return SlashCommandResult(handled=True, output=output)
-
-    loaded = None
+        out = format_session_list(sessions) + (
+            "\n\nUse `/resume latest` or `/resume <session-id>` to load a session." if sessions else ""
+        )
+        return SlashCommandResult(handled=True, output=out)
     if arg == "latest":
         loaded = get_latest_session(workspace=session.cwd)
     else:
         loaded = load_session(arg)
         if loaded is None and arg.isdecimal():
             sessions = list_sessions(workspace=session.cwd)[:20]
-            index = int(arg) - 1
-            if 0 <= index < len(sessions):
-                loaded = load_session(sessions[index].session_id)
-
+            if 0 <= (idx := int(arg) - 1) < len(sessions):
+                loaded = load_session(sessions[idx].session_id)
     if loaded is None:
         return SlashCommandResult(handled=True, output=f"Session not found: {arg!r}. Use `/resume` to list sessions.")
     if loaded.workspace and not same_workspace(session.cwd, loaded.workspace):
         return SlashCommandResult(
-            handled=True,
-            output=f"Session {loaded.session_id!r} belongs to another workspace ({loaded.workspace}).",
+            handled=True, output=f"Session {loaded.session_id!r} belongs to another workspace ({loaded.workspace})."
         )
-
     session.restore_from_data(loaded)
     summary = format_session_resume(loaded)
-    last_assistant = next(
-        (str(msg.get("content", "")).strip() for msg in reversed(session.messages) if msg.get("role") == "assistant"),
-        "",
-    )
-    if last_assistant:
-        preview = last_assistant[:400] + ("..." if len(last_assistant) > 400 else "")
-        summary += f"\n\nLast response:\n{preview}"
-    return SlashCommandResult(
-        handled=True,
-        output=summary,
-        mode_changed=True,
-        config_changed=True,
-        plan_changed=True,
-    )
+    if last := next(
+        (str(m.get("content", "")).strip() for m in reversed(session.messages) if m.get("role") == "assistant"), ""
+    ):
+        summary += f"\n\nLast response:\n{last[:400]}{'...' if len(last) > 400 else ''}"
+    return SlashCommandResult(handled=True, output=summary, mode_changed=True, config_changed=True, plan_changed=True)
 
 
 def _handle_branch_command(user_text: str, session: AcpSession) -> SlashCommandResult:
     try:
-        command, entry_id = parse_branch_command(user_text)
+        cmd, entry_id = parse_branch_command(user_text)
     except ValueError as error:
         return SlashCommandResult(handled=True, output=str(error))
-
     session.persist()
-    if entry_id is None and command != "/clone":
-        return SlashCommandResult(
-            handled=True,
-            output=format_tree(session.session_data, users_only=command == "/fork"),
-        )
-
+    if entry_id is None and cmd != "/clone":
+        return SlashCommandResult(handled=True, output=format_tree(session.session_data, users_only=cmd == "/fork"))
     try:
-        updated_data, selected_entry = select_session_branch(session.session_data, BRANCH_METHODS[command], entry_id)
+        updated, selected = select_session_branch(session.session_data, BRANCH_METHODS[cmd], entry_id)
     except ValueError as error:
         return SlashCommandResult(handled=True, output=str(error))
-
-    if command == "/tree":
-        session.messages = list(cast(list[ChatMessage], updated_data.messages))
+    if cmd == "/tree":
+        session.messages = list(cast(list[ChatMessage], updated.messages))
         if session.services.context_manager is not None:
             session.services.context_manager.select_branch(
-                cast(list[dict[str, Any]], session.messages),
-                session.cwd,
-                session.services.permissions,
+                cast(list[dict[str, Any]], session.messages), session.cwd, session.services.permissions
             )
-        save_session(updated_data)
-        return SlashCommandResult(handled=True, output=f"Checked out branch entry {selected_entry}.")
-
-    save_session(updated_data)
-    verb = "Cloned" if command == "/clone" else "Forked"
+        save_session(updated)
+        return SlashCommandResult(handled=True, output=f"Checked out branch entry {selected}.")
+    save_session(updated)
     return SlashCommandResult(
         handled=True,
-        output=f"{verb} session {updated_data.session_id} at entry {selected_entry}.",
+        output=f"{'Cloned' if cmd == '/clone' else 'Forked'} session {updated.session_id} at entry {selected}.",
     )
 
 
 def handle_acp_slash_command(user_text: str, session: AcpSession) -> SlashCommandResult:
-    """Resolve and execute a slash command or custom prompt command for an ACP session."""
     stripped = user_text.strip()
     if not stripped.startswith("/"):
         return SlashCommandResult(handled=False)
-
-    head = stripped.split(maxsplit=1)[0]
-    permissions = session.services.permissions
+    head, perms = stripped.split(maxsplit=1)[0], session.services.permissions
     try:
-        permissions.ensure_local_command_allowed(stripped)
+        perms.ensure_local_command_allowed(stripped)
     except (PermissionError, RuntimeError) as error:
         return SlashCommandResult(handled=True, output=str(error))
-
     if head == "/answer":
         parts = stripped.split(maxsplit=2)
         if len(parts) != 3:
@@ -208,12 +140,10 @@ def handle_acp_slash_command(user_text: str, session: AcpSession) -> SlashComman
         qid, reply = parts[1], parts[2]
         with recording_session(session.session_data):
             control = session.session_data.task_control
-            task = control.get("task") or {}
-            valid_ids = {q["id"] for q in pending_questions(control, task.get("id"))}
-        if qid not in valid_ids:
+            valid = {q["id"] for q in pending_questions(control, (control.get("task") or {}).get("id"))}
+        if qid not in valid:
             return SlashCommandResult(handled=True, output=f"Question {qid!r} is not pending in the current task.")
         return SlashCommandResult(handled=False, prompt_override=reply, answer_to=[qid])
-
     if head == "/retry":
         session.persist()
         try:
@@ -223,59 +153,39 @@ def handle_acp_slash_command(user_text: str, session: AcpSession) -> SlashComman
         session.messages = list(cast(list[ChatMessage], session.session_data.messages))
         if session.services.context_manager is not None:
             session.services.context_manager.select_branch(
-                cast(list[dict[str, Any]], session.messages),
-                session.cwd,
-                permissions,
+                cast(list[dict[str, Any]], session.messages), session.cwd, perms
             )
         if session.services.runtime is not None:
             session.services.runtime.pop("_lastVerification", None)
         return SlashCommandResult(
-            handled=False,
-            prompt_override=prompt_text,
-            prompt_message=cast(ChatMessage, prompt_msg),
+            handled=False, prompt_override=prompt_text, prompt_message=cast(ChatMessage, prompt_msg)
         )
-
     if head == "/resume":
         return _handle_resume_command(stripped, session)
-
     if head in BRANCH_METHODS:
         return _handle_branch_command(stripped, session)
-
-    # Custom Markdown prompt commands expand into a model turn.
-    expanded = expand_prompt_command(stripped, session.cwd)
-    if expanded is not None:
+    if (expanded := expand_prompt_command(stripped, session.cwd)) is not None:
         return SlashCommandResult(handled=False, prompt_message=cast(ChatMessage, expanded))
-
     if head in _EXCLUDED_ACP_COMMANDS:
-        return SlashCommandResult(
-            handled=True,
-            output=f"Command {head} is not supported in ACP mode.",
-        )
-
+        return SlashCommandResult(handled=True, output=f"Command {head} is not supported in ACP mode.")
     if head == "/plan":
-        plan_path = permissions.enter_plan_mode()
+        plan_path = perms.enter_plan_mode()
         session.rebuild_system_prompt()
         session.persist()
-        task = stripped[len("/plan") :].strip()
-        notice = f"Plan mode active. Plan file: {plan_path}"
+        task, notice = stripped[len("/plan") :].strip(), f"Plan mode active. Plan file: {plan_path}"
         if task:
             return SlashCommandResult(
-                handled=False,
-                output=f"{notice}\n\n",
-                prompt_override=task,
-                mode_changed=True,
-                config_changed=True,
+                handled=False, output=f"{notice}\n\n", prompt_override=task, mode_changed=True, config_changed=True
             )
         return SlashCommandResult(handled=True, output=notice, mode_changed=True, config_changed=True)
-
     if head == "/tools":
-        lines = [f"{tool.name}: {tool.description}" for tool in session.services.tools.list()]
-        return SlashCommandResult(handled=True, output="\n".join(lines) or "No tools available.")
-
+        return SlashCommandResult(
+            handled=True,
+            output="\n".join(f"{t.name}: {t.description}" for t in session.services.tools.list())
+            or "No tools available.",
+        )
     if head == "/hooks":
-        output = session.services.hook_engine.handle_command(stripped)
-        return SlashCommandResult(handled=True, output=output)
-
+        return SlashCommandResult(handled=True, output=session.services.hook_engine.handle_command(stripped))
     if head == "/agents":
         token = stripped.partition(" ")[2].strip()
         paged = token.isdecimal() and len(token) < 9
@@ -285,59 +195,51 @@ def handle_acp_slash_command(user_text: str, session: AcpSession) -> SlashComman
             offset=int(token) if paged else 0,
             limit=5,
         )
-        output = format_trace_view(view)
-        if view["next_offset"] is not None:
-            output += f"\nMore: /agents {view['next_offset']}"
-        return SlashCommandResult(handled=True, output=output)
-
+        out = format_trace_view(view) + (
+            f"\nMore: /agents {view['next_offset']}" if view["next_offset"] is not None else ""
+        )
+        return SlashCommandResult(handled=True, output=out)
     if stripped.split()[:2] == ["/skills", "install"]:
-        shortcut = skill_install_shortcut(stripped)
-        if shortcut is None:
+        if (shortcut := skill_install_shortcut(stripped)) is None:
             return SlashCommandResult(handled=True, output=SKILL_INSTALL_USAGE)
-        result = session.services.tools.execute(
+        res = session.services.tools.execute(
             shortcut["toolName"],
             shortcut["input"],
             context=ToolContext(
                 cwd=session.cwd,
-                permissions=permissions,
+                permissions=perms,
                 hooks=session.services.hook_engine,
                 memory=session.services.memory_manager,
                 cancellation_event=session.cancellation_event,
             ),
         )
-        if result.ok:
+        if res.ok:
             session.services.tools.refresh_skills(session.cwd)
-        suffix = "\nSkills refreshed. Use /skills to view them." if result.ok else ""
         return SlashCommandResult(
             handled=True,
-            output=result.output + suffix,
-            commands_changed=bool(result.ok),
+            output=res.output + ("\nSkills refreshed. Use /skills to view them." if res.ok else ""),
+            commands_changed=bool(res.ok),
         )
-
     try:
-        local_output = try_handle_local_command(
+        local_out = try_handle_local_command(
             stripped,
             tools=session.services.tools,
-            permissions=permissions,
+            permissions=perms,
             runtime=session.services.runtime,
             model_adapter=session.services.model,
             messages=session.messages,
             context_manager=session.services.context_manager,
             cwd=session.cwd,
         )
-    except Exception as error:  # noqa: BLE001 - report local command error cleanly
+    except Exception as error:  # noqa: BLE001
         logger.warning("ACP local command %s failed: %s", head, error)
         return SlashCommandResult(handled=True, output=f"Command failed: {error}")
-
-    if local_output is not None:
-        mode_changed = False
-        config_changed = False
-        commands_changed = False
+    if local_out is not None:
+        mode_changed = config_changed = commands_changed = False
         if head == "/permissions":
             session.rebuild_system_prompt()
             session.persist()
-            mode_changed = True
-            config_changed = True
+            mode_changed = config_changed = True
         elif head == "/commands":
             commands_changed = True
         elif head in {"/model", "/effort", "/provider"}:
@@ -347,13 +249,9 @@ def handle_acp_slash_command(user_text: str, session: AcpSession) -> SlashComman
             config_changed = True
         return SlashCommandResult(
             handled=True,
-            output=local_output,
+            output=local_out,
             mode_changed=mode_changed,
             config_changed=config_changed,
             commands_changed=commands_changed,
         )
-
-    return SlashCommandResult(
-        handled=True,
-        output=f"Unknown command: {head}. Use /help or /commands.",
-    )
+    return SlashCommandResult(handled=True, output=f"Unknown command: {head}. Use /help or /commands.")

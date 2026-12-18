@@ -5,45 +5,38 @@ from __future__ import annotations
 from pathlib import Path
 
 ALLOWED_CRITERION_FIELDS = frozenset({"id", "kind", "path", "text", "argv", "input_id", "purpose"})
+_KINDS = frozenset({"file_exists", "file_contains", "file_absent", "file_unchanged", "command"})
+_REL_ERR = "criterion paths must be relative to the workspace"
 
 
 def normalize_relative_path(path: object, *, cwd: str | Path | None = None) -> str:
-    """Validate and normalize a workspace-relative path.
-
-    When ``cwd`` is supplied, an absolute path located inside ``cwd`` is
-    normalized to a clean POSIX relative path instead of failing validation.
-    """
     if not isinstance(path, str) or not path.strip():
-        raise ValueError("criterion paths must be relative to the workspace")
-    raw = path.strip()
-    candidate = Path(raw)
+        raise ValueError(_REL_ERR)
+    candidate = Path(path.strip())
     if candidate.is_absolute() or candidate.drive:
         if cwd is None:
-            raise ValueError("criterion paths must be relative to the workspace")
+            raise ValueError(_REL_ERR)
         try:
-            root = Path(cwd).resolve()
-            rel = candidate.resolve().relative_to(root)
+            normalized = candidate.resolve().relative_to(Path(cwd).resolve()).as_posix()
         except (OSError, ValueError):
-            raise ValueError("criterion paths must be relative to the workspace") from None
-        normalized = rel.as_posix()
+            raise ValueError(_REL_ERR) from None
         if not normalized or normalized == "." or ".." in Path(normalized).parts:
-            raise ValueError("criterion paths must be relative to the workspace")
+            raise ValueError(_REL_ERR)
         return normalized
     if ".." in candidate.parts:
-        raise ValueError("criterion paths must be relative to the workspace")
+        raise ValueError(_REL_ERR)
     normalized = candidate.as_posix()
     while normalized.startswith("./"):
         normalized = normalized[2:]
     if not normalized or normalized == ".":
-        raise ValueError("criterion paths must be relative to the workspace")
+        raise ValueError(_REL_ERR)
     return normalized
 
 
 def validate_criteria(criteria, *, cwd: str | Path | None = None):
     if not isinstance(criteria, list) or len(criteria) > 32:
         raise ValueError("criteria must be an array of at most 32 conditions")
-    result = []
-    ids = set()
+    result, ids = [], set()
     for item in criteria:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
             raise ValueError("each criterion needs a non-empty id")
@@ -52,20 +45,18 @@ def validate_criteria(criteria, *, cwd: str | Path | None = None):
             raise ValueError(f"criterion IDs must be unique (duplicate: {key!r})")
         ids.add(key)
         kind = item.get("kind")
-        if kind not in {"file_exists", "file_contains", "file_absent", "file_unchanged", "command"}:
+        if kind not in _KINDS:
             raise ValueError(
                 "criterion kind must be file_exists, file_contains, file_absent, file_unchanged, or command"
             )
-        extra = set(item) - ALLOWED_CRITERION_FIELDS
-        if extra:
+        if extra := set(item) - ALLOWED_CRITERION_FIELDS:
+            extra_s = ", ".join(sorted(extra))
             if kind == "command" and "command" in extra and "argv" not in item:
                 raise ValueError(
-                    "command criterion needs 'argv' (an array of strings, not 'command'); "
-                    f"unknown criterion field(s): {', '.join(sorted(extra))}"
+                    f"command criterion needs 'argv' (an array of strings, not 'command'); unknown criterion field(s): {extra_s}"
                 )
             raise ValueError(
-                f"unknown criterion field(s): {', '.join(sorted(extra))}; "
-                f"allowed fields: {', '.join(sorted(ALLOWED_CRITERION_FIELDS))}"
+                f"unknown criterion field(s): {extra_s}; allowed fields: {', '.join(sorted(ALLOWED_CRITERION_FIELDS))}"
             )
         normalized = {"id": key, "kind": kind}
         for field in ("input_id", "purpose"):
@@ -81,11 +72,7 @@ def validate_criteria(criteria, *, cwd: str | Path | None = None):
                 normalized["text"] = item["text"]
         else:
             argv = item.get("argv")
-            if (
-                not isinstance(argv, list)
-                or not argv
-                or not all(isinstance(arg, str) and "\0" not in arg for arg in argv)
-            ):
+            if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and "\0" not in a for a in argv):
                 raise ValueError("command criterion needs a literal argv array")
             normalized["argv"] = argv
         result.append(normalized)
@@ -97,14 +84,13 @@ def validate_requirements(value, *, cwd: str | Path | None = None):
         raise ValueError("task_requirements supports artifacts and behavior")
     if not isinstance(value.get("behavior", False), bool):
         raise ValueError("behavior must be boolean")
-    artifacts = value.get("artifacts", [])
-    if value.get("source", "caller") not in {"caller", "user"}:
+    artifacts, source = value.get("artifacts", []), value.get("source", "caller")
+    if source not in {"caller", "user"}:
         raise ValueError("structured requirements source must be caller or user")
     if not isinstance(artifacts, list) or len(artifacts) > 32:
         raise ValueError("artifacts must be an array of at most 32 relative paths")
-    normalized_artifacts = [normalize_relative_path(path, cwd=cwd) for path in artifacts]
     return {
-        "artifacts": list(dict.fromkeys(normalized_artifacts)),
+        "artifacts": list(dict.fromkeys(normalize_relative_path(p, cwd=cwd) for p in artifacts)),
         "behavior": value.get("behavior", False),
-        "source": value.get("source", "caller"),
+        "source": source,
     }

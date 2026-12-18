@@ -1,5 +1,3 @@
-"""Linux namespaces for managed Worker processes and their commands."""
-
 from __future__ import annotations
 
 import shutil
@@ -8,6 +6,40 @@ from pathlib import Path
 
 from pepsicode.sandbox.backend import SandboxBackend, SandboxUnavailableError
 from pepsicode.sandbox.types import ConfinedArgs, SandboxPolicy
+
+_BASE_BWRAP_ARGS = (
+    "--unshare-user",
+    "--disable-userns",
+    "--unshare-pid",
+    "--unshare-net",
+    "--unshare-ipc",
+    "--unshare-uts",
+    "--new-session",
+    "--die-with-parent",
+    "--cap-drop",
+    "ALL",
+    "--clearenv",
+    "--setenv",
+    "PATH",
+    "/usr/bin:/bin",
+    "--setenv",
+    "HOME",
+    "/tmp",
+    "--setenv",
+    "TMPDIR",
+    "/tmp",
+    "--setenv",
+    "PYTHONDONTWRITEBYTECODE",
+    "1",
+    "--proc",
+    "/proc",
+    "--dev",
+    "/dev",
+    "--size",
+    str(64 * 1024 * 1024),
+    "--tmpfs",
+    "/tmp",
+)
 
 
 class BubblewrapBackend(SandboxBackend):
@@ -21,44 +53,15 @@ class BubblewrapBackend(SandboxBackend):
         workspace = str(Path(policy.workspace_root).resolve())
         mounts: list[str] = []
         for directory in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/libexec", "/bin", "/lib", "/lib64"):
-            if Path(directory).is_symlink():
-                mounts.extend(("--symlink", str(Path(directory).resolve()), directory))
-            elif Path(directory).is_dir():
+            path = Path(directory)
+            if path.is_symlink():
+                mounts.extend(("--symlink", str(path.resolve()), directory))
+            elif path.is_dir():
                 mounts.extend(("--ro-bind", directory, directory))
         return ConfinedArgs(
             argv=[
                 self.executable,
-                "--unshare-user",
-                "--disable-userns",
-                "--unshare-pid",
-                "--unshare-net",
-                "--unshare-ipc",
-                "--unshare-uts",
-                "--new-session",
-                "--die-with-parent",
-                "--cap-drop",
-                "ALL",
-                "--clearenv",
-                "--setenv",
-                "PATH",
-                "/usr/bin:/bin",
-                "--setenv",
-                "HOME",
-                "/tmp",
-                "--setenv",
-                "TMPDIR",
-                "/tmp",
-                "--setenv",
-                "PYTHONDONTWRITEBYTECODE",
-                "1",
-                "--proc",
-                "/proc",
-                "--dev",
-                "/dev",
-                "--size",
-                str(64 * 1024 * 1024),
-                "--tmpfs",
-                "/tmp",
+                *_BASE_BWRAP_ARGS,
                 *mounts,
                 "--bind",
                 workspace,

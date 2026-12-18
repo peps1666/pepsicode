@@ -22,8 +22,7 @@ USER_HOOKS_PATH = PEPSI_CODE_DIR / "hooks.json"
 PROJECT_HOOKS_FILE = Path(".pepsi-code") / "hooks.json"
 LOCAL_HOOKS_FILE = Path(".pepsi-code") / "hooks.local.json"
 _HOOK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_VALID_SCOPES = {"main", "subagent"}
-_VALID_ERROR_POLICIES = {"ignore", "warn", "deny"}
+_VALID_SCOPES, _VALID_ERROR_POLICIES = {"main", "subagent"}, {"ignore", "warn", "deny"}
 
 
 class HookConfigError(ValueError):
@@ -39,11 +38,11 @@ def _boolean(value: Any, *, label: str, field: str, default: bool) -> bool:
 
 
 def hook_config_paths(cwd: str | Path) -> list[tuple[Path, HookSource]]:
-    workspace = Path(cwd).resolve()
+    ws = Path(cwd).resolve()
     return [
         (USER_HOOKS_PATH, HookSource.USER),
-        (workspace / PROJECT_HOOKS_FILE, HookSource.PROJECT),
-        (workspace / LOCAL_HOOKS_FILE, HookSource.LOCAL),
+        (ws / PROJECT_HOOKS_FILE, HookSource.PROJECT),
+        (ws / LOCAL_HOOKS_FILE, HookSource.LOCAL),
     ]
 
 
@@ -53,18 +52,18 @@ def _parse_action(raw: Any, *, event: HookEvent, label: str) -> HookAction:
     try:
         action_type = HookActionType(str(raw.get("type", "")))
     except ValueError as error:
-        valid = ", ".join(item.value for item in HookActionType)
-        raise HookConfigError(f"{label}: invalid action type; expected one of: {valid}") from error
-
+        raise HookConfigError(
+            f"{label}: invalid action type; expected one of: {', '.join(i.value for i in HookActionType)}"
+        ) from error
     message = raw.get("message", "")
     if not isinstance(message, str):
         raise HookConfigError(f"{label}: action.message must be a string")
-    argv_raw = raw.get("argv", [])
-    if not isinstance(argv_raw, list) or not all(isinstance(item, str) for item in argv_raw):
+    argv = raw.get("argv", [])
+    if not isinstance(argv, list) or not all(isinstance(i, str) for i in argv):
         raise HookConfigError(f"{label}: action.argv must be an array of strings")
-    if action_type == HookActionType.COMMAND and not argv_raw:
+    if action_type == HookActionType.COMMAND and not argv:
         raise HookConfigError(f"{label}: command action requires a non-empty argv")
-    if action_type != HookActionType.COMMAND and argv_raw:
+    if action_type != HookActionType.COMMAND and argv:
         raise HookConfigError(f"{label}: argv is only valid for command actions")
     if action_type in {HookActionType.DENY, HookActionType.NOTIFY, HookActionType.CONTEXT} and not message.strip():
         raise HookConfigError(f"{label}: {action_type.value} action requires a message")
@@ -72,28 +71,22 @@ def _parse_action(raw: Any, *, event: HookEvent, label: str) -> HookAction:
         raise HookConfigError(f"{label}: deny action is only valid for pre_tool_use")
     if event == HookEvent.PRE_TOOL_USE and action_type == HookActionType.COMMAND:
         raise HookConfigError(f"{label}: command actions are not allowed for pre_tool_use")
-
     timeout = raw.get("timeoutSeconds", 30)
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 300:
         raise HookConfigError(f"{label}: timeoutSeconds must be an integer from 1 to 300")
     background = _boolean(raw.get("background"), label=label, field="action.background", default=False)
     if event == HookEvent.PRE_TOOL_USE and background:
         raise HookConfigError(f"{label}: pre_tool_use actions cannot run in the background")
-    expose_output = _boolean(
-        raw.get("exposeOutputToModel"),
-        label=label,
-        field="action.exposeOutputToModel",
-        default=False,
-    )
-    if expose_output and action_type != HookActionType.COMMAND:
+    expose = _boolean(raw.get("exposeOutputToModel"), label=label, field="action.exposeOutputToModel", default=False)
+    if expose and action_type != HookActionType.COMMAND:
         raise HookConfigError(f"{label}: exposeOutputToModel is only valid for command actions")
     return HookAction(
         type=action_type,
         message=message,
-        argv=tuple(argv_raw),
+        argv=tuple(argv),
         timeout_seconds=timeout,
         background=background,
-        expose_output_to_model=expose_output,
+        expose_output_to_model=expose,
     )
 
 
@@ -108,25 +101,20 @@ def _parse_hook(entry: Any, *, index: int, source: HookSource, path: Path, trust
     try:
         event = HookEvent(str(entry.get("event", "")))
     except ValueError as error:
-        valid = ", ".join(item.value for item in HookEvent)
-        raise HookConfigError(f"{label}: invalid event; expected one of: {valid}") from error
+        raise HookConfigError(
+            f"{label}: invalid event; expected one of: {', '.join(i.value for i in HookEvent)}"
+        ) from error
     try:
         condition = parse_conditions(entry.get("when"))
     except HookConditionError as error:
         raise HookConfigError(f"{label}: {error}") from error
     action = _parse_action(entry.get("action"), event=event, label=label)
-
     priority = entry.get("priority", 100)
     if not isinstance(priority, int) or isinstance(priority, bool) or not -10_000 <= priority <= 10_000:
         raise HookConfigError(f"{label}: priority must be an integer from -10000 to 10000")
-    scopes_raw = entry.get("scope", ["main", "subagent"])
-    if isinstance(scopes_raw, str):
-        scopes_raw = [scopes_raw]
-    if (
-        not isinstance(scopes_raw, list)
-        or not scopes_raw
-        or not all(isinstance(item, str) and item in _VALID_SCOPES for item in scopes_raw)
-    ):
+    scopes = entry.get("scope", ["main", "subagent"])
+    scopes = [scopes] if isinstance(scopes, str) else scopes
+    if not isinstance(scopes, list) or not scopes or not all(isinstance(i, str) and i in _VALID_SCOPES for i in scopes):
         raise HookConfigError(f"{label}: scope must contain only: main, subagent")
     on_error = entry.get("onError", "warn")
     if not isinstance(on_error, str):
@@ -135,14 +123,13 @@ def _parse_hook(entry: Any, *, index: int, source: HookSource, path: Path, trust
         raise HookConfigError(f"{label}: onError must be one of: ignore, warn, deny")
     if on_error == "deny" and event != HookEvent.PRE_TOOL_USE:
         raise HookConfigError(f"{label}: onError=deny is only valid for pre_tool_use")
-
     return HookDefinition(
         id=hook_id,
         event=event,
         action=action,
         condition=condition,
         priority=priority,
-        scopes=tuple(scopes_raw),
+        scopes=tuple(scopes),
         once=_boolean(entry.get("once"), label=label, field="once", default=False),
         enabled=_boolean(entry.get("enabled"), label=label, field="enabled", default=True) and trusted,
         on_error=on_error,
@@ -161,15 +148,12 @@ def _load_file(path: Path, source: HookSource, trusted: bool) -> tuple[list[Hook
         raw = {"version": 1, "hooks": raw}
     if not isinstance(raw, dict):
         return [], [HookDiagnostic(path=str(path), message="Root must be an object or hook array")]
-    version = raw.get("version", 1)
-    if not isinstance(version, int) or isinstance(version, bool) or version != 1:
+    if type(raw.get("version", 1)) is not int or raw.get("version", 1) != 1:
         return [], [HookDiagnostic(path=str(path), message="Unsupported hooks config version")]
     entries = raw.get("hooks", [])
     if not isinstance(entries, list):
         return [], [HookDiagnostic(path=str(path), message="'hooks' must be an array")]
-
-    hooks: list[HookDefinition] = []
-    diagnostics: list[HookDiagnostic] = []
+    hooks, diagnostics = [], []
     for index, entry in enumerate(entries):
         try:
             hooks.append(_parse_hook(entry, index=index, source=source, path=path, trusted=trusted))
@@ -178,23 +162,16 @@ def _load_file(path: Path, source: HookSource, trusted: bool) -> tuple[list[Hook
     try:
         strict = _boolean(raw.get("strict"), label="config", field="strict", default=False)
     except HookConfigError as error:
-        diagnostics.append(HookDiagnostic(path=str(path), message=str(error)))
-        return [], diagnostics
-    if strict and diagnostics:
-        return [], diagnostics
-    return hooks, diagnostics
+        return [], [*diagnostics, HookDiagnostic(path=str(path), message=str(error))]
+    return ([], diagnostics) if strict and diagnostics else (hooks, diagnostics)
 
 
 def load_hooks(
-    cwd: str | Path,
-    *,
-    trust_store: HookTrustStore | None = None,
-    trusted_once: set[str] | None = None,
+    cwd: str | Path, *, trust_store: HookTrustStore | None = None, trusted_once: set[str] | None = None
 ) -> HookLoadResult:
     trust_store = trust_store or HookTrustStore()
-    trusted_once = {str(Path(path).resolve()) for path in (trusted_once or set())}
-    result = HookLoadResult()
-    merged: dict[str, HookDefinition] = {}
+    trusted_once = {str(Path(p).resolve()) for p in (trusted_once or set())}
+    result, merged = HookLoadResult(), {}
     for path, source in hook_config_paths(cwd):
         if not path.is_file():
             continue
@@ -212,8 +189,7 @@ def load_hooks(
                 )
             )
         for hook in hooks:
-            existing = merged.get(hook.id)
-            if not hook.trusted and existing is not None and existing.trusted:
+            if not hook.trusted and (existing := merged.get(hook.id)) is not None and existing.trusted:
                 result.diagnostics.append(
                     HookDiagnostic(
                         path=resolved,
@@ -223,5 +199,5 @@ def load_hooks(
                 )
                 continue
             merged[hook.id] = hook
-    result.hooks = sorted(merged.values(), key=lambda item: (item.priority, item.id))
+    result.hooks = sorted(merged.values(), key=lambda i: (i.priority, i.id))
     return result

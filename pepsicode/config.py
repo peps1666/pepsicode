@@ -15,23 +15,30 @@ PEPSI_CODE_SETTINGS_PATH = PEPSI_CODE_DIR / "settings.json"
 PEPSI_CODE_HISTORY_PATH = PEPSI_CODE_DIR / "history.json"
 PEPSI_CODE_PERMISSIONS_PATH = PEPSI_CODE_DIR / "permissions.json"
 PEPSI_CODE_MCP_PATH = PEPSI_CODE_DIR / "mcp.json"
+PEPSI_CODE_MCP_TOKENS_PATH = PEPSI_CODE_DIR / "mcp-tokens.json"
 CLAUDE_SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 
 
 def _truthy(value: Any) -> bool:
-    """Interpret a config/env value as a boolean.
-
-    Accepts genuine bools, the strings ``"true"/"1"/"yes"/"on"`` (case
-    insensitive), and numbers. Anything else (including ``None`` and ``""``)
-    is falsy.
-    """
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
         return value != 0
-    if isinstance(value, str):
-        return value.strip().lower() in {"1", "true", "yes", "on"}
-    return False
+    return isinstance(value, str) and value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _is_finite_num(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _parse_pos_int(raw: Any, default: int | None = None) -> int | None:
+    if raw is not None:
+        try:
+            if (parsed := int(raw)) > 0:
+                return parsed
+        except (TypeError, ValueError):
+            pass
+    return default
 
 
 def project_mcp_path(cwd: str | Path | None = None) -> Path:
@@ -41,8 +48,7 @@ def project_mcp_path(cwd: str | Path | None = None) -> Path:
 def _read_json_file(file_path: Path) -> dict[str, Any]:
     if not file_path.exists():
         return {}
-    data: dict[str, Any] = json.loads(file_path.read_text(encoding="utf-8"))
-    return data
+    return json.loads(file_path.read_text(encoding="utf-8"))
 
 
 def read_settings_file(file_path: Path) -> dict[str, Any]:
@@ -51,45 +57,30 @@ def read_settings_file(file_path: Path) -> dict[str, Any]:
 
 def read_mcp_config_file(file_path: Path) -> dict[str, Any]:
     parsed = _read_json_file(file_path)
-    if not isinstance(parsed, dict):
-        return {}
-    mcp_servers = parsed.get("mcpServers", {})
+    mcp_servers = parsed.get("mcpServers", {}) if isinstance(parsed, dict) else {}
     return mcp_servers if isinstance(mcp_servers, dict) else {}
 
 
 def merge_settings(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     merged_mcp = dict(base.get("mcpServers", {}))
     for name, server in override.get("mcpServers", {}).items():
-        current = dict(merged_mcp.get(name, {}))
-        next_server = dict(server)
-        current.update(next_server)
-        current["env"] = {
-            **dict(merged_mcp.get(name, {}).get("env", {})),
-            **dict(next_server.get("env", {})),
-        }
-        merged_mcp[name] = current
-
+        prev = merged_mcp.get(name, {})
+        merged_mcp[name] = {**prev, **server, "env": {**dict(prev.get("env", {})), **dict(server.get("env", {}))}}
     return {
         **base,
         **override,
-        "env": {
-            **dict(base.get("env", {})),
-            **dict(override.get("env", {})),
-        },
+        "env": {**dict(base.get("env", {})), **dict(override.get("env", {}))},
         "mcpServers": merged_mcp,
     }
 
 
 def load_effective_settings(cwd: str | Path | None = None) -> dict[str, Any]:
     claude_settings = read_settings_file(CLAUDE_SETTINGS_PATH)
-    global_mcp = read_mcp_config_file(PEPSI_CODE_MCP_PATH)
-    project_mcp = read_mcp_config_file(project_mcp_path(cwd))
     mini_code_settings = read_settings_file(PEPSI_CODE_SETTINGS_PATH)
-
     effective = merge_settings(
         merge_settings(
-            merge_settings(claude_settings, {"mcpServers": global_mcp}),
-            {"mcpServers": project_mcp},
+            merge_settings(claude_settings, {"mcpServers": read_mcp_config_file(PEPSI_CODE_MCP_PATH)}),
+            {"mcpServers": read_mcp_config_file(project_mcp_path(cwd))},
         ),
         mini_code_settings,
     )
@@ -98,7 +89,6 @@ def load_effective_settings(cwd: str | Path | None = None) -> dict[str, Any]:
     elif claude_settings.get("model"):
         effective["_modelSource"] = str(CLAUDE_SETTINGS_PATH)
     if "providers" in mini_code_settings:
-        # A Claude alias / thinking default must never leak into a domestic provider profile.
         for key in ("model", "reasoningEffort", "fallbackModel", "models", "modelsUrl", "maxOutputTokens"):
             if key not in mini_code_settings:
                 effective.pop(key, None)
@@ -107,24 +97,19 @@ def load_effective_settings(cwd: str | Path | None = None) -> dict[str, Any]:
 
 def save_mini_code_settings(updates: dict[str, Any]) -> None:
     PEPSI_CODE_DIR.mkdir(parents=True, exist_ok=True)
-    existing = read_settings_file(PEPSI_CODE_SETTINGS_PATH)
-    next_settings = merge_settings(existing, updates)
-    # Setup may save credentials: a failed write must not truncate the existing configuration.
-    atomic_write_json(PEPSI_CODE_SETTINGS_PATH, next_settings, ensure_ascii=True)
+    atomic_write_json(
+        PEPSI_CODE_SETTINGS_PATH,
+        merge_settings(read_settings_file(PEPSI_CODE_SETTINGS_PATH), updates),
+        ensure_ascii=True,
+    )
 
 
 def validate_service_settings(raw: Any) -> dict[str, Any]:
-    """Validate the optional ``service`` settings block (M3 resident service).
-
-    Credentials never live here: the GitHub connector reads its token from
-    the environment variable named by ``token_env``.
-    """
-    if raw is None:
-        raw = {}
+    raw = {} if raw is None else raw
     if not isinstance(raw, dict):
         raise ValueError("service must be an object")
     port = raw.get("port", 0)
-    if type(port) is not int or port < 0 or port > 65535:
+    if type(port) is not int or not 0 <= port <= 65535:
         raise ValueError("service.port must be an integer between 0 and 65535")
     connectors_raw = raw.get("connectors", {})
     if not isinstance(connectors_raw, dict):
@@ -143,26 +128,18 @@ def validate_service_settings(raw: Any) -> dict[str, Any]:
             repository = settings.get("repository")
             if not isinstance(repository, str) or "/" not in repository:
                 raise ValueError(f"service.connectors.{name}.repository must be 'owner/name'")
-            entry["repository"] = repository
             poll_interval = settings.get("pollIntervalSeconds", 60)
-            if (
-                isinstance(poll_interval, bool)
-                or not isinstance(poll_interval, (int, float))
-                or not math.isfinite(poll_interval)
-                or poll_interval < 5
-            ):
+            if not _is_finite_num(poll_interval) or poll_interval < 5:
                 raise ValueError(f"service.connectors.{name}.pollIntervalSeconds must be a number >= 5")
-            entry["pollIntervalSeconds"] = poll_interval
             token_env = settings.get("tokenEnv", "GITHUB_TOKEN")
             if not isinstance(token_env, str) or not token_env.strip():
                 raise ValueError(f"service.connectors.{name}.tokenEnv must be a non-empty string")
-            entry["tokenEnv"] = token_env
+            entry.update(repository=repository, pollIntervalSeconds=poll_interval, tokenEnv=token_env)
         connectors[name] = entry
     return {"port": port, "connectors": connectors}
 
 
 def validate_orchestration_settings(orchestration: Any, request_limit: int) -> dict[str, Any]:
-    """Validate the orchestration settings and fill in runtime defaults."""
     if not isinstance(orchestration, dict) or type(orchestration.get("enabled", False)) is not bool:
         raise ValueError("orchestration.enabled must be a boolean")
     execution_mode = orchestration.get("executionMode", "interactive")
@@ -175,131 +152,88 @@ def validate_orchestration_settings(orchestration: Any, request_limit: int) -> d
     if type(max_repair_attempts) is not int or not 0 <= max_repair_attempts <= 5:
         raise ValueError("orchestration.maxRepairAttempts must be an integer between 0 and 5")
 
-    def _positive_orchestration_int(name, default):
+    def _int_opt(name: str, default: int, *, min_val: int) -> int:
         value = orchestration.get(name, default)
-        if type(value) is not int or value < 1:
-            raise ValueError(f"orchestration.{name} must be a positive integer")
+        if type(value) is not int or value < min_val:
+            kind = "positive" if min_val == 1 else "non-negative"
+            raise ValueError(f"orchestration.{name} must be a {kind} integer")
         return value
 
-    def _non_negative_orchestration_int(name, default):
+    def _ms_opt(name: str, default: int) -> int | float:
         value = orchestration.get(name, default)
-        if type(value) is not int or value < 0:
-            raise ValueError(f"orchestration.{name} must be a non-negative integer")
-        return value
-
-    def _orchestration_milliseconds(name, default):
-        value = orchestration.get(name, default)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        if not _is_finite_num(value) or value < 0:
             raise ValueError(f"orchestration.{name} must be a non-negative finite number of milliseconds")
         return value
 
-    max_concurrent_workers = _positive_orchestration_int("maxConcurrentWorkers", 3)
-    max_total_active_workers = (
-        _positive_orchestration_int("maxTotalActiveWorkers", max_concurrent_workers)
-        if "maxTotalActiveWorkers" in orchestration and orchestration.get("maxTotalActiveWorkers") is not None
+    max_concurrent = _int_opt("maxConcurrentWorkers", 3, min_val=1)
+    max_total_active = (
+        _int_opt("maxTotalActiveWorkers", max_concurrent, min_val=1)
+        if orchestration.get("maxTotalActiveWorkers") is not None
         else None
     )
-    max_queued_work_items = _positive_orchestration_int("maxQueuedWorkItems", 32)
-    max_active_work_items = _positive_orchestration_int("maxActiveWorkItemsPerRun", 32)
-    max_auto_retries = _non_negative_orchestration_int("maxAutoRetries", 1)
-    max_coordinator_activations = _positive_orchestration_int("maxCoordinatorActivations", 20)
-    event_batch_limit = _positive_orchestration_int("eventBatchLimit", 8)
-    event_context_chars = _positive_orchestration_int("eventContextChars", 12_000)
-    event_debounce_ms = _orchestration_milliseconds("eventDebounceMs", 250)
-    event_max_delay_ms = _orchestration_milliseconds("eventMaxDelayMs", 1000)
+    event_debounce_ms = _ms_opt("eventDebounceMs", 250)
+    event_max_delay_ms = _ms_opt("eventMaxDelayMs", 1000)
     if event_max_delay_ms < event_debounce_ms:
         raise ValueError("orchestration.eventMaxDelayMs must be >= orchestration.eventDebounceMs")
-    coordinator_reserve_requests = _non_negative_orchestration_int("coordinatorReserveRequests", 2)
-    environment_retention_seconds = (
-        _non_negative_orchestration_int("environmentRetentionSeconds", 3600)
-        if "environmentRetentionSeconds" in orchestration
-        and orchestration.get("environmentRetentionSeconds") is not None
+    coordinator_reserve = _int_opt("coordinatorReserveRequests", 2, min_val=0)
+    env_retention = (
+        _int_opt("environmentRetentionSeconds", 3600, min_val=0)
+        if orchestration.get("environmentRetentionSeconds") is not None
         else None
     )
-    worker_timeout_seconds = orchestration.get("workerTimeoutSeconds", 300)
-    if (
-        isinstance(worker_timeout_seconds, bool)
-        or not isinstance(worker_timeout_seconds, (int, float))
-        or not math.isfinite(worker_timeout_seconds)
-        or worker_timeout_seconds <= 0
-    ):
+    worker_timeout = orchestration.get("workerTimeoutSeconds", 300)
+    if not _is_finite_num(worker_timeout) or worker_timeout <= 0:
         raise ValueError("orchestration.workerTimeoutSeconds must be a positive finite duration in seconds")
-    if orchestration.get("enabled", False) and coordinator_reserve_requests >= request_limit:
+    if orchestration.get("enabled", False) and coordinator_reserve >= request_limit:
         raise ValueError("orchestration.coordinatorReserveRequests must be less than modelRequestLimit")
-    return {
+    result: dict[str, Any] = {
         "enabled": orchestration.get("enabled", False),
         "executionMode": execution_mode,
         "workerIsolation": worker_isolation,
         "maxRepairAttempts": max_repair_attempts,
-        "maxConcurrentWorkers": max_concurrent_workers,
-        "maxQueuedWorkItems": max_queued_work_items,
-        "maxActiveWorkItemsPerRun": max_active_work_items,
-        "maxAutoRetries": max_auto_retries,
-        "maxCoordinatorActivations": max_coordinator_activations,
-        "eventBatchLimit": event_batch_limit,
-        "eventContextChars": event_context_chars,
+        "maxConcurrentWorkers": max_concurrent,
+        "maxQueuedWorkItems": _int_opt("maxQueuedWorkItems", 32, min_val=1),
+        "maxActiveWorkItemsPerRun": _int_opt("maxActiveWorkItemsPerRun", 32, min_val=1),
+        "maxAutoRetries": _int_opt("maxAutoRetries", 1, min_val=0),
+        "maxCoordinatorActivations": _int_opt("maxCoordinatorActivations", 20, min_val=1),
+        "eventBatchLimit": _int_opt("eventBatchLimit", 8, min_val=1),
+        "eventContextChars": _int_opt("eventContextChars", 12_000, min_val=1),
         "eventDebounceMs": event_debounce_ms,
         "eventMaxDelayMs": event_max_delay_ms,
-        "coordinatorReserveRequests": coordinator_reserve_requests,
-        "workerTimeoutSeconds": worker_timeout_seconds,
-        **({"maxTotalActiveWorkers": max_total_active_workers} if max_total_active_workers is not None else {}),
-        **(
-            {"environmentRetentionSeconds": environment_retention_seconds}
-            if environment_retention_seconds is not None
-            else {}
-        ),
+        "coordinatorReserveRequests": coordinator_reserve,
+        "workerTimeoutSeconds": worker_timeout,
     }
+    if max_total_active is not None:
+        result["maxTotalActiveWorkers"] = max_total_active
+    if env_retention is not None:
+        result["environmentRetentionSeconds"] = env_retention
+    return result
 
 
 def load_runtime_config(cwd: str | Path | None = None) -> dict[str, Any]:
     effective = load_effective_settings(cwd)
     env = {**dict(effective.get("env", {})), **os.environ}
     model = os.environ.get("PEPSI_CODE_MODEL") or effective.get("model") or str(env.get("ANTHROPIC_MODEL", "")).strip()
-    base_url = str(env.get("ANTHROPIC_BASE_URL", "")).strip() or "https://api.anthropic.com"
-    auth_token = str(env.get("ANTHROPIC_AUTH_TOKEN", "")).strip() or None
-    api_key = str(env.get("ANTHROPIC_API_KEY", "")).strip() or None
-    raw_max_output_tokens = (
+    max_output_tokens = _parse_pos_int(
         os.environ.get("PEPSI_CODE_MAX_OUTPUT_TOKENS")
         or effective.get("maxOutputTokens")
         or env.get("PEPSI_CODE_MAX_OUTPUT_TOKENS")
     )
-    max_output_tokens = None
-    if raw_max_output_tokens is not None:
-        try:
-            parsed = int(raw_max_output_tokens)
-            if parsed > 0:
-                max_output_tokens = parsed
-        except (TypeError, ValueError):
-            max_output_tokens = None
-
     fallback_model = (
         os.environ.get("PEPSI_CODE_FALLBACK_MODEL")
         or effective.get("fallbackModel")
         or str(env.get("ANTHROPIC_FALLBACK_MODEL", "")).strip()
         or None
     )
-
-    # Execution/verification settings are shared by CLI and desktop sessions.
-    raw_budget_limit = os.environ.get("PEPSI_CODE_BUDGET_LIMIT") or effective.get("budgetLimitUsd")
-    budget_limit_usd: float | None = None
-    if raw_budget_limit is not None:
-        try:
-            budget_limit_usd = float(raw_budget_limit)
-        except (TypeError, ValueError):
-            budget_limit_usd = None
-
-    raw_max_iterations = os.environ.get("PEPSI_CODE_MAX_ITERATIONS") or effective.get("maxIterations")
-    max_iterations = 3
-    if raw_max_iterations is not None:
-        try:
-            parsed_iterations = int(raw_max_iterations)
-            if parsed_iterations > 0:
-                max_iterations = parsed_iterations
-        except (TypeError, ValueError):
-            pass
-
+    raw_budget = os.environ.get("PEPSI_CODE_BUDGET_LIMIT") or effective.get("budgetLimitUsd")
+    try:
+        budget_limit_usd = float(raw_budget) if raw_budget is not None else None
+    except (TypeError, ValueError):
+        budget_limit_usd = None
+    max_iterations = _parse_pos_int(
+        os.environ.get("PEPSI_CODE_MAX_ITERATIONS") or effective.get("maxIterations"), default=3
+    )
     verifier_enabled = _truthy(os.environ.get("PEPSI_CODE_VERIFIER_ENABLED") or effective.get("verifierEnabled"))
-
     reasoning_effort = os.environ.get("PEPSI_CODE_REASONING_EFFORT") or effective.get("reasoningEffort", "default")
     models = effective.get("models", [])
     if not isinstance(models, list) or any(
@@ -307,35 +241,25 @@ def load_runtime_config(cwd: str | Path | None = None) -> dict[str, Any]:
         for item in models
     ):
         raise ValueError("models must be a list of model IDs or objects with an id")
-    # Capability validation happens after discovery. Providers may add new IDs or effort levels.
     if not isinstance(reasoning_effort, str) or not reasoning_effort or any(c.isspace() for c in reasoning_effort):
         raise ValueError("reasoningEffort must be a non-empty API effort level")
 
     request_limit = effective.get("modelRequestLimit", 200)
     if isinstance(request_limit, bool) or not isinstance(request_limit, int) or request_limit < 1:
         raise ValueError("modelRequestLimit must be a positive integer")
-    subagent_request_limit = effective.get("subagentRequestLimit")
-    if subagent_request_limit is not None and (
-        isinstance(subagent_request_limit, bool)
-        or not isinstance(subagent_request_limit, int)
-        or subagent_request_limit < 1
+    subagent_limit = effective.get("subagentRequestLimit")
+    if subagent_limit is not None and (
+        isinstance(subagent_limit, bool) or not isinstance(subagent_limit, int) or subagent_limit < 1
     ):
         raise ValueError("subagentRequestLimit must be a positive integer")
     task_timeout = effective.get("taskTimeout")
-    if task_timeout is not None and (
-        isinstance(task_timeout, bool)
-        or not isinstance(task_timeout, (int, float))
-        or not math.isfinite(task_timeout)
-        or task_timeout <= 0
-    ):
+    if task_timeout is not None and (not _is_finite_num(task_timeout) or task_timeout <= 0):
         raise ValueError("taskTimeout must be a positive finite duration in seconds")
     sandbox_mode = effective.get("processSandboxMode", "danger-full-access")
     if sandbox_mode not in {"danger-full-access", "workspace-write", "read-only"}:
         raise ValueError("processSandboxMode must be danger-full-access, workspace-write, or read-only")
-    orchestration = validate_orchestration_settings(effective.get("orchestration", {}), request_limit)
-    service = validate_service_settings(effective.get("service", {}))
 
-    runtime = {
+    runtime: dict[str, Any] = {
         "model": model,
         "modelSource": (
             "环境变量 PEPSI_CODE_MODEL"
@@ -348,17 +272,17 @@ def load_runtime_config(cwd: str | Path | None = None) -> dict[str, Any]:
         "models": models,
         "modelsUrl": effective.get("modelsUrl"),
         "fallbackModel": fallback_model,
-        "baseUrl": base_url,
-        "authToken": auth_token,
-        "apiKey": api_key,
+        "baseUrl": str(env.get("ANTHROPIC_BASE_URL", "")).strip() or "https://api.anthropic.com",
+        "authToken": str(env.get("ANTHROPIC_AUTH_TOKEN", "")).strip() or None,
+        "apiKey": str(env.get("ANTHROPIC_API_KEY", "")).strip() or None,
         "maxOutputTokens": max_output_tokens,
         "governance": bool(effective.get("governance", False)),
         "mcpServers": effective.get("mcpServers", {}),
         "budgetLimitUsd": budget_limit_usd,
         "modelRequestLimit": request_limit,
-        "orchestration": orchestration,
-        "service": service,
-        **({"subagentRequestLimit": subagent_request_limit} if subagent_request_limit is not None else {}),
+        "orchestration": validate_orchestration_settings(effective.get("orchestration", {}), request_limit),
+        "service": validate_service_settings(effective.get("service", {})),
+        **({"subagentRequestLimit": subagent_limit} if subagent_limit is not None else {}),
         "repeatToolThresholds": effective.get("repeatToolThresholds", [3, 5, 8]),
         "taskTimeout": task_timeout,
         "processSandboxMode": sandbox_mode,
@@ -404,12 +328,7 @@ def save_scoped_mcp_servers(scope: str, servers: dict[str, Any], cwd: str | Path
     atomic_write_json(target, {"mcpServers": servers}, ensure_ascii=True)
 
 
-# MCP Token 存储（用于 HTTP 传输的 Bearer Token 认证）
-PEPSI_CODE_MCP_TOKENS_PATH = PEPSI_CODE_DIR / "mcp-tokens.json"
-
-
 def read_mcp_tokens() -> dict[str, str]:
-    """读取 MCP 服务器的 Bearer Token 存储。"""
     if not PEPSI_CODE_MCP_TOKENS_PATH.exists():
         return {}
     try:
@@ -420,102 +339,69 @@ def read_mcp_tokens() -> dict[str, str]:
 
 
 def save_mcp_tokens(tokens: dict[str, str]) -> None:
-    """保存 MCP 服务器的 Bearer Token 存储。"""
     PEPSI_CODE_MCP_TOKENS_PATH.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(PEPSI_CODE_MCP_TOKENS_PATH, tokens, ensure_ascii=True)
 
 
 def validate_config(cwd: str | Path | None = None) -> tuple[bool, list[str]]:
-    """验证配置完整性，返回 (是否有效，错误列表)
-
-    检查项：
-    1. 模型名称是否配置
-    2. API key 是否配置
-    3. MCP 配置文件是否合法
-
-    模型是否可用由运行时读取的 API 列表判断，不维护静态模型名称表。
-    """
-    errors: list[str] = []
-    warnings: list[str] = []
-
     try:
         config = load_runtime_config(cwd)
-
-        # 检查 MCP 配置
-        mcp_servers = config.get("mcpServers", {})
-        for name, server in mcp_servers.items():
-            if not server.get("command") and not server.get("url"):
-                errors.append(f"MCP server '{name}' has neither command nor url configured")
-
-        return len(errors) == 0, errors + warnings
-
+        errors = [
+            f"MCP server '{name}' has neither command nor url configured"
+            for name, server in config.get("mcpServers", {}).items()
+            if not server.get("command") and not server.get("url")
+        ]
+        return not errors, errors
     except RuntimeError as e:
-        error_msg = str(e)
-
-        # 提供友好的错误消息
-        if "No model configured" in error_msg:
-            help_msg = (
-                f"Error: {error_msg}\n\n"
-                "How to fix:\n"
+        msg = str(e)
+        if "No model configured" in msg:
+            return False, [
+                f"Error: {msg}\n\nHow to fix:\n"
                 "  1. Set a model ID returned by your provider's /models endpoint\n"
                 "  2. Or edit ~/.pepsi-code/settings.json:\n"
                 '     {"model": "<provider-model-id>"}\n'
-            )
-            errors.append(help_msg)
-
-        elif "No auth configured" in error_msg:
-            help_msg = (
-                f"Error: {error_msg}\n\n"
-                "How to fix:\n"
+            ]
+        if "No auth configured" in msg:
+            return False, [
+                f"Error: {msg}\n\nHow to fix:\n"
                 "  1. Set API key: export ANTHROPIC_API_KEY=<your-provider-key>\n"
                 "  2. Or edit ~/.pepsi-code/settings.json:\n"
                 '     {"env": {"ANTHROPIC_API_KEY": "<your-provider-key>"}}\n'
-            )
-            errors.append(help_msg)
-        else:
-            errors.append(str(e))
-
-        return False, errors
+            ]
+        return False, [msg]
     except Exception as e:
         return False, [f"Unexpected error: {e}"]
 
 
 def format_config_diagnostic(cwd: str | Path | None = None) -> str:
-    """格式化配置诊断信息"""
     is_valid, messages = validate_config(cwd)
-
     lines = ["Configuration Diagnostics", "=" * 40, ""]
-
     if is_valid:
         lines.append("Status: OK")
         if messages:
-            lines.append("")
-            lines.append("Warnings:")
-            for msg in messages:
-                lines.append(f"  ⚠️  {msg}")
+            lines.extend(["", "Warnings:", *(f"  ⚠️  {msg}" for msg in messages)])
     else:
-        lines.append("Status: ERRORS")
-        lines.append("")
-        lines.append("Errors:")
-        for msg in messages:
-            lines.append(f"  ❌ {msg}")
-
-    # 显示当前配置摘要
+        lines.extend(["Status: ERRORS", "", "Errors:", *(f"  ❌ {msg}" for msg in messages)])
     try:
         config = load_runtime_config(cwd)
-        lines.append("")
-        lines.append("Current Configuration")
-        lines.append("-" * 40)
-        lines.append(f"  Model: {config.get('model', 'not set')}")
-        lines.append(f"  Base URL: {config.get('baseUrl', 'not set')}")
-        auth_method = (
+        auth = (
             "ANTHROPIC_AUTH_TOKEN"
             if config.get("authToken")
-            else ("ANTHROPIC_API_KEY" if config.get("apiKey") else "not set")
+            else "ANTHROPIC_API_KEY"
+            if config.get("apiKey")
+            else "not set"
         )
-        lines.append(f"  Auth: {auth_method}")
-        lines.append(f"  MCP Servers: {len(config.get('mcpServers', {}))}")
+        lines.extend(
+            [
+                "",
+                "Current Configuration",
+                "-" * 40,
+                f"  Model: {config.get('model', 'not set')}",
+                f"  Base URL: {config.get('baseUrl', 'not set')}",
+                f"  Auth: {auth}",
+                f"  MCP Servers: {len(config.get('mcpServers', {}))}",
+            ]
+        )
     except (OSError, ValueError, TypeError, RuntimeError) as error:
         logging.getLogger(__name__).debug("Configuration summary unavailable (%s)", type(error).__name__)
-
     return "\n".join(lines)

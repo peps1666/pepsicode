@@ -1,5 +1,3 @@
-"""Build identity is separate from a release version or a successful smoke."""
-
 from __future__ import annotations
 
 import json
@@ -24,8 +22,6 @@ def source_identity(root=None):
             return None
 
     toplevel = git("rev-parse", "--show-toplevel")
-    # A wheel installed under some other checkout must never borrow that
-    # project's commit identity. Editable source checkouts resolve to root.
     sha = git("rev-parse", "HEAD") if toplevel and Path(toplevel).resolve() == root.resolve() else None
     status = git("status", "--porcelain", "--untracked-files=normal") if sha else None
     tag = git("describe", "--exact-match", "--tags", "HEAD") if sha else None
@@ -69,5 +65,4 @@ def write_manifest(root, target):
 def version_description():
     value = build_identity()
     sha = (value.get("git_sha") or "unknown")[:12]
-    dirty = " dirty" if value.get("dirty") else ""
-    return f"pepsicode {VERSION} ({value['channel']}, {sha}{dirty})"
+    return f"pepsicode {VERSION} ({value['channel']}, {sha}{' dirty' if value.get('dirty') else ''})"

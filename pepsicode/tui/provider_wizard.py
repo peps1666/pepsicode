@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 
+from pepsicode.llm.model_settings import model_catalog
 from pepsicode.llm.provider_setup import validate_setup_field
 from pepsicode.llm.providers import DEFAULT_PROVIDER, PROVIDERS
 from pepsicode.tui.chrome import (
@@ -18,9 +19,9 @@ from pepsicode.tui.chrome import (
     TEXT,
     TEXT_FAINT,
     YELLOW,
-    center_box_frame,
+    frame_modal_box,
     paint_row,
-    render_box,
+    picker_window,
     render_divider,
     truncate_plain,
     wrap_text,
@@ -59,9 +60,7 @@ class ProviderWizard:
         self.step = step
         value = self.draft.get(self.current, "")
         self.text = value if isinstance(value, str) else ""
-        self.cursor = len(self.text)
-        self.selected = 0
-        self.error = ""
+        self.cursor, self.selected, self.error = len(self.text), 0, ""
 
 
 def create_provider_wizard(provider: str = DEFAULT_PROVIDER) -> ProviderWizard:
@@ -75,31 +74,24 @@ def create_provider_wizard(provider: str = DEFAULT_PROVIDER) -> ProviderWizard:
             "modelsUrl": "",
         }
     )
-    # Presets already know their name, address and auth; start at the API Key (Alt+← still edits them).
     wizard.move(0 if provider == "custom" else FIELDS.index("apiKey"))
     return wizard
 
 
 def wizard_event(wizard: ProviderWizard, event) -> str | None:
-    """Return probe/save/cancel for the app to perform IO; all editing is local."""
     current = wizard.current
-    from pepsicode.llm.model_settings import model_catalog
-
     models = model_catalog(wizard.candidate) if wizard.candidate else []
     menu = current == "authType" or (current == "model" and bool(models))
     if isinstance(event, KeyEvent):
         if event.name == "escape" or (event.ctrl and event.name == "c"):
             wizard.draft.clear()
-            wizard.candidate = None
-            wizard.text, wizard.cursor = "", 0
+            wizard.candidate, wizard.text, wizard.cursor = None, "", 0
             return "cancel"
         if event.meta and event.name == "left":
             wizard.move(max(0, wizard.step - 1))
-            return None
-        if event.name == "tab" and current == "modelsUrl":
+        elif event.name == "tab" and current == "modelsUrl":
             wizard.no_catalog = not wizard.no_catalog
-            return None
-        if menu and event.name in {"up", "down"}:
+        elif menu and event.name in {"up", "down"}:
             wizard.selected = (wizard.selected + (-1 if event.name == "up" else 1)) % (
                 2 if current == "authType" else len(models)
             )
@@ -110,7 +102,7 @@ def wizard_event(wizard: ProviderWizard, event) -> str | None:
                 wizard.error = "接口返回了空列表，请返回检查 API 地址或账号权限。"
                 return None
             if current == "authType":
-                value: str | bool = ["bearer", "api_key"][wizard.selected]
+                value: str | bool = ("bearer", "api_key")[wizard.selected]
             elif current == "model" and models:
                 value = models[wizard.selected]["id"]
             elif current == "modelsUrl" and wizard.no_catalog:
@@ -138,18 +130,15 @@ def wizard_event(wizard: ProviderWizard, event) -> str | None:
             elif event.ctrl and event.name == "u":
                 wizard.text, wizard.cursor = "", 0
     elif isinstance(event, TextEvent) and not event.ctrl and not event.meta and not menu and current != "review":
-        if any(ord(char) < 32 or ord(char) == 127 for char in event.text):
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in event.text):
             wizard.error = "请粘贴单行内容，不包含控制字符。"
-            return None
-        if len(wizard.text) + len(event.text) <= 4096:
+        elif len(wizard.text) + len(event.text) <= 4096:
             wizard.text = wizard.text[: wizard.cursor] + event.text + wizard.text[wizard.cursor :]
             wizard.cursor += len(event.text)
     return None
 
 
 def render_provider_wizard(wizard: ProviderWizard, cols: int, rows: int) -> list[str]:
-    from pepsicode.llm.model_settings import model_catalog
-
     cols, rows = max(10, cols), max(8, rows)
     box_w = min(max(8, cols - 2), 84)
     content_w = max(4, box_w - 4) if box_w >= 10 else box_w
@@ -157,81 +146,76 @@ def render_provider_wizard(wizard: ProviderWizard, cols: int, rows: int) -> list
     current = wizard.current
     label, hint = LABELS[current]
     title_name = "添加厂商" if wizard.draft.get("provider") == "custom" else f"配置 {wizard.draft.get('name', '')}"
-
     dots = " ".join(f"{BRAND_LIME}●{RESET}" if i <= wizard.step else f"{BORDER}○{RESET}" for i in range(len(FIELDS)))
     lines: list[str] = [f"{dots}  {SUBTLE}Anthropic Messages 兼容{RESET}" if not compact else dots]
     if not compact:
-        lines += [f"{SUBTLE}{line}{RESET}" for line in wrap_text(hint, content_w).splitlines()]
+        lines.extend(f"{SUBTLE}{ln}{RESET}" for ln in wrap_text(hint, content_w).splitlines())
     if wizard.error:
-        lines += [f"{BRIGHT_RED}{line}{RESET}" for line in wrap_text(wizard.error, content_w).splitlines()[:2]]
+        lines.extend(f"{BRIGHT_RED}{ln}{RESET}" for ln in wrap_text(wizard.error, content_w).splitlines()[:2])
     if not compact:
         lines.append(render_divider(content_w))
-
     models = model_catalog(wizard.candidate) if wizard.candidate else []
     if current == "authType":
-        for i, name in enumerate(["Bearer Token（Authorization）", "API Key（x-api-key）"]):
-            if wizard.selected == i:
-                lines.append(
-                    paint_row(
-                        truncate_plain(f"{ACCENT}{BOLD}>{RESET} {BRIGHT_WHITE}{BOLD}{name}{RESET}", content_w),
-                        content_w,
-                        HIGHLIGHT_BG,
-                    )
+        for i, name in enumerate(("Bearer Token（Authorization）", "API Key（x-api-key）")):
+            lines.append(
+                paint_row(
+                    truncate_plain(f"{ACCENT}{BOLD}>{RESET} {BRIGHT_WHITE}{BOLD}{name}{RESET}", content_w),
+                    content_w,
+                    HIGHLIGHT_BG,
                 )
-            else:
-                lines.append(f"  {TEXT}{name}{RESET}")
+                if wizard.selected == i
+                else f"  {TEXT}{name}{RESET}"
+            )
     elif current == "model" and models:
-        footer_overhead = 2 if not compact else 0
-        border_overhead = 2 if box_w >= 10 else 0
-        capacity = max(1, rows - border_overhead - len(lines) - footer_overhead)
-        start = max(0, min(wizard.selected - capacity // 2, len(models) - capacity))
-        for i in range(start, min(len(models), start + capacity)):
-            item = models[i]
-            label_txt = f"{item['name']} ({item['id']})"
-            if wizard.selected == i:
-                row_txt = f"{ACCENT}{BOLD}>{RESET} {BRIGHT_WHITE}{BOLD}{label_txt}{RESET}"
-                lines.append(paint_row(truncate_plain(row_txt, content_w), content_w, HIGHLIGHT_BG))
-            else:
-                lines.append(truncate_plain(f"  {TEXT}{label_txt}{RESET}", content_w))
+        cap = max(1, rows - (2 if box_w >= 10 else 0) - len(lines) - (0 if compact else 2))
+        start, end = picker_window(wizard.selected, len(models), cap)
+        for i in range(start, end):
+            txt = f"{models[i]['name']} ({models[i]['id']})"
+            lines.append(
+                paint_row(
+                    truncate_plain(f"{ACCENT}{BOLD}>{RESET} {BRIGHT_WHITE}{BOLD}{txt}{RESET}", content_w),
+                    content_w,
+                    HIGHLIGHT_BG,
+                )
+                if wizard.selected == i
+                else truncate_plain(f"  {TEXT}{txt}{RESET}", content_w)
+            )
     elif current == "review":
-        lines += [
-            f"{TEXT_FAINT}厂商{RESET}  {BRIGHT_WHITE}{wizard.draft['name']}{RESET}",
-            f"{TEXT_FAINT}地址{RESET}  {CYAN}{wizard.draft['baseUrl']}{RESET}",
-            f"{TEXT_FAINT}鉴权{RESET}  {TEXT}{wizard.draft['authType']}{RESET} {SUBTLE}· Key 已填写（本机配置文件保存）{RESET}",
-            f"{TEXT_FAINT}模型{RESET}  {BRAND_LIME}{wizard.draft['model']}{RESET}",
-            "",
-            f"{BRAND_LIME}▸{RESET} {BRIGHT_WHITE}{BOLD}Enter 保存并使用{RESET}",
-        ]
+        lines.extend(
+            [
+                f"{TEXT_FAINT}厂商{RESET}  {BRIGHT_WHITE}{wizard.draft['name']}{RESET}",
+                f"{TEXT_FAINT}地址{RESET}  {CYAN}{wizard.draft['baseUrl']}{RESET}",
+                f"{TEXT_FAINT}鉴权{RESET}  {TEXT}{wizard.draft['authType']}{RESET} {SUBTLE}· Key 已填写（本机配置文件保存）{RESET}",
+                f"{TEXT_FAINT}模型{RESET}  {BRAND_LIME}{wizard.draft['model']}{RESET}",
+                "",
+                f"{BRAND_LIME}▸{RESET} {BRIGHT_WHITE}{BOLD}Enter 保存并使用{RESET}",
+            ]
+        )
     else:
         if current == "model":
             if wizard.candidate and wizard.candidate.get("_catalogAuthoritative") and not models:
-                lines += [f"{YELLOW}接口返回了空列表，请返回检查 API 地址或账号权限。{RESET}"]
-            notice = wizard.candidate.get("catalogError", "接口未返回模型") if wizard.candidate else ""
-            if notice:
-                lines += [f"{YELLOW}{line}{RESET}" for line in wrap_text(notice, content_w).splitlines()[:2]]
+                lines.append(f"{YELLOW}接口返回了空列表，请返回检查 API 地址或账号权限。{RESET}")
+            if notice := (wizard.candidate.get("catalogError", "接口未返回模型") if wizard.candidate else ""):
+                lines.extend(f"{YELLOW}{ln}{RESET}" for ln in wrap_text(notice, content_w).splitlines()[:2])
             if not wizard.candidate or not wizard.candidate.get("_catalogAuthoritative"):
-                lines += [f"{SUBTLE}请填服务商提供的模型 ID（未验证可用性）：{RESET}"]
-        value = "*" * len(wizard.text) if current == "apiKey" else wizard.text
-        lines += [render_input_prompt(value, wizard.cursor, width=content_w, hint="请输入…")]
+                lines.append(f"{SUBTLE}请填服务商提供的模型 ID（未验证可用性）：{RESET}")
+        val = "*" * len(wizard.text) if current == "apiKey" else wizard.text
+        lines.append(render_input_prompt(val, wizard.cursor, width=content_w, hint="请输入…"))
         if current == "modelsUrl":
-            mode_label = (
+            mode_lbl = (
                 f"{YELLOW}无列表，手动填写模型{RESET}"
                 if wizard.no_catalog
                 else f"{BRAND_LIME}自动发现 / 自定义路径{RESET}"
             )
-            lines += [f" {TEXT_FAINT}列表：{RESET}{mode_label} {SUBTLE}（Tab 切换）{RESET}"]
-
+            lines.append(f" {TEXT_FAINT}列表：{RESET}{mode_lbl} {SUBTLE}（Tab 切换）{RESET}")
     if not compact:
-        lines += [render_divider(content_w), f"{SUBTLE}完成前不会保存；读取列表只发送 GET 请求。{RESET}"]
-
-    boxed = render_box(
+        lines.extend([render_divider(content_w), f"{SUBTLE}完成前不会保存；读取列表只发送 GET 请求。{RESET}"])
+    return frame_modal_box(
         lines,
         box_w,
-        title=f"{BRAND_LIME}◆ {BOLD}{title_name}{RESET}",
-        right_title=f"{SUBTLE}{wizard.step + 1}/{len(FIELDS)} · {label}{RESET}",
+        cols,
+        rows,
+        title=title_name,
+        right_title=f"{wizard.step + 1}/{len(FIELDS)} · {label}",
         footer=f"{SUBTLE}Enter 下一步 · Alt+← 上一步 · Esc 取消{RESET}",
-        border_color=BORDER,
     )
-    if len(boxed) > rows:
-        return [truncate_plain(line, max(1, cols - 1)) for line in boxed[:rows]]
-    return center_box_frame(boxed, cols, rows)

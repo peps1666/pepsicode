@@ -18,6 +18,7 @@ from pepsicode.agents.runner import _persist_trace as _persist_trace
 from pepsicode.agents.runner import _runtime_for_agent as _runtime_for_agent
 from pepsicode.agents.trace import TraceManager
 from pepsicode.tooling import ToolContext, ToolDefinition, ToolRegistry, ToolResult
+from pepsicode.tools._schema import obj_schema, prop, req_str
 
 
 def __getattr__(name: str) -> Any:
@@ -40,19 +41,6 @@ def create_task_tool(
     attempt: dict | None = None,
     worker_runner: Callable | None = None,
 ) -> ToolDefinition:
-    """Build the Task tool.
-
-    ``model_factory(registry) -> ModelAdapter`` lets callers inject a model
-    (tests use a mock).  When omitted and a runtime is configured, a fresh
-    Anthropic adapter bound to the sub-agent's restricted registry is used.
-
-    When ``cost_tracker`` and ``trace_manager`` are provided the sub-agent's
-    token usage and tool calls are recorded -- both on the trace node and on
-    the shared cost tracker so the parent session's budget guard sees them.
-    ``on_tool_start`` / ``on_tool_result`` are forwarded to the sub-agent loop
-    so callers can surface sub-agent progress to the user.
-    """
-
     fallback_trace = trace_manager or TraceManager()
 
     def _validate(input_data: dict) -> dict:
@@ -62,10 +50,7 @@ def create_task_tool(
         if _load_agent_definition(agent_type, cwd) is None:
             available = sorted(set(_AGENT_TYPES) | set(get_default_loader(cwd).list_names()))
             raise ValueError(f"unknown agent_type {agent_type!r}; available agents: {available}")
-        task = input_data.get("task")
-        if not isinstance(task, str) or not task.strip():
-            raise ValueError("task is required")
-        return {"agent_type": agent_type, "task": task.strip()}
+        return {"agent_type": agent_type, "task": req_str(input_data, "task", strip=True)}
 
     def _run(parsed: dict, context: ToolContext) -> ToolResult:
         try:
@@ -85,7 +70,7 @@ def create_task_tool(
                 worker_runner=worker_runner,
                 load_definition=_load_agent_definition,
             )
-        except Exception as error:  # noqa: BLE001 -- preserve the child execution's own recovery records
+        except Exception as error:  # noqa: BLE001
             result = ToolResult(ok=False, output=f"Sub-agent failed: {error}", status="failed")
         if result.details is None:
             result.details = {
@@ -107,17 +92,13 @@ def create_task_tool(
             "can provide independent review. Use for broad codebase "
             "exploration or self-contained subtasks to keep the main context lean."
         ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "agent_type": {
-                    "type": "string",
-                    "description": "Built-in or project/user-defined markdown agent name",
-                },
-                "task": {"type": "string", "description": "Self-contained task description for the sub-agent"},
+        input_schema=obj_schema(
+            {
+                "agent_type": prop("string", "Built-in or project/user-defined markdown agent name"),
+                "task": prop("string", "Self-contained task description for the sub-agent"),
             },
-            "required": ["task"],
-        },
+            ["task"],
+        ),
         validator=_validate,
         run=_run,
     )

@@ -6,43 +6,14 @@ from pathlib import Path
 from typing import Any
 
 from pepsicode.tooling import ToolDefinition, ToolResult
+from pepsicode.tools._schema import enum_opt, int_range, obj_schema, prop, req_str
 
-# ---------------------------------------------------------------------------
-# Database Explorer Helpers
-# ---------------------------------------------------------------------------
-
-
-def _parse_connection_string(conn_string: str) -> dict[str, Any]:
-    """Parse database connection string."""
-    # Support SQLite: sqlite:///path/to/db.db
-    sqlite_match = re.match(r"sqlite:///(.+)", conn_string)
-    if sqlite_match:
-        return {
-            "type": "sqlite",
-            "path": sqlite_match.group(1),
-        }
-
-    # Support SQLite relative path: sqlite://db.db
-    sqlite_relative = re.match(r"sqlite://(.+)", conn_string)
-    if sqlite_relative:
-        return {
-            "type": "sqlite",
-            "path": sqlite_relative.group(1),
-            "relative": True,
-        }
-
-    return {"type": "unknown", "error": f"Unsupported connection string: {conn_string}"}
+_ACTIONS = ("explore", "schema", "query")
 
 
-def _connect_to_db(conn_string: str, cwd: str) -> Any:
-    """Connect to database based on connection string."""
-    parsed = _parse_connection_string(conn_string)
-
-    if parsed["type"] == "sqlite":
-        db_path = Path(parsed["path"])
-        if parsed.get("relative"):
-            db_path = Path(cwd) / parsed["path"]
-
+def _connect_to_db(conn_string: str, cwd: str) -> tuple[Any, str | None]:
+    if m := re.match(r"sqlite://(/)(.+)|sqlite://(.+)", conn_string):
+        db_path = Path(m.group(2)) if m.group(1) else Path(cwd) / m.group(3)
         from pepsicode.execution.runtime import current_scope
         from pepsicode.tooling import ToolContext
         from pepsicode.workspace import resolve_tool_path
@@ -51,288 +22,136 @@ def _connect_to_db(conn_string: str, cwd: str) -> Any:
         db_path = resolve_tool_path(
             ToolContext(cwd, permissions=scope.permissions if scope else None, execution=scope), str(db_path), "read"
         )
-
         if not db_path.exists():
             return None, f"Database file not found: {db_path}"
-
         try:
             conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
             conn.row_factory = sqlite3.Row
             return conn, None
         except Exception as e:
             return None, f"Connection failed: {e}"
-
-    return None, f"Unsupported database type: {parsed['type']}"
-
-
-def _get_table_list(conn: Any) -> list[str]:
-    """Get list of all tables in database."""
-    cursor = conn.cursor()
-    cursor.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-    return [row[0] for row in cursor.fetchall()]
+    return None, "Unsupported database type: unknown"
 
 
-def _get_table_schema(conn: Any, table_name: str) -> list[dict[str, Any]]:
-    """Get schema information for a table."""
-    cursor = conn.cursor()
-    cursor.execute(f"PRAGMA table_info({table_name})")
-
-    columns = []
-    for row in cursor.fetchall():
-        columns.append(
-            {
-                "cid": row[0],
-                "name": row[1],
-                "type": row[2],
-                "notnull": bool(row[3]),
-                "default": row[4],
-                "pk": bool(row[5]),
-            }
-        )
-
-    return columns
+def _table_meta(conn: Any, table_name: str) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
+    cols = [
+        {"cid": r[0], "name": r[1], "type": r[2], "notnull": bool(r[3]), "default": r[4], "pk": bool(r[5])}
+        for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    ]
+    count = int(conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0])
+    idxs = [
+        {"seq": r[0], "name": r[1], "unique": bool(r[2])}
+        for r in conn.execute(f"PRAGMA index_list({table_name})").fetchall()
+    ]
+    return cols, count, idxs
 
 
-def _get_table_row_count(conn: Any, table_name: str) -> int:
-    """Get row count for a table."""
-    cursor = conn.cursor()
-    cursor.execute(f"SELECT COUNT(*) FROM {table_name}")
-    count: int = cursor.fetchone()[0]
-    return count
-
-
-def _get_table_indexes(conn: Any, table_name: str) -> list[dict[str, Any]]:
-    """Get indexes for a table."""
-    cursor = conn.cursor()
-    cursor.execute(f"PRAGMA index_list({table_name})")
-
-    indexes = []
-    for row in cursor.fetchall():
-        indexes.append(
-            {
-                "seq": row[0],
-                "name": row[1],
-                "unique": bool(row[2]),
-            }
-        )
-
-    return indexes
-
-
-def _format_schema_output(tables: list[str], schemas: dict, row_counts: dict, indexes: dict) -> str:
-    """Format database schema as readable output."""
-    lines = ["\U0001f4ca Database Schema", "=" * 60, ""]
-    lines.append(f"Tables: {len(tables)}")
-    lines.append("")
-
-    for table_name in tables:
-        lines.append(f"\U0001f4c1 {table_name}")
-        lines.append(f"  Rows: {row_counts.get(table_name, 'N/A')}")
-        lines.append("")
-
-        # Columns
-        columns = schemas.get(table_name, [])
-        if columns:
-            lines.append("  Columns:")
-            for col in columns:
-                pk_marker = " 🔑" if col["pk"] else ""
-                nullable = "" if col["notnull"] else " (nullable)"
-                default = f" = {col['default']}" if col["default"] is not None else ""
-                lines.append(f"    {col['name']}: {col['type']}{pk_marker}{nullable}{default}")
-
-        # Indexes
-        table_indexes = indexes.get(table_name, [])
-        if table_indexes:
-            lines.append("")
-            lines.append("  Indexes:")
-            for idx in table_indexes:
-                unique = "UNIQUE " if idx["unique"] else ""
-                lines.append(f"    {unique}{idx['name']}")
-
-        lines.append("")
-        lines.append("-" * 60)
-        lines.append("")
-
-    return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# Tool Implementation
-# ---------------------------------------------------------------------------
+def _format_columns_and_indexes(cols: list[dict[str, Any]], idxs: list[dict[str, Any]], indent: str) -> list[str]:
+    lines: list[str] = []
+    if cols:
+        lines.append(f"{indent}Columns:")
+        for c in cols:
+            pk = " 🔑" if c["pk"] else ""
+            nullable = "" if c["notnull"] else " (nullable)"
+            default = f" = {c['default']}" if c["default"] is not None else ""
+            lines.append(f"{indent}  {c['name']}: {c['type']}{pk}{nullable}{default}")
+    if idxs:
+        lines.extend(["", f"{indent}Indexes:"])
+        lines.extend(f"{indent}  {'UNIQUE ' if idx['unique'] else ''}{idx['name']}" for idx in idxs)
+    return lines
 
 
 def _validate(input_data: dict) -> dict:
-    connection = input_data.get("connection")
-    if not isinstance(connection, str) or not connection:
-        raise ValueError("connection is required")
-
-    action = input_data.get("action", "explore")
-    if action not in ("explore", "query", "schema"):
-        raise ValueError("action must be one of: explore, query, schema")
-
+    connection = req_str(input_data, "connection")
+    action = enum_opt(input_data, "action", ("explore", "query", "schema"), "explore")
     query = input_data.get("query")
     if action == "query" and (not isinstance(query, str) or not query.strip()):
         raise ValueError("query is required when action is 'query'")
-
-    table = input_data.get("table")
-    limit = int(input_data.get("limit", 100))
-    if limit < 1 or limit > 1000:
-        raise ValueError("limit must be between 1 and 1000")
-
     return {
         "connection": connection,
         "action": action,
         "query": query,
-        "table": table,
-        "limit": limit,
+        "table": input_data.get("table"),
+        "limit": int_range(input_data, "limit", 1, 1000, 100),
     }
 
 
 def _run(input_data: dict, context) -> ToolResult:
-    """Explore database structure or run queries."""
-    connection = input_data["connection"]
-    action = input_data["action"]
-    query = input_data.get("query")
-    table = input_data.get("table")
-    limit = input_data["limit"]
-    cwd = context.cwd
-
-    # Connect to database
-    conn, error = _connect_to_db(connection, cwd)
+    action, query, table, limit = (
+        input_data["action"],
+        input_data.get("query"),
+        input_data.get("table"),
+        input_data["limit"],
+    )
+    conn, error = _connect_to_db(input_data["connection"], context.cwd)
     if error:
         return ToolResult(ok=False, output=f"鉂?{error}")
-
     try:
+        tables = [
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()
+        ]
         if action == "explore":
-            # Get all tables with schema
-            tables = _get_table_list(conn)
-
             if not tables:
-                return ToolResult(
-                    ok=True,
-                    output="📭 Database exists but contains no tables.",
+                return ToolResult(ok=True, output="📭 Database exists but contains no tables.")
+            lines = ["\U0001f4ca Database Schema", "=" * 60, "", f"Tables: {len(tables)}", ""]
+            for name in tables:
+                cols, count, idxs = _table_meta(conn, name)
+                lines.extend(
+                    [
+                        f"\U0001f4c1 {name}",
+                        f"  Rows: {count}",
+                        "",
+                        *_format_columns_and_indexes(cols, idxs, "  "),
+                        "",
+                        "-" * 60,
+                        "",
+                    ]
                 )
-
-            # Get schema for all tables
-            schemas = {}
-            row_counts = {}
-            indexes = {}
-
-            for table_name in tables:
-                schemas[table_name] = _get_table_schema(conn, table_name)
-                row_counts[table_name] = _get_table_row_count(conn, table_name)
-                indexes[table_name] = _get_table_indexes(conn, table_name)
-
-            output = _format_schema_output(tables, schemas, row_counts, indexes)
-            return ToolResult(ok=True, output=output)
-
-        elif action == "schema":
-            # Get schema for specific table
+            return ToolResult(ok=True, output="\n".join(lines))
+        if action == "schema":
             if not table:
-                return ToolResult(
-                    ok=False,
-                    output="鉂?'table' parameter is required when action is 'schema'",
-                )
-
-            tables = _get_table_list(conn)
+                return ToolResult(ok=False, output="鉂?'table' parameter is required when action is 'schema'")
             if table not in tables:
                 return ToolResult(
-                    ok=False,
-                    output=f"鉂?Table '{table}' not found. Available tables: {', '.join(tables)}",
+                    ok=False, output=f"鉂?Table '{table}' not found. Available tables: {', '.join(tables)}"
                 )
-
-            table_schema = _get_table_schema(conn, table)
-            row_count = _get_table_row_count(conn, table)
-            table_indexes = _get_table_indexes(conn, table)
-
-            lines = [f"\U0001f4c1 Table Schema: {table}", "=" * 60, ""]
-            lines.append(f"Rows: {row_count}")
-            lines.append("")
-            lines.append("Columns:")
-
-            for col in table_schema:
-                pk_marker = " 🔑" if col["pk"] else ""
-                nullable = "" if col["notnull"] else " (nullable)"
-                default = f" = {col['default']}" if col["default"] is not None else ""
-                lines.append(f"  {col['name']}: {col['type']}{pk_marker}{nullable}{default}")
-
-            if table_indexes:
-                lines.append("")
-                lines.append("Indexes:")
-                for idx in table_indexes:
-                    unique = "UNIQUE " if idx["unique"] else ""
-                    lines.append(f"  {unique}{idx['name']}")
-
+            cols, count, idxs = _table_meta(conn, table)
+            lines = [f"\U0001f4c1 Table Schema: {table}", "=" * 60, "", f"Rows: {count}", ""]
+            if not cols:
+                lines.append("Columns:")
+            lines.extend(_format_columns_and_indexes(cols, idxs, ""))
             return ToolResult(ok=True, output="\n".join(lines))
-
-        elif action == "query":
-            # Execute custom query
+        if action == "query":
             if not query:
-                return ToolResult(
-                    ok=False,
-                    output="鉂?'query' parameter is required when action is 'query'",
-                )
-
-            # Security: only allow SELECT statements
+                return ToolResult(ok=False, output="鉂?'query' parameter is required when action is 'query'")
             if not query.strip().upper().startswith("SELECT"):
-                return ToolResult(
-                    ok=False,
-                    output="鉂?Only SELECT queries are allowed for safety.",
-                )
-
-            # Add LIMIT if not present
+                return ToolResult(ok=False, output="鉂?Only SELECT queries are allowed for safety.")
             if "LIMIT" not in query.upper():
                 query = f"{query.rstrip(';')} LIMIT {limit}"
-
             try:
-                cursor = conn.cursor()
-                cursor.execute(query)
-                rows = cursor.fetchall()
-                columns = [description[0] for description in cursor.description]
-
+                cursor = conn.execute(query)
+                rows, columns = cursor.fetchall(), [d[0] for d in cursor.description]
             except Exception as e:
-                return ToolResult(
-                    ok=False,
-                    output=f"鉂?Query failed: {e}\n\nQuery: {query}",
-                )
-
-            # Format results
-            lines = ["\U0001f4ca Query Results", "=" * 60, ""]
-            lines.append(f"Rows returned: {len(rows)}")
-            lines.append(f"Columns: {', '.join(columns)}")
-            lines.append("")
-
+                return ToolResult(ok=False, output=f"鉂?Query failed: {e}\n\nQuery: {query}")
+            lines = [
+                "\U0001f4ca Query Results",
+                "=" * 60,
+                "",
+                f"Rows returned: {len(rows)}",
+                f"Columns: {', '.join(columns)}",
+                "",
+            ]
             if rows:
-                # Calculate column widths
-                col_widths = {col: len(col) for col in columns}
-                row_strs = []
-
-                for row in rows[:50]:  # Limit display to 50 rows
-                    row_dict = dict(row)
-                    row_strs.append(row_dict)
-
-                    for col in columns:
-                        col_widths[col] = max(col_widths[col], len(str(row_dict.get(col, ""))[:50]))
-
-                # Print header
-                header = " | ".join(col.ljust(min(col_widths[col], 20)) for col in columns)
-                lines.append(header)
-                lines.append("-" * len(header))
-
-                # Print rows
-                for row_dict in row_strs:
-                    row_str = " | ".join(
-                        str(row_dict.get(col, ""))[:50].ljust(min(col_widths[col], 20)) for col in columns
-                    )
-                    lines.append(row_str)
-
+                row_dicts = [dict(r) for r in rows[:50]]
+                widths = {c: min(max(len(c), *(len(str(r.get(c, ""))[:50]) for r in row_dicts)), 20) for c in columns}
+                header = " | ".join(c.ljust(widths[c]) for c in columns)
+                lines.extend([header, "-" * len(header)])
+                lines.extend(" | ".join(str(r.get(c, ""))[:50].ljust(widths[c]) for c in columns) for r in row_dicts)
                 if len(rows) > 50:
                     lines.append(f"\n... ({len(rows) - 50} more rows)")
             else:
                 lines.append("(No rows returned)")
-
             return ToolResult(ok=True, output="\n".join(lines))
-
         return ToolResult(ok=False, output=f"Unknown action: {action}")
     finally:
         conn.close()
@@ -341,24 +160,16 @@ def _run(input_data: dict, context) -> ToolResult:
 db_explorer_tool = ToolDefinition(
     name="db_explorer",
     description="Explore SQLite database structure and run read-only queries. Supports exploring all tables, viewing schemas, and executing SELECT queries with result formatting.",
-    input_schema={
-        "type": "object",
-        "properties": {
-            "connection": {
-                "type": "string",
-                "description": "Database connection string (e.g., 'sqlite:///app.db' or 'sqlite://app.db')",
-            },
-            "action": {
-                "type": "string",
-                "enum": ["explore", "schema", "query"],
-                "description": "Action to perform (default: explore)",
-            },
-            "query": {"type": "string", "description": "SQL SELECT query (required when action is 'query')"},
-            "table": {"type": "string", "description": "Table name (required when action is 'schema')"},
-            "limit": {"type": "number", "description": "Maximum rows to return (default: 100, max: 1000)"},
+    input_schema=obj_schema(
+        {
+            "connection": prop("string", "Database connection string (e.g., 'sqlite:///app.db' or 'sqlite://app.db')"),
+            "action": prop("string", "Action to perform (default: explore)", enum=list(_ACTIONS)),
+            "query": prop("string", "SQL SELECT query (required when action is 'query')"),
+            "table": prop("string", "Table name (required when action is 'schema')"),
+            "limit": prop("number", "Maximum rows to return (default: 100, max: 1000)"),
         },
-        "required": ["connection"],
-    },
+        ["connection"],
+    ),
     validator=_validate,
     run=_run,
 )

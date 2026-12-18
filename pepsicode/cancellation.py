@@ -1,10 +1,8 @@
-"""Cooperative cancellation shared by a turn, its model calls and tools."""
-
 from __future__ import annotations
 
 import socket
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from functools import wraps
 
@@ -20,16 +18,14 @@ def cancellation_event() -> threading.Event | None:
 
 
 def raise_if_cancelled() -> None:
-    event = cancellation_event()
-    if event is not None and event.is_set():
+    if (event := cancellation_event()) is not None and event.is_set():
         raise TurnCancelledError("Task stopped by user.")
 
 
 def cancellable_turn(function):
     @wraps(function)
     def wrapped(*args, **kwargs):
-        event = kwargs.get("cancellation_event") or cancellation_event()
-        token = _current_event.set(event)
+        token = _current_event.set(kwargs.get("cancellation_event") or cancellation_event())
         try:
             return function(*args, **kwargs)
         finally:
@@ -40,28 +36,17 @@ def cancellable_turn(function):
 
 @contextmanager
 def cancellable_response(response):
-    """Interrupt a blocked HTTP body read when a turn is stopped.
-
-    Opening a connection still uses urllib's connection timeout. Once headers
-    arrive, shutdown wakes a blocked socket read before closing the response.
-    """
-    event = cancellation_event()
-    finished = threading.Event()
+    event, finished = cancellation_event(), threading.Event()
 
     def interrupt():
         while not finished.wait(0.05):
             if event.is_set():
                 raw = getattr(getattr(response, "fp", None), "raw", None)
-                connection = getattr(raw, "_sock", None)
-                if connection is not None:
-                    try:
-                        connection.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-                try:
+                if (conn := getattr(raw, "_sock", None)) is not None:
+                    with suppress(OSError):
+                        conn.shutdown(socket.SHUT_RDWR)
+                with suppress(OSError):
                     response.close()
-                except OSError:
-                    pass
                 return
 
     watcher = None
@@ -79,7 +64,5 @@ def cancellable_response(response):
         finished.set()
         if watcher is not None:
             watcher.join(timeout=0.2)
-        try:
+        with suppress(OSError):
             response.close()
-        except OSError:
-            pass

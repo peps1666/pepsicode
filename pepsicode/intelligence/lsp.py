@@ -1,5 +1,3 @@
-"""Bounded stdio LSP client. Servers are started only when a tool needs them."""
-
 from __future__ import annotations
 
 import json
@@ -39,6 +37,12 @@ DEFAULT_SERVERS: dict[str, list[tuple[str, list[str]]]] = {
     "go": [("gopls", [])],
     "rust": [("rust-analyzer", [])],
 }
+_ACTION_METHODS = {
+    "symbols": "documentSymbol",
+    "definition": "definition",
+    "references": "references",
+    "rename": "rename",
+}
 
 
 def language_for(path: Path) -> str:
@@ -50,14 +54,11 @@ def document_key(uri: str) -> str:
 
 
 def document_lines(text: str) -> list[str]:
-    # LSP line endings are CRLF, CR or LF. Unicode separators and form-feed
-    # inside literals are ordinary document characters, not extra lines.
     parts = re.split(r"(\r\n|\r|\n)", text)
-    return [parts[index] + (parts[index + 1] if index + 1 < len(parts) else "") for index in range(0, len(parts), 2)]
+    return [parts[i] + (parts[i + 1] if i + 1 < len(parts) else "") for i in range(0, len(parts), 2)]
 
 
 def position(text: str, line: int, column: int) -> dict:
-    """Convert user-facing 1-based Unicode columns to LSP UTF-16 positions."""
     lines = document_lines(text)
     if not 1 <= line <= len(lines) or not 1 <= column <= len(lines[line - 1].rstrip("\r\n")) + 1:
         raise ValueError("line or column is outside the document")
@@ -71,14 +72,15 @@ def offset(text: str, location: dict) -> int:
         raise ValueError("Invalid edit line")
     if isinstance(character, bool) or not isinstance(character, int) or character < 0:
         raise ValueError("Invalid edit character")
-    units = 0
-    for index, char in enumerate(lines[line].rstrip("\r\n")):
+    units, body = 0, lines[line].rstrip("\r\n")
+    prefix = sum(map(len, lines[:line]))
+    for idx, ch in enumerate(body):
         if units == character:
-            return sum(map(len, lines[:line])) + index
-        units += len(char.encode("utf-16-le")) // 2
+            return prefix + idx
+        units += len(ch.encode("utf-16-le")) // 2
     if units != character:
         raise ValueError("Edit splits a UTF-16 character or exceeds the line")
-    return sum(map(len, lines[:line])) + len(lines[line].rstrip("\r\n"))
+    return prefix + len(body)
 
 
 class LspUnavailableError(RuntimeError):
@@ -99,9 +101,7 @@ class LspClient:
     ) -> None:
         self.root = root
         executable = shutil.which(command[0]) or command[0]
-        # pylsp imports its configured preload modules during initialize.
-        default_startup_timeout = 75 if Path(executable).stem.casefold() == "pylsp" else 20
-        initialize_timeout = default_startup_timeout if timeout is None else timeout
+        initialize_timeout = (75 if Path(executable).stem.casefold() == "pylsp" else 20) if timeout is None else timeout
         timeout = 15 if timeout is None else timeout
         if (
             isinstance(timeout, bool)
@@ -110,21 +110,20 @@ class LspClient:
             or timeout <= 0
         ):
             raise ValueError("Language server timeout must be a positive finite number")
-        self.timeout = float(timeout)
         if settings is not None and not isinstance(settings, dict):
             raise ValueError("Language server settings must be an object")
-        self.settings = settings or {}
-        self.language_for = language_resolver or language_for
+        self.timeout, self.settings, self.language_for = (
+            float(timeout),
+            settings or {},
+            language_resolver or language_for,
+        )
         self.capabilities: dict = {}
-        self._lock = threading.RLock()
-        self._document_lock = threading.Lock()
-        self._write_lock = threading.Lock()
+        self._lock, self._document_lock, self._write_lock = threading.RLock(), threading.Lock(), threading.Lock()
         self._pending: dict[int, Future] = {}
-        self._next_id = 0
+        self._next_id, self._closed = 0, False
         self._documents: dict[str, tuple[str, int]] = {}
         self.diagnostics: dict[str, tuple[int | None, list]] = {}
         self._diagnostics_changed = threading.Condition()
-        self._closed = False
         argv = [executable, *command[1:]]
         if os.name == "nt" and Path(executable).suffix.lower() in {".cmd", ".bat"}:
             argv = ["cmd", "/d", "/s", "/c", subprocess.list2cmdline(argv)]
@@ -178,6 +177,31 @@ class LspClient:
     def notify(self, method: str, params: dict) -> None:
         self._send({"jsonrpc": "2.0", "method": method, "params": params})
 
+    def _handle_server_request(self, method: str, message: dict) -> None:
+        msg_id = message["id"]
+        if method == "workspace/configuration":
+            values = []
+            for item in message.get("params", {}).get("items", []):
+                value: Any = self.settings
+                for part in item.get("section", "").split("."):
+                    value = value.get(part, {}) if isinstance(value, dict) else {}
+                values.append(value)
+            self._send({"jsonrpc": "2.0", "id": msg_id, "result": values})
+        elif method == "workspace/applyEdit":
+            self._send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {"applied": False, "failureReason": "Edits require an explicit rename_symbol tool call"},
+                }
+            )
+        elif method in {"client/registerCapability", "window/workDoneProgress/create"}:
+            self._send({"jsonrpc": "2.0", "id": msg_id, "result": None})
+        else:
+            self._send(
+                {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "Unsupported client request"}}
+            )
+
     def _read(self) -> None:
         stdout = self.process.stdout
         try:
@@ -189,8 +213,8 @@ class LspClient:
                         raise EOFError("Language server exited")
                     if line in {b"\r\n", b"\n"}:
                         break
-                    key, separator, value = line.decode("ascii").partition(":")
-                    if not separator:
+                    key, sep, value = line.decode("ascii").partition(":")
+                    if not sep:
                         raise ValueError("Invalid LSP header")
                     headers[key.lower()] = value.strip()
                 length = int(headers.get("content-length", 0))
@@ -210,35 +234,7 @@ class LspClient:
                         )
                         self._diagnostics_changed.notify_all()
                 elif method and "id" in message:
-                    if method == "workspace/configuration":
-                        values = []
-                        for item in message.get("params", {}).get("items", []):
-                            value = self.settings
-                            for part in item.get("section", "").split("."):
-                                value = value.get(part, {}) if isinstance(value, dict) else {}
-                            values.append(value)
-                        self._send({"jsonrpc": "2.0", "id": message["id"], "result": values})
-                    elif method == "workspace/applyEdit":
-                        self._send(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": message["id"],
-                                "result": {
-                                    "applied": False,
-                                    "failureReason": "Edits require an explicit rename_symbol tool call",
-                                },
-                            }
-                        )
-                    elif method in {"client/registerCapability", "window/workDoneProgress/create"}:
-                        self._send({"jsonrpc": "2.0", "id": message["id"], "result": None})
-                    else:
-                        self._send(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": message["id"],
-                                "error": {"code": -32601, "message": "Unsupported client request"},
-                            }
-                        )
+                    self._handle_server_request(method, message)
                 elif "id" in message:
                     with self._lock:
                         future = self._pending.pop(message["id"], None)
@@ -257,8 +253,6 @@ class LspClient:
                 if not future.done():
                     future.set_exception(LspUnavailableError(str(error)))
         finally:
-            # The reader owns stdout so shutdown cannot block on a buffered
-            # stream lock if another process still holds the pipe open.
             if stdout is not None:
                 with suppress(OSError):
                     stdout.close()
@@ -277,8 +271,7 @@ class LspClient:
                     with suppress(OSError):
                         self.notify("$/cancelRequest", {"id": request_id})
                     raise TurnCancelledError("Code intelligence request cancelled")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if (remaining := deadline - time.monotonic()) <= 0:
                     with suppress(OSError):
                         self.notify("$/cancelRequest", {"id": request_id})
                     raise LspUnavailableError(f"Language server timed out during {method}")
@@ -291,8 +284,7 @@ class LspClient:
                 self._pending.pop(request_id, None)
 
     def open_document(self, path: Path) -> tuple[str, str]:
-        text = path.read_bytes().decode("utf-8")
-        uri = path.as_uri()
+        text, uri = path.read_bytes().decode("utf-8"), path.as_uri()
         key = document_key(uri)
         previous = self._documents.get(key)
         if previous is None or previous[0] != text:
@@ -320,7 +312,6 @@ class LspClient:
         return uri, text
 
     def query(self, action: str, path: Path, line: int, column: int, context, new_name: str = ""):
-        # didOpen/didChange and a subsequent request must observe the same document.
         with self._document_lock:
             uri, text = self.open_document(path)
             key = document_key(uri)
@@ -333,8 +324,7 @@ class LspClient:
                     while key not in self.diagnostics:
                         if context.cancellation_event is not None and context.cancellation_event.is_set():
                             raise TurnCancelledError("Code intelligence request cancelled")
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
+                        if (remaining := deadline - time.monotonic()) <= 0:
                             return {
                                 "status": "not_available",
                                 "reason": "Language server has not published diagnostics for this document",
@@ -344,29 +334,22 @@ class LspClient:
                     if version is not None and version != self._documents[key][1]:
                         return {"status": "not_available", "reason": "Diagnostics are for an older document version"}
                     return {"kind": "full", "items": items}
-            method = {
-                "symbols": "documentSymbol",
-                "definition": "definition",
-                "references": "references",
-                "rename": "rename",
-            }[action]
             if action != "symbols":
                 params["position"] = position(text, line, column)
             if action == "references":
                 params["context"] = {"includeDeclaration": True}
             if action == "rename":
                 params["newName"] = new_name
-            return self.request(f"textDocument/{method}", params, context.cancellation_event)
+            return self.request(f"textDocument/{_ACTION_METHODS[action]}", params, context.cancellation_event)
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         if self._job is not None:
-            with suppress(OSError):
-                self._job.terminate()
-            with suppress(OSError):
-                self._job.close()
+            for fn in (self._job.terminate, self._job.close):
+                with suppress(OSError):
+                    fn()
         elif (killpg := getattr(os, "killpg", None)) is not None:
             with suppress(ProcessLookupError):
                 killpg(self.process.pid, signal.SIGTERM)
@@ -400,7 +383,7 @@ class LanguageServers:
                 continue
             extensions = config.get("extensions", [])
             if not isinstance(extensions, list) or not all(
-                isinstance(ext, str) and ext.startswith(".") and len(ext) > 1 and not any(char in ext for char in "/\\")
+                isinstance(ext, str) and ext.startswith(".") and len(ext) > 1 and not any(c in ext for c in "/\\")
                 for ext in extensions
             ):
                 raise ValueError("Language server extensions must be an array such as ['.cs', '.csx']")
@@ -432,21 +415,18 @@ class LanguageServers:
                 return existing
             if existing is not None:
                 existing.close()
-            argv: list[str] | None
             if isinstance(config, dict) and "command" in config:
-                command = config.get("command")
-                args = config.get("args", [])
+                command, args = config.get("command"), config.get("args", [])
                 if (
                     not isinstance(command, str)
                     or not command
                     or not isinstance(args, list)
-                    or not all(isinstance(arg, str) for arg in args)
+                    or not all(isinstance(a, str) for a in args)
                 ):
                     raise ValueError("Language server requires a command string and an args array")
                 argv = [command, *args]
             else:
-                choices = DEFAULT_SERVERS.get(family, [])
-                argv = next(([command, *args] for command, args in choices if shutil.which(command)), None)
+                argv = next(([cmd, *args] for cmd, args in DEFAULT_SERVERS.get(family, []) if shutil.which(cmd)), None)
                 if argv is None:
                     raise LspUnavailableError(
                         f"No installed language server for {language}; configure languageServers or install one"
@@ -454,12 +434,12 @@ class LanguageServers:
                 config = config or {}
                 if "args" in config:
                     args = config["args"]
-                    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+                    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
                         raise ValueError("Language server args must be an array of strings")
                     argv = [argv[0], *args]
             environment = config.get("env", {})
             if not isinstance(environment, dict) or not all(
-                isinstance(key, str) and isinstance(value, str) for key, value in environment.items()
+                isinstance(k, str) and isinstance(v, str) for k, v in environment.items()
             ):
                 raise ValueError("Language server env must map strings to strings")
             timeout = config.get("timeout", 15)

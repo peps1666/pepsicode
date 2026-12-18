@@ -42,11 +42,8 @@ logger = get_logger("server")
 
 
 def app_attr(name: str, default: Any) -> Any:
-    """Resolve patchable server symbols via ``pepsicode.server.app`` for test compatibility."""
     app_mod = sys.modules.get("pepsicode.server.app")
-    if app_mod is not None and hasattr(app_mod, name):
-        return getattr(app_mod, name)
-    return default
+    return getattr(app_mod, name) if app_mod is not None and hasattr(app_mod, name) else default
 
 
 def server_runtime_factories() -> RuntimeFactories:
@@ -65,16 +62,8 @@ def server_runtime_factories() -> RuntimeFactories:
 
 
 class ConnectionSession:
-    """Per-connection view of the attached :class:`ClientSession`.
-
-    Interactive mode attaches exactly one session created for the connection;
-    service mode attaches a resident session owned by the service host, so
-    the same object must be re-bound on every request.
-    """
-
     def __init__(self, session: ClientSession | None = None, *, orchestration: bool = True) -> None:
-        self.session = session
-        self.orchestration = orchestration
+        self.session, self.orchestration = session, orchestration
 
 
 class ClientSession:
@@ -85,18 +74,14 @@ class ClientSession:
         self.session_data: SessionData | None = None
         self.messages: list[ChatMessage] = []
         self.runtime: dict[str, Any] | None = None
-        self.model: Any = None
-        self.tools: Any = None
+        self.model = self.tools = self.hook_engine = self.memory_manager = None
         self.permissions: PermissionManager | None = None
-        self.hook_engine: Any = None
         self.context_manager: ContextManager | None = None
         self.cost_tracker: CostTracker | None = None
         self.trace_manager: TraceManager | None = None
-        self.memory_manager: Any = None
         self._turn_lock = asyncio.Lock()
         self._current_turn_task: asyncio.Future[Any] | None = None
-        self._worker_active = threading.Event()
-        self._cancellation_event = threading.Event()
+        self._worker_active, self._cancellation_event = threading.Event(), threading.Event()
         self._provider_setup: dict[str, Any] | None = None
         self._closing = False
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -114,23 +99,7 @@ class ClientSession:
             raise RuntimeError("Session not initialized. Call session/create first.")
         return self.permissions
 
-    def require_tools(self) -> Any:
-        if self.tools is None:
-            raise RuntimeError("Session not initialized. Call session/create first.")
-        return self.tools
-
-    def require_trace_manager(self) -> TraceManager:
-        if self.trace_manager is None:
-            raise RuntimeError("Session not initialized. Call session/create first.")
-        return self.trace_manager
-
-    def require_cost_tracker(self) -> CostTracker:
-        if self.cost_tracker is None:
-            raise RuntimeError("Session not initialized. Call session/create first.")
-        return self.cost_tracker
-
     def initialize(self, *, force: bool = False) -> None:
-        """Initialize workspace-bound services, rebuilding them when requested."""
         if self.tools is not None and not force:
             return
         if self.tools is not None:
@@ -138,32 +107,24 @@ class ClientSession:
                 self.tools.dispose()
             except Exception as error:  # noqa: BLE001
                 logger.warning("Failed to dispose tools while switching workspace: %s", error)
-
-        self.messages = []
-        self._provider_setup = None
-        self.runtime = None
-        self.model = None
-        self.tools = None
-        self.permissions = None
-        self.hook_engine = None
-        self.context_manager = None
-        self.cost_tracker = None
-        self.trace_manager = None
-        self.memory_manager = None
+        self.messages, self._provider_setup = [], None
         services = assemble_runtime(
             self.cwd,
             factories=server_runtime_factories(),
-            config_failed=lambda error: logger.warning("Failed to load runtime config: %s", error),
+            config_failed=lambda err: logger.warning("Failed to load runtime config: %s", err),
         )
-        self.runtime = services.runtime
-        self.cost_tracker = services.cost_tracker
-        self.trace_manager = services.trace_manager
-        self.tools = services.tools
-        self.permissions = services.permissions
-        self.hook_engine = services.hook_engine
-        self.model = services.model
-        self.context_manager = services.context_manager
-        self.memory_manager = services.memory_manager
+        for attr in (
+            "runtime",
+            "cost_tracker",
+            "trace_manager",
+            "tools",
+            "permissions",
+            "hook_engine",
+            "model",
+            "context_manager",
+            "memory_manager",
+        ):
+            setattr(self, attr, getattr(services, attr))
         self.session_data = create_new_session(self.cwd)
         self.input_queue.bind_session(self.session_data)
         self._rebuild_system_prompt()
@@ -189,27 +150,18 @@ class ClientSession:
             plan_file_path=self.permissions.plan_file_path,
             dynamic_sections=[],
         )
-        presentation = profile_prompt(profile)
-        if presentation:
+        if presentation := profile_prompt(profile):
             prompt += "\n\n" + presentation
-        # Replace existing system prompt or prepend
+        sys_msg: ChatMessage = {
+            "role": "system",
+            "content": prompt,
+            "_prompt_format": PROMPT_FORMAT_VERSION,
+            "_prompt_profile": profile,
+        }
         if self.messages and self.messages[0].get("role") == "system":
-            self.messages[0] = {
-                "role": "system",
-                "content": prompt,
-                "_prompt_format": PROMPT_FORMAT_VERSION,
-                "_prompt_profile": profile,
-            }
+            self.messages[0] = sys_msg
         else:
-            self.messages.insert(
-                0,
-                {
-                    "role": "system",
-                    "content": prompt,
-                    "_prompt_format": PROMPT_FORMAT_VERSION,
-                    "_prompt_profile": profile,
-                },
-            )
+            self.messages.insert(0, sys_msg)
 
     def snapshot(self, *, record_tree: bool = True) -> None:
         data = self.require_session_data()
@@ -227,12 +179,11 @@ class ClientSession:
 
     def conversation_view(self, draft: str = "") -> dict[str, Any]:
         data = self.require_session_data()
-        view = tree_view(data)
         return {
             "session_id": data.session_id,
             "workspace": self.cwd,
-            "history": protocol.serialize_session_history([node["message"] for node in branch_path(data)]),
-            "tree": view,
+            "history": protocol.serialize_session_history([n["message"] for n in branch_path(data)]),
+            "tree": tree_view(data),
             "draft": draft,
             "verification": (self.runtime or {}).get("_lastVerification"),
             "execution": data.execution_state,
@@ -242,9 +193,7 @@ class ClientSession:
         }
 
     def set_permission_handler(self, handler: RemotePermissionBridge) -> None:
-        permissions = self.require_permissions()
-        # RemotePermissionBridge now implements ApprovalBackend directly.
-        permissions.approval = handler
+        self.require_permissions().approval = handler
         self._bridge = handler
 
     def dispose(self) -> None:
@@ -260,38 +209,35 @@ class ClientSession:
                     self.permissions.close()
 
     def cost_snapshot(self) -> dict[str, Any]:
-        tracker = self.cost_tracker
-        entries = [{"model": model, **vars(usage)} for model, usage in (tracker.model_usage.items() if tracker else [])]
-        total_input = sum(entry["input_tokens"] for entry in entries)
-        total_read = sum(entry["cache_read_tokens"] for entry in entries)
-        total_write = sum(entry["cache_write_tokens"] for entry in entries)
+        t = self.cost_tracker
+        entries = [{"model": m, **vars(u)} for m, u in (t.model_usage.items() if t else [])]
+        ti, tr, tw = (sum(e[k] for e in entries) for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens"))
         return {
-            "total_cost_usd": tracker.total_cost_usd if tracker else 0,
-            "total_tokens": tracker.get_total_tokens() if tracker else 0,
-            "total_input_tokens": total_input,
-            "total_output_tokens": sum(entry["output_tokens"] for entry in entries),
-            "total_cache_read_tokens": total_read,
-            "total_cache_write_tokens": total_write,
-            "total_prompt_tokens": total_input + total_read + total_write,
+            "total_cost_usd": t.total_cost_usd if t else 0,
+            "total_tokens": t.get_total_tokens() if t else 0,
+            "total_input_tokens": ti,
+            "total_output_tokens": sum(e["output_tokens"] for e in entries),
+            "total_cache_read_tokens": tr,
+            "total_cache_write_tokens": tw,
+            "total_prompt_tokens": ti + tr + tw,
             "cache_hit_percentage": cache_hit_percentage(getattr(self.model, "last_usage", None)),
-            "total_calls": tracker.get_total_calls() if tracker else 0,
-            "total_errors": tracker.get_total_errors() if tracker else 0,
+            "total_calls": t.get_total_calls() if t else 0,
+            "total_errors": t.get_total_errors() if t else 0,
             "entries": entries,
             "approval_metrics": dict(self.permissions.approval_metrics) if self.permissions else {},
         }
 
     def model_settings(self, provider: str | None = None) -> dict[str, Any]:
-        """Return public model settings only; credentials never cross the socket."""
         active = self.runtime or {"model": "mock"}
-        runtime = provider_runtime(active, provider)
+        rt = provider_runtime(active, provider)
         return {
-            "provider": runtime.get("provider", ""),
+            "provider": rt.get("provider", ""),
             "providers": provider_catalog(active),
-            "model": runtime["model"],
-            "reasoningEffort": runtime.get("reasoningEffort", "default"),
-            "models": model_catalog(runtime),
-            "catalogError": runtime.get("catalogError", ""),
-            "catalogSource": "api" if runtime.get("_catalogAuthoritative") else "config",
+            "model": rt["model"],
+            "reasoningEffort": rt.get("reasoningEffort", "default"),
+            "models": model_catalog(rt),
+            "catalogError": rt.get("catalogError", ""),
+            "catalogSource": "api" if rt.get("_catalogAuthoritative") else "config",
             "isMock": isinstance(self.model, app_attr("MockModelAdapter", MockModelAdapter)),
         }
 
@@ -301,26 +247,25 @@ class ClientSession:
         if not self.runtime or isinstance(self.model, app_attr("MockModelAdapter", MockModelAdapter)):
             raise ValueError("Model settings are unavailable in mock mode. Configure an API and restart the server.")
         provider = params.get("provider")
-        candidate = provider_runtime(self.runtime, provider)
-        model = params.get("model", candidate["model"])
-        # A model change resets effort unless the caller explicitly picks a compatible level.
+        cand = provider_runtime(self.runtime, provider)
+        model = params.get("model", cand["model"])
         effort = params.get(
             "reasoningEffort",
             "default"
-            if model != self.runtime["model"] or candidate is not self.runtime
+            if model != self.runtime["model"] or cand is not self.runtime
             else self.runtime.get("reasoningEffort", "default"),
         )
         if self.permissions:
             self.permissions.ensure_local_command_allowed(f"/model {model}")
-        validate_model_settings(candidate, model, effort)
-        problem = model_selection_error(candidate, model)
-        if problem:
+        validate_model_settings(cand, model, effort)
+        if problem := model_selection_error(cand, model):
             raise ValueError(problem)
-        updates = {"model": model, "reasoningEffort": effort}
-        if candidate.get("provider"):
-            updates["provider"] = candidate["provider"]
-        persist = params.get("persist", False)
-        if not isinstance(persist, bool):
+        updates = {
+            "model": model,
+            "reasoningEffort": effort,
+            **({"provider": cand["provider"]} if cand.get("provider") else {}),
+        }
+        if not isinstance(persist := params.get("persist", False), bool):
             raise ValueError("persist must be a boolean")
         if persist:
             app_attr("save_mini_code_settings", save_mini_code_settings)(updates)

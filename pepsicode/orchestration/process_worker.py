@@ -20,6 +20,7 @@ from pepsicode.core.agent_loop import (
 )
 from pepsicode.execution.runtime import current_scope, scoped_turn
 from pepsicode.hooks import HookEvent
+from pepsicode.orchestration.env_common import worker_runtime_env
 from pepsicode.orchestration.process_channel import WorkerProtocolError, run_worker_process
 from pepsicode.python_runtime import project_python
 from pepsicode.tooling import ToolContext
@@ -76,6 +77,7 @@ def create_process_runner(*, run_id, attempt_id, generation, directories, sandbo
         memory=None,
         cancellation_event=None,
     ):
+        del cost_limit_usd
         scope = current_scope()
         if scope.parent_task_id is None or not agent_scope.startswith("subagent"):
             raise ValueError("A process Worker must run in a child execution scope")
@@ -91,26 +93,12 @@ def create_process_runner(*, run_id, attempt_id, generation, directories, sandbo
         scope.worker_sandbox = sandbox
         scope.allow_background_processes = False
         env_keys = _HARDENED_ENV_KEYS if sandbox is not None else _WORKSPACE_ENV_KEYS
-        scope.process_environment = {name: os.environ[name] for name in env_keys if name in os.environ}
-        scope.process_environment.update(
-            TMP=directories["tmp"],
-            TEMP=directories["tmp"],
-            TMPDIR=directories["tmp"],
-            PIP_CACHE_DIR=str(Path(directories["dependencies"]) / "pip-cache"),
-            npm_config_cache=str(Path(directories["dependencies"]) / "npm-cache"),
-            PYTHONPYCACHEPREFIX=str(Path(directories["build"]) / "python-cache"),
-            PEPSI_TEST_DATA_DIR=str(directories.get("test-data", "")),
-        )
-        if isinstance(port_range, dict) and "start" in port_range and "end" in port_range:
-            scope.process_environment.update(
-                PEPSI_WORKER_PORT_START=str(port_range["start"]),
-                PEPSI_WORKER_PORT_END=str(port_range["end"]),
-            )
-        history = list(messages)
-        artifacts = ContextArtifactStore.for_workspace(cwd)
-        round_number = 0
-        status = None
-        calls = []
+        scope.process_environment = {
+            **{k: os.environ[k] for k in env_keys if k in os.environ},
+            **worker_runtime_env(directories, port_range),
+        }
+        history, artifacts = list(messages), ContextArtifactStore.for_workspace(cwd)
+        round_number, status, calls = 0, None, []
         context = ToolContext(
             cwd,
             permissions=permissions,
@@ -130,9 +118,7 @@ def create_process_runner(*, run_id, attempt_id, generation, directories, sandbo
             return {"action": "done"}
 
         def advance():
-            if round_number == max_steps:
-                return finish("max_steps", STEP_LIMIT_MESSAGE)
-            return {"action": "next"}
+            return finish("max_steps", STEP_LIMIT_MESSAGE) if round_number == max_steps else {"action": "next"}
 
         def at_round(arguments, expected):
             value = arguments.get("round")
@@ -205,8 +191,7 @@ def create_process_runner(*, run_id, attempt_id, generation, directories, sandbo
                         **call.get("_telemetry", {}),
                     }
                 )
-            waiting = next((result for result in results if result.awaitUser), None)
-            if waiting:
+            if waiting := next((r for r in results if r.awaitUser), None):
                 return finish("awaiting_user", waiting.output)
             if guidance := _tool_recovery_nudge(approved_calls, results):
                 history.append(guidance)
@@ -223,12 +208,12 @@ def create_process_runner(*, run_id, attempt_id, generation, directories, sandbo
         if sandbox:
             driver = ["/usr/bin/python3", "-I", "-u", "-c", driver_source]
         elif frozen:
-            interpreter = project_python(cwd)
-            if Path(interpreter).resolve() == Path(sys.executable).resolve() or (
-                not Path(interpreter).is_file() and shutil.which(interpreter) is None
+            interp = project_python(cwd)
+            if Path(interp).resolve() == Path(sys.executable).resolve() or (
+                not Path(interp).is_file() and shutil.which(interp) is None
             ):
                 raise ValueError("The process Worker driver requires a usable Python interpreter")
-            driver = [interpreter, "-I", "-u", "-c", driver_source]
+            driver = [interp, "-I", "-u", "-c", driver_source]
         else:
             driver = [sys.executable, "-I", "-u", str(_DRIVER)]
         result = run_worker_process(

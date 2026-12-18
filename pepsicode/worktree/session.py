@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import asdict
 from pathlib import Path
 
 from pepsicode.execution.filesystem import FILES
 from pepsicode.worktree.models import WorktreeSession
 
 log = logging.getLogger(__name__)
-
 SESSION_FILENAME = "worktree-session.json"
 
 
@@ -17,24 +17,12 @@ def _session_path(pepsi_dir: Path) -> Path:
 
 
 def save_worktree_session(pepsi_dir: Path, session: WorktreeSession | None) -> None:
-    """Persist the current worktree session (or clear it when ``session`` is None)."""
     path = _session_path(pepsi_dir)
-    if session is None:
-        FILES.write_text(FILES.context(path), path, "{}")
-        return
-    data = {
-        "original_cwd": session.original_cwd,
-        "worktree_path": session.worktree_path,
-        "worktree_name": session.worktree_name,
-        "original_branch": session.original_branch,
-        "original_head_commit": session.original_head_commit,
-        "session_id": session.session_id,
-    }
-    FILES.write_text(FILES.context(path), path, json.dumps(data, indent=2))
+    payload = "{}" if session is None else json.dumps(asdict(session), indent=2)
+    FILES.write_text(FILES.context(path), path, payload)
 
 
 def load_worktree_session(pepsi_dir: Path) -> WorktreeSession | None:
-    """Load a persisted worktree session, or None if absent / invalid."""
     path = _session_path(pepsi_dir)
     if not path.exists():
         return None

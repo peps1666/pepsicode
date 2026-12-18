@@ -34,23 +34,17 @@ def _append_transcript(transcript: list[TranscriptEntry], **kwargs) -> None:
     transcript.append(TranscriptEntry(id=len(transcript) + 1, **kwargs))
 
 
-# 创建一个简单的基于 CLI 的权限提示，用于非 TTY 回退场景，允许用户通过输入选择权限决策
 def _make_cli_permission_prompt():
-    """Create a simple CLI-based permission prompt for non-TTY fallback."""
-
     def _prompt(request: dict) -> dict:
         print(f"\n{request.get('summary', 'Permission Request')}")
-        choices = request.get("choices", [])
-        if choices:
-            # 如果提供了选项，则列出选项并提示用户选择
-            for choice in choices:
-                print(f"  [{choice.get('key', '')}] {choice.get('label', '')}")
+        if choices := request.get("choices", []):
+            for c in choices:
+                print(f"  [{c.get('key', '')}] {c.get('label', '')}")
             answer = input("Choose: ").strip()
-            for choice in choices:
-                if answer == choice.get("key"):
-                    return {"decision": choice.get("decision", "allow_once")}
-        answer = input("Allow (y/n): ").strip().lower()
-        return {"decision": "allow_once" if answer in ("y", "yes") else "deny_once"}
+            for c in choices:
+                if answer == c.get("key"):
+                    return {"decision": c.get("decision", "allow_once")}
+        return {"decision": "allow_once" if input("Allow (y/n): ").strip().lower() in ("y", "yes") else "deny_once"}
 
     return _prompt
 
@@ -78,19 +72,16 @@ def run_pipe(
 ) -> None:
     from pepsicode.context.context_manager import save_context_state
 
-    runtime = services.runtime
-    model = services.model
-    tools = services.tools
-    permissions = services.permissions
-    hook_engine = services.hook_engine
-    context_mgr = services.context_manager
-    memory_mgr = services.memory_manager
-    cost_tracker = services.cost_tracker
-    logger = get_logger("main")
-    pipe_session = create_new_session(cwd)
+    runtime, model, tools, permissions = services.runtime, services.model, services.tools, services.permissions
+    hook_engine, context_mgr, memory_mgr, cost_tracker = (
+        services.hook_engine,
+        services.context_manager,
+        services.memory_manager,
+        services.cost_tracker,
+    )
+    logger, pipe_session = get_logger("main"), create_new_session(cwd)
     for raw_input in sys.stdin:
-        user_input = raw_input.strip()
-        if not user_input:
+        if not (user_input := raw_input.strip()):
             continue
         if user_input == "/exit":
             break
@@ -101,18 +92,19 @@ def run_pipe(
             )
             save_session(pipe_session)
             try:
-                command, entry_id = parse_branch_command(user_input, include_retry=True)
-                if command in {"/tree", "/fork"} and entry_id is None:
-                    print(format_tree(pipe_session, users_only=command == "/fork"))
+                cmd, entry_id = parse_branch_command(user_input, include_retry=True)
+                if cmd in {"/tree", "/fork"} and entry_id is None:
+                    print(format_tree(pipe_session, users_only=cmd == "/fork"))
                     continue
-                if command == "/retry":
+                if cmd == "/retry":
                     regenerated_prompt, user_input = regenerate_session(pipe_session)
                 else:
-                    pipe_session, draft = select_session_branch(pipe_session, BRANCH_METHODS[command], entry_id)
-                    if command == "/tree":
-                        print(f"Branch selected. Draft: {draft}" if draft else "Branch selected.")
-                    else:
-                        print(f"Session: {pipe_session.session_id}. Draft: {draft}")
+                    pipe_session, draft = select_session_branch(pipe_session, BRANCH_METHODS[cmd], entry_id)
+                    print(
+                        (f"Branch selected. Draft: {draft}" if draft else "Branch selected.")
+                        if cmd == "/tree"
+                        else f"Session: {pipe_session.session_id}. Draft: {draft}"
+                    )
                 messages = list(pipe_session.messages)
                 tools.restore_loaded_tools(pipe_session.loaded_tools)
                 if context_mgr:
@@ -135,10 +127,8 @@ def run_pipe(
             ),
         )
         if user_input == "/plan" or user_input.startswith("/plan "):
-            plan_path = permissions.enter_plan_mode()
-            task = user_input[len("/plan") :].strip()
-            print(f"Plan mode active. Plan file: {plan_path}")
-            if not task:
+            print(f"Plan mode active. Plan file: {permissions.enter_plan_mode()}")
+            if not (task := user_input[len("/plan") :].strip()):
                 continue
             user_input = task
         if user_input.startswith("/"):
@@ -148,38 +138,35 @@ def run_pipe(
                 print(str(error))
                 continue
         if user_input.startswith("/transcript-save "):
-            output_path = user_input[len("/transcript-save ") :].strip()
-            if not output_path:
+            if not (out_path := user_input[len("/transcript-save ") :].strip()):
                 print("Usage: /transcript-save <path>")
                 continue
             try:
-                saved_path = save_transcript(cwd, permissions, transcript, output_path)
+                print(f"Saved transcript to {save_transcript(cwd, permissions, transcript, out_path)}")
             except PermissionError as error:
                 print(str(error))
-                continue
-            print(f"Saved transcript to {saved_path}")
             continue
-        local_result = handle_local_command(
-            user_input,
-            tools,
-            permissions,
-            hook_engine,
-            runtime=runtime,
-            model_adapter=model,
-            messages=messages,
-            context_manager=context_mgr,
-            cwd=cwd,
-        )
-        if local_result is not None:
+        if (
+            local_res := handle_local_command(
+                user_input,
+                tools,
+                permissions,
+                hook_engine,
+                runtime=runtime,
+                model_adapter=model,
+                messages=messages,
+                context_manager=context_mgr,
+                cwd=cwd,
+            )
+        ) is not None:
             append_transcript(transcript, kind="user", body=user_input)
-            append_transcript(transcript, kind="assistant", body=local_result)
-            print(local_result)
+            append_transcript(transcript, kind="assistant", body=local_res)
+            print(local_res)
             print_notifications(hook_engine)
             continue
-        shortcut = parse_local_tool_shortcut(user_input)
-        if shortcut is not None:
+        if (shortcut := parse_local_tool_shortcut(user_input)) is not None:
             append_transcript(transcript, kind="user", body=user_input)
-            result = tools.execute(
+            res = tools.execute(
                 shortcut["toolName"],
                 shortcut["input"],
                 context=ToolContext(cwd=cwd, permissions=permissions, hooks=hook_engine, memory=memory_mgr),
@@ -187,24 +174,23 @@ def run_pipe(
             append_transcript(
                 transcript,
                 kind="tool",
-                body=result.output,
+                body=res.output,
                 toolName=shortcut["toolName"],
-                status="success" if result.ok else "error",
+                status="success" if res.ok else "error",
             )
-            print(result.output)
+            print(res.output)
             print_notifications(hook_engine)
             continue
         try:
-            prompt_message = regenerated_prompt or expand_prompt_command(user_input, cwd)
+            prompt_msg = regenerated_prompt or expand_prompt_command(user_input, cwd)
         except ValueError as error:
             print(str(error))
             continue
         append_transcript(transcript, kind="user", body=user_input)
-        messages.append(prompt_message or {"role": "user", "content": user_input})
+        messages.append(prompt_msg or {"role": "user", "content": user_input})
         history.append(user_input)
         save_history(history)
         permissions.begin_turn()
-        # 执行一个代理回合，传入当前消息、工具、权限和上下文管理器，获取新的消息列表
         with recording_session(pipe_session):
             messages = verified_runner(
                 runtime=runtime,
@@ -222,19 +208,17 @@ def run_pipe(
         permissions.end_turn()
         capture_session_snapshot(pipe_session, messages, tools=tools, runtime=runtime, permissions=permissions)
         save_session(pipe_session)
-
-        # Log context usage after turn
         if context_mgr:
-            context_mgr.messages = [dict(message) for message in messages]
+            context_mgr.messages = [dict(m) for m in messages]
             stats = context_mgr.get_stats()
             logger.debug("After turn: %d tokens (%.0f%%)", stats.total_tokens, stats.usage_percentage)
             save_context_state(context_mgr)
-        last_assistant = next((message for message in reversed(messages) if message.get("role") == "assistant"), None)
-        if last_assistant:
-            content = last_assistant.get("content", "")
-            append_transcript(transcript, kind="assistant", body=content)
-            print(content)
-        verification = (runtime or {}).get("_lastVerification")
-        if verification and verification.get("reason_code") not in {"no_changes", "awaiting_user"}:
-            print(f"Verification [{verification['status']}]: {verification['reason']}")
+        if last := next((m for m in reversed(messages) if m.get("role") == "assistant"), None):
+            append_transcript(transcript, kind="assistant", body=last.get("content", ""))
+            print(last.get("content", ""))
+        if (v := (runtime or {}).get("_lastVerification")) and v.get("reason_code") not in {
+            "no_changes",
+            "awaiting_user",
+        }:
+            print(f"Verification [{v['status']}]: {v['reason']}")
         print_notifications(hook_engine)

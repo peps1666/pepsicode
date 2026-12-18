@@ -18,15 +18,10 @@ def _build_command_runner(permissions: Any):
         from pepsicode.tools.run_command import run_command_tool
 
         parsed = run_command_tool.validator(
-            {
-                "command": argv[0],
-                "args": list(argv[1:]),
-                "cwd": context.cwd,
-                "timeout": timeout_seconds,
-            }
+            {"command": argv[0], "args": list(argv[1:]), "cwd": context.cwd, "timeout": timeout_seconds}
         )
         scope = current_scope()
-        result = ToolRegistry([run_command_tool]).execute(
+        res = ToolRegistry([run_command_tool]).execute(
             "run_command",
             parsed,
             ToolContext(
@@ -40,7 +35,7 @@ def _build_command_runner(permissions: Any):
                 or (scope.cancellation_event if scope else None),
             ),
         )
-        return HookActionResult(output=result.output, success=result.ok)
+        return HookActionResult(output=res.output, success=res.ok)
 
     return _run
 
@@ -48,41 +43,36 @@ def _build_command_runner(permissions: Any):
 def create_hook_engine(cwd: str, permissions: Any = None) -> HookEngine:
     if not hooks_enabled_from_environment():
         return HookEngine(command_runner=_build_command_runner(permissions), enabled=False)
-
-    trust_store = HookTrustStore()
-    trusted_once: set[str] = set()
-
+    trust_store, trusted_once = HookTrustStore(), set()
     initial = load_hooks(cwd, trust_store=trust_store)
     if initial.untrusted_paths and permissions is not None and getattr(permissions, "prompt", None) is not None:
         for path in initial.untrusted_paths:
-            result = permissions.prompt(
-                {
-                    "kind": "hook_trust",
-                    "summary": "pepsicode found project Hooks v2 configuration",
-                    "details": [
-                        f"path: {path}",
-                        "Project hooks can deny tools, inject model context, or run approved commands.",
-                    ],
-                    "scope": str(path),
-                    "choices": [
-                        {"key": "1", "label": "trust this version", "decision": "allow_always"},
-                        {"key": "2", "label": "trust once", "decision": "allow_once"},
-                        {"key": "3", "label": "keep disabled", "decision": "deny_once"},
-                    ],
-                }
+            res = (
+                permissions.prompt(
+                    {
+                        "kind": "hook_trust",
+                        "summary": "pepsicode found project Hooks v2 configuration",
+                        "details": [
+                            f"path: {path}",
+                            "Project hooks can deny tools, inject model context, or run approved commands.",
+                        ],
+                        "scope": str(path),
+                        "choices": [
+                            {"key": "1", "label": "trust this version", "decision": "allow_always"},
+                            {"key": "2", "label": "trust once", "decision": "allow_once"},
+                            {"key": "3", "label": "keep disabled", "decision": "deny_once"},
+                        ],
+                    }
+                )
+                or {}
             )
-            result = result or {}
-            if result.get("decision") == "allow_always":
+            if res.get("decision") == "allow_always":
                 trust_store.trust(path)
-            elif result.get("decision") == "allow_once":
+            elif res.get("decision") == "allow_once":
                 trusted_once.add(str(path.resolve()))
         initial = load_hooks(cwd, trust_store=trust_store, trusted_once=trusted_once)
-
     engine = HookEngine(
-        initial.hooks,
-        diagnostics=initial.diagnostics,
-        command_runner=_build_command_runner(permissions),
-        enabled=True,
+        initial.hooks, diagnostics=initial.diagnostics, command_runner=_build_command_runner(permissions), enabled=True
     )
 
     def _reload() -> tuple[list, list]:
@@ -90,16 +80,13 @@ def create_hook_engine(cwd: str, permissions: Any = None) -> HookEngine:
         return loaded.hooks, loaded.diagnostics
 
     def _trust() -> str:
-        trusted: list[str] = []
+        trusted = []
         for path, source in hook_config_paths(cwd):
             if source != HookSource.USER and path.is_file():
                 trust_store.trust(path)
                 trusted.append(str(Path(path).resolve()))
-        hooks, diagnostics = _reload()
-        engine.replace_hooks(hooks, diagnostics)
-        if not trusted:
-            return "No project hook files found."
-        return "Trusted and reloaded:\n" + "\n".join(trusted)
+        engine.replace_hooks(*_reload())
+        return "Trusted and reloaded:\n" + "\n".join(trusted) if trusted else "No project hook files found."
 
     engine.set_management_callbacks(reload_callback=_reload, trust_callback=_trust)
     return engine

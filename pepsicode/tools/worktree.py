@@ -3,26 +3,19 @@ from __future__ import annotations
 import json
 
 from pepsicode.tooling import ToolDefinition, ToolResult
+from pepsicode.tools._schema import enum_opt, obj_schema, prop, req_str
 from pepsicode.worktree import WorktreeError, WorktreeManager
+
+_ACTIONS = ("create", "enter", "exit", "list", "status", "cleanup")
 
 
 def _validate(input_data: dict) -> dict:
-    action = input_data.get("action")
-    if not isinstance(action, str) or not action:
-        raise ValueError("action is required")
-    if action not in ("create", "enter", "exit", "list", "status", "cleanup"):
-        raise ValueError("action must be one of: create, enter, exit, list, status, cleanup")
-
+    req_str(input_data, "action")
+    action = enum_opt(input_data, "action", _ACTIONS)
     if action in ("create", "enter", "exit"):
-        name = input_data.get("name")
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError(f"name is required for action '{action}'")
-
-    if action == "exit":
-        action_on_exit = input_data.get("action_on_exit", "keep")
-        if action_on_exit not in ("keep", "remove"):
-            raise ValueError("action_on_exit must be 'keep' or 'remove'")
-
+        req_str(input_data, "name", strip=True, msg=f"name is required for action '{action}'")
+    if action == "exit" and input_data.get("action_on_exit", "keep") not in ("keep", "remove"):
+        raise ValueError("action_on_exit must be 'keep' or 'remove'")
     return {
         "action": action,
         "name": input_data.get("name", ""),
@@ -36,114 +29,65 @@ def _validate(input_data: dict) -> dict:
 
 def _run(input_data: dict, context) -> ToolResult:
     action = input_data["action"]
-    cwd = context.cwd
-
     try:
-        manager = WorktreeManager(
-            repo_root=cwd,
-            symlink_directories=input_data.get("symlink_dirs", []),
-        )
-        # 每次调用都先尝试恢复 session,保证多轮对话中状态连续
+        manager = WorktreeManager(repo_root=context.cwd, symlink_directories=input_data.get("symlink_dirs", []))
         manager.restore_session()
-        # 同步磁盘上的 worktree 到内存 active 字典,这样 enter/exit/list
-        # 即使针对非当前 session 的 worktree 也能找到
         manager.list_worktrees()
-
         if action == "create":
-            return _do_create(manager, input_data)
+            wt = manager.create(input_data["name"], base_branch=input_data.get("base_branch") or "HEAD")
+            return ToolResult(
+                ok=True,
+                output=(
+                    f"Created worktree '{wt.name}':\n  path:   {wt.path}\n  branch: {wt.branch}\n"
+                    f"  based:  {wt.based_on}\n  head:   {wt.head_commit[:12]}\n\n"
+                    f"Use action='enter' with name='{wt.name}' to switch into it."
+                ),
+            )
         if action == "enter":
-            return _do_enter(manager, input_data)
+            name = input_data["name"]
+            s = manager.enter(name)
+            return ToolResult(
+                ok=True,
+                output=(
+                    f"Entered worktree '{name}'.\n  worktree path:  {s.worktree_path}\n"
+                    f"  original cwd:   {s.original_cwd}\n  original branch: {s.original_branch}\n\n"
+                    f"Subsequent file/command operations should target: {s.worktree_path}\n"
+                    f"Use action='exit' with name='{name}' to leave."
+                ),
+            )
         if action == "exit":
-            return _do_exit(manager, input_data)
+            name, on_exit = input_data["name"], input_data["action_on_exit"]
+            manager.exit(name, action=on_exit, discard_changes=input_data["force_remove"])
+            suffix = " (worktree removed from disk)" if on_exit == "remove" else " (worktree kept on disk)"
+            return ToolResult(ok=True, output=f"Exited worktree '{name}'{suffix}.")
         if action == "list":
-            return _do_list(manager)
+            worktrees = manager.list_worktrees()
+            if not worktrees:
+                return ToolResult(ok=True, output="No active worktrees. Use action='create' to make one.")
+            cur = manager.current_session.worktree_name if manager.current_session else None
+            lines = [
+                "Active worktrees:",
+                "",
+                *(
+                    f"{' *' if cur == wt.name else '  '}{wt.name}\n      path:   {wt.path}\n"
+                    f"      branch: {wt.branch}\n      head:   {wt.head_commit[:12]}"
+                    for wt in worktrees
+                ),
+            ]
+            return ToolResult(ok=True, output="\n".join(lines))
         if action == "status":
-            return _do_status(manager)
+            return ToolResult(ok=True, output=json.dumps(manager.status(), indent=2, ensure_ascii=False))
         if action == "cleanup":
-            return _do_cleanup(manager, input_data)
+            from pepsicode.worktree.cleanup import cleanup_stale_worktrees
+
+            cutoff = input_data["cleanup_max_age_hours"]
+            removed = cleanup_stale_worktrees(manager, cutoff_hours=int(cutoff))
+            return ToolResult(ok=True, output=f"Cleaned up {removed} stale worktree(s) older than {cutoff:.0f}h.")
     except WorktreeError as e:
         return ToolResult(ok=False, output=f"Worktree error: {e}")
     except Exception as e:  # noqa: BLE001
         return ToolResult(ok=False, output=f"Unexpected error: {e}")
-
     return ToolResult(ok=False, output=f"Unknown action: {action}")
-
-
-def _do_create(manager: WorktreeManager, input_data: dict) -> ToolResult:
-    wt = manager.create(
-        input_data["name"],
-        base_branch=input_data.get("base_branch") or "HEAD",
-    )
-    return ToolResult(
-        ok=True,
-        output=(
-            f"Created worktree '{wt.name}':\n"
-            f"  path:   {wt.path}\n"
-            f"  branch: {wt.branch}\n"
-            f"  based:  {wt.based_on}\n"
-            f"  head:   {wt.head_commit[:12]}\n"
-            f"\nUse action='enter' with name='{wt.name}' to switch into it."
-        ),
-    )
-
-
-def _do_enter(manager: WorktreeManager, input_data: dict) -> ToolResult:
-    name = input_data["name"]
-    session = manager.enter(name)
-    # 注意:实际切换 cwd 需要调用者(agent)感知,这里只持久化 session 并提示
-    return ToolResult(
-        ok=True,
-        output=(
-            f"Entered worktree '{name}'.\n"
-            f"  worktree path:  {session.worktree_path}\n"
-            f"  original cwd:   {session.original_cwd}\n"
-            f"  original branch: {session.original_branch}\n"
-            f"\nSubsequent file/command operations should target: {session.worktree_path}\n"
-            f"Use action='exit' with name='{name}' to leave."
-        ),
-    )
-
-
-def _do_exit(manager: WorktreeManager, input_data: dict) -> ToolResult:
-    name = input_data["name"]
-    action_on_exit = input_data["action_on_exit"]
-    manager.exit(name, action=action_on_exit, discard_changes=input_data["force_remove"])
-    suffix = " (worktree removed from disk)" if action_on_exit == "remove" else " (worktree kept on disk)"
-    return ToolResult(
-        ok=True,
-        output=f"Exited worktree '{name}'{suffix}.",
-    )
-
-
-def _do_list(manager: WorktreeManager) -> ToolResult:
-    worktrees = manager.list_worktrees()
-    if not worktrees:
-        return ToolResult(ok=True, output="No active worktrees. Use action='create' to make one.")
-    lines = ["Active worktrees:", ""]
-    for wt in worktrees:
-        marker = " *" if (manager.current_session and manager.current_session.worktree_name == wt.name) else "  "
-        lines.append(
-            f"{marker}{wt.name}\n"
-            f"      path:   {wt.path}\n"
-            f"      branch: {wt.branch}\n"
-            f"      head:   {wt.head_commit[:12]}"
-        )
-    return ToolResult(ok=True, output="\n".join(lines))
-
-
-def _do_status(manager: WorktreeManager) -> ToolResult:
-    return ToolResult(ok=True, output=json.dumps(manager.status(), indent=2, ensure_ascii=False))
-
-
-def _do_cleanup(manager: WorktreeManager, input_data: dict) -> ToolResult:
-    from pepsicode.worktree.cleanup import cleanup_stale_worktrees
-
-    cutoff = input_data["cleanup_max_age_hours"]
-    removed = cleanup_stale_worktrees(manager, cutoff_hours=int(cutoff))
-    return ToolResult(
-        ok=True,
-        output=f"Cleaned up {removed} stale worktree(s) older than {cutoff:.0f}h.",
-    )
 
 
 worktree_tool = ToolDefinition(
@@ -156,43 +100,31 @@ worktree_tool = ToolDefinition(
         "status (JSON snapshot), cleanup (remove stale ephemeral worktrees). "
         "Use case: try risky changes in a worktree, then merge or discard without polluting main branch."
     ),
-    input_schema={
-        "type": "object",
-        "properties": {
-            "action": {
-                "type": "string",
-                "enum": ["create", "enter", "exit", "list", "status", "cleanup"],
-                "description": "Worktree action to perform.",
-            },
-            "name": {
-                "type": "string",
-                "description": "Worktree name (required for create/enter/exit). May contain '/' for grouping (e.g. 'feature/auth').",
-            },
-            "base_branch": {
-                "type": "string",
-                "description": "Base branch or commit for new worktree (default: HEAD).",
-            },
-            "action_on_exit": {
-                "type": "string",
-                "enum": ["keep", "remove"],
-                "description": "On exit: 'keep' leaves worktree on disk; 'remove' deletes it (refuses if dirty unless force_remove=true). Default: keep.",
-            },
-            "force_remove": {
-                "type": "boolean",
-                "description": "Force remove worktree even with uncommitted changes (default: false).",
-            },
-            "symlink_dirs": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "Directories to symlink from main repo into new worktree (e.g. ['node_modules', '.venv']). Windows requires admin/dev mode.",
-            },
-            "cleanup_max_age_hours": {
-                "type": "number",
-                "description": "Cleanup: remove ephemeral worktrees older than N hours (default: 24).",
-            },
+    input_schema=obj_schema(
+        {
+            "action": prop("string", "Worktree action to perform.", enum=list(_ACTIONS)),
+            "name": prop(
+                "string",
+                "Worktree name (required for create/enter/exit). May contain '/' for grouping (e.g. 'feature/auth').",
+            ),
+            "base_branch": prop("string", "Base branch or commit for new worktree (default: HEAD)."),
+            "action_on_exit": prop(
+                "string",
+                "On exit: 'keep' leaves worktree on disk; 'remove' deletes it (refuses if dirty unless force_remove=true). Default: keep.",
+                enum=["keep", "remove"],
+            ),
+            "force_remove": prop("boolean", "Force remove worktree even with uncommitted changes (default: false)."),
+            "symlink_dirs": prop(
+                "array",
+                "Directories to symlink from main repo into new worktree (e.g. ['node_modules', '.venv']). Windows requires admin/dev mode.",
+                items=prop("string"),
+            ),
+            "cleanup_max_age_hours": prop(
+                "number", "Cleanup: remove ephemeral worktrees older than N hours (default: 24)."
+            ),
         },
-        "required": ["action"],
-    },
+        ["action"],
+    ),
     validator=_validate,
     run=_run,
 )

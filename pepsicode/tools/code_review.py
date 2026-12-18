@@ -7,257 +7,146 @@ from typing import Any
 
 from pepsicode.execution.filesystem import FILES
 from pepsicode.tooling import ToolDefinition, ToolResult
+from pepsicode.tools._schema import enum_opt, obj_schema, prop
 
-# ---------------------------------------------------------------------------
-# Code Review Checks
-# ---------------------------------------------------------------------------
+_SKIP_DIRS = (".git", "__pycache__", "venv", "env", ".tox", "node_modules")
 
 
 def _check_unused_imports(tree: ast.AST, content: str) -> list[dict[str, Any]]:
-    """Check for unused imports."""
-    issues = []
-
-    # Get all imports
-    imports = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                name = alias.asname or alias.name
-                imports[name] = {"node": node, "type": "import"}
-        elif isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                name = alias.asname or alias.name
-                imports[name] = {"node": node, "type": "from"}
-
-    # Check if each import is used
-    for name, info in imports.items():
-        # Simple check: search for name in code (excluding import lines)
-        lines = content.split("\n")
-        used = False
-        for i, line in enumerate(lines):
-            # Skip import lines
-            if line.strip().startswith(("import ", "from ")):
-                continue
-            if name in line:
-                used = True
-                break
-
-        if not used:
-            issues.append(
-                {
-                    "type": "unused_import",
-                    "severity": "warning",
-                    "message": f"Import '{name}' is imported but never used",
-                    "line": getattr(info["node"], "lineno", 0),
-                }
-            )
-
-    return issues
+    imports = {
+        alias.asname or alias.name: getattr(node, "lineno", 0)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    }
+    code_lines = [ln for ln in content.split("\n") if not ln.strip().startswith(("import ", "from "))]
+    return [
+        {
+            "type": "unused_import",
+            "severity": "warning",
+            "message": f"Import '{name}' is imported but never used",
+            "line": lineno,
+        }
+        for name, lineno in imports.items()
+        if not any(name in ln for ln in code_lines)
+    ]
 
 
 def _check_hardcoded_values(tree: ast.AST) -> list[dict[str, Any]]:
-    """Check for hardcoded values that should be constants."""
-    issues = []
-
-    for node in ast.walk(tree):
-        # Check for string literals that look like hardcoded config
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            # Skip docstrings and short strings
-            if len(node.value) < 10:
-                continue
-            # Skip if it's in a docstring position
-            if hasattr(node, "parent") and isinstance(node.parent, ast.Expr):
-                continue
-
-        # Check for magic numbers
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-            # Skip 0, 1, -1 which are commonly used
-            if node.value in (0, 1, -1, 0.0, 1.0, -1.0):
-                continue
-            # Check if it's used multiple times (likely a constant)
-            issues.append(
-                {
-                    "type": "magic_number",
-                    "severity": "info",
-                    "message": f"Consider extracting magic number '{node.value}' to a named constant",
-                    "line": getattr(node, "lineno", 0),
-                }
-            )
-
-    return issues[:10]  # Limit to 10 issues
+    return [
+        {
+            "type": "magic_number",
+            "severity": "info",
+            "message": f"Consider extracting magic number '{node.value}' to a named constant",
+            "line": getattr(node, "lineno", 0),
+        }
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, (int, float))
+        and node.value not in (0, 1, -1, 0.0, 1.0, -1.0)
+    ][:10]
 
 
 def _check_empty_docstrings(tree: ast.AST) -> list[dict[str, Any]]:
-    """Check for functions/classes without docstrings."""
-    issues = []
-
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            docstring = ast.get_docstring(node)
-            if not docstring:
-                name = getattr(node, "name", "unknown")
-                type_label = "Function" if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else "Class"
-                issues.append(
-                    {
-                        "type": "missing_docstring",
-                        "severity": "info",
-                        "message": f"{type_label} '{name}' has no docstring",
-                        "line": getattr(node, "lineno", 0),
-                    }
-                )
-
-    return issues[:10]  # Limit to 10 issues
+    return [
+        {
+            "type": "missing_docstring",
+            "severity": "info",
+            "message": f"{'Function' if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) else 'Class'} '{getattr(n, 'name', 'unknown')}' has no docstring",
+            "line": getattr(n, "lineno", 0),
+        }
+        for n in ast.walk(tree)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and not ast.get_docstring(n)
+    ][:10]
 
 
 def _check_long_functions(tree: ast.AST) -> list[dict[str, Any]]:
-    """Check for functions that are too long."""
-    issues = []
-
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            # Calculate function length
-            end_lineno = node.end_lineno
-            if end_lineno is not None:
-                length = end_lineno - node.lineno
-                if length > 50:
-                    issues.append(
-                        {
-                            "type": "long_function",
-                            "severity": "warning",
-                            "message": f"Function '{node.name}' is {length} lines long (consider splitting)",
-                            "line": node.lineno,
-                        }
-                    )
-
-    return issues
-
-
-# ---------------------------------------------------------------------------
-# Tool Implementation
-# ---------------------------------------------------------------------------
+    return [
+        {
+            "type": "long_function",
+            "severity": "warning",
+            "message": f"Function '{n.name}' is {n.end_lineno - n.lineno} lines long (consider splitting)",
+            "line": n.lineno,
+        }
+        for n in ast.walk(tree)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and n.end_lineno is not None
+        and n.end_lineno - n.lineno > 50
+    ]
 
 
 def _validate(input_data: dict) -> dict:
-    path = input_data.get("path", ".")
-    checks = input_data.get("checks", "all")
-    if checks not in ("all", "imports", "style", "complexity"):
-        raise ValueError("checks must be one of: all, imports, style, complexity")
-    return {"path": path, "checks": checks}
+    return {
+        "path": input_data.get("path", "."),
+        "checks": enum_opt(input_data, "checks", ("all", "imports", "style", "complexity"), "all"),
+    }
 
 
 def _run(input_data: dict, context) -> ToolResult:
-    """Review Python code quality."""
     target = FILES.checked_path(Path(context.cwd) / input_data["path"])
     checks_type = input_data["checks"]
-
     if not target.exists():
         return ToolResult(ok=False, output=f"Path not found: {target}")
-
-    # Find Python files
-    py_files = []
     if target.is_file():
         py_files = [target]
     else:
+        py_files = []
         for root, dirs, files in os.walk(target):
-            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "venv", "env", ".tox", "node_modules")]
-            for f in files:
-                if f.endswith(".py"):
-                    py_files.append(Path(root) / f)
-
-    all_issues = []
+            dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
+            py_files.extend(Path(root) / f for f in files if f.endswith(".py"))
+    all_issues: list[dict[str, Any]] = []
     files_reviewed = 0
-
     for py_file in py_files:
         try:
             content = FILES.read_text(py_file)
             tree = ast.parse(content, filename=str(py_file))
         except (SyntaxError, UnicodeDecodeError):
             continue
-
         files_reviewed += 1
-
-        # Run checks based on type
+        rel = str(py_file.relative_to(context.cwd))
+        found: list[dict[str, Any]] = []
         if checks_type in ("all", "imports"):
-            all_issues.extend(
-                [
-                    {**issue, "file": str(py_file.relative_to(context.cwd))}
-                    for issue in _check_unused_imports(tree, content)
-                ]
-            )
-
+            found.extend(_check_unused_imports(tree, content))
         if checks_type in ("all", "style"):
-            all_issues.extend(
-                [{**issue, "file": str(py_file.relative_to(context.cwd))} for issue in _check_hardcoded_values(tree)]
-            )
-            all_issues.extend(
-                [{**issue, "file": str(py_file.relative_to(context.cwd))} for issue in _check_empty_docstrings(tree)]
-            )
-
+            found.extend(_check_hardcoded_values(tree))
+            found.extend(_check_empty_docstrings(tree))
         if checks_type in ("all", "complexity"):
-            all_issues.extend(
-                [{**issue, "file": str(py_file.relative_to(context.cwd))} for issue in _check_long_functions(tree)]
-            )
-
-    # Sort by severity
+            found.extend(_check_long_functions(tree))
+        all_issues.extend({**issue, "file": rel} for issue in found)
     severity_order = {"error": 0, "warning": 1, "info": 2}
     all_issues.sort(key=lambda x: severity_order.get(x["severity"], 3))
-
-    # Format output
-    lines = ["Code Review Result", "=" * 60, ""]
-
-    lines.append(f"Files reviewed: {files_reviewed}")
-    lines.append(f"Issues found: {len(all_issues)}")
-    lines.append("")
-
-    # Group by severity
+    lines = [
+        "Code Review Result",
+        "=" * 60,
+        "",
+        f"Files reviewed: {files_reviewed}",
+        f"Issues found: {len(all_issues)}",
+        "",
+    ]
     errors = [i for i in all_issues if i["severity"] == "error"]
-    warnings = [i for i in all_issues if i["severity"] == "warning"]
-    infos = [i for i in all_issues if i["severity"] == "info"]
-
-    if errors:
-        lines.append(f"❌ Errors ({len(errors)}):")
-        for issue in errors[:10]:
-            lines.append(f"  L{issue.get('line', '?')} {issue['file']}")
-            lines.append(f"     {issue['message']}")
-        lines.append("")
-
-    if warnings:
-        lines.append(f"⚠️  Warnings ({len(warnings)}):")
-        for issue in warnings[:10]:
-            lines.append(f"  L{issue.get('line', '?')} {issue['file']}")
-            lines.append(f"     {issue['message']}")
-        lines.append("")
-
-    if infos:
-        lines.append(f"ℹ️  Info ({len(infos)}):")
-        for issue in infos[:10]:
-            lines.append(f"  L{issue.get('line', '?')} {issue['file']}")
-            lines.append(f"     {issue['message']}")
-        lines.append("")
-
+    for sev, label in (("error", "❌ Errors"), ("warning", "⚠️  Warnings"), ("info", "ℹ️  Info")):
+        group = [i for i in all_issues if i["severity"] == sev]
+        if group:
+            lines.append(f"{label} ({len(group)}):")
+            for issue in group[:10]:
+                lines.extend([f"  L{issue.get('line', '?')} {issue['file']}", f"     {issue['message']}"])
+            lines.append("")
     if not all_issues:
         lines.append("✓ No issues found! Code looks clean.")
-
-    return ToolResult(
-        ok=len(errors) == 0,
-        output="\n".join(lines),
-    )
+    return ToolResult(ok=len(errors) == 0, output="\n".join(lines))
 
 
 code_review_tool = ToolDefinition(
     name="code_review",
     description="Review Python code quality by checking for unused imports, hardcoded values, missing docstrings, and long functions. Use this after making changes to ensure code quality.",
-    input_schema={
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "description": "File or directory path to review (default: current directory)"},
-            "checks": {
-                "type": "string",
-                "enum": ["all", "imports", "style", "complexity"],
-                "description": "Types of checks to run (default: all)",
-            },
-        },
-    },
+    input_schema=obj_schema(
+        {
+            "path": prop("string", "File or directory path to review (default: current directory)"),
+            "checks": prop(
+                "string", "Types of checks to run (default: all)", enum=["all", "imports", "style", "complexity"]
+            ),
+        }
+    ),
     validator=_validate,
     run=_run,
 )
