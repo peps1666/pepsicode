@@ -252,7 +252,9 @@ def _code_line_layout(raw: str, lang: str, block_w: int) -> tuple[str, ...]:
         else wrap_text(highlighted, inner_w).split("\n")
     )
     return tuple(
-        f"{_t.BORDER}│{_t.RESET}{paint_row(f' {pad_plain(p, inner_w)} ', block_w, _t.CODE_BG) if _t.CODE_BG else f' {p}'}"
+        f"{_t.BORDER}│{_t.RESET}"
+        f"{paint_row(f' {pad_plain(p, inner_w)} ', block_w, _t.CODE_BG) if _t.CODE_BG else f' {pad_plain(p, inner_w)} '}"
+        f"{_t.BORDER}│{_t.RESET}"
         for p in wrapped
     )
 
@@ -262,15 +264,15 @@ def _render_code_block(code_lines: list[str], lang: str, width: int | None, *, c
     lang_label = truncate_plain(lang, max(1, (width - 6) if width is not None else 32)) if lang else ""
     lang_need = string_display_width(lang_label) + 4
     desired = max(16, max_w + 2, lang_need)
-    block_w = min(desired, max(8, width - 2)) if width is not None else desired
+    block_w = min(desired, max(3, width - 2)) if width is not None else desired
     top = (
-        f"{_t.BORDER}╭─{_t.RESET}{_t.CYAN} {lang_label} {_t.RESET}{_t.BORDER}{'─' * max(1, block_w - lang_need + 1)}{_t.RESET}"
+        f"{_t.BORDER}╭─{_t.RESET}{_t.CYAN} {lang_label} {_t.RESET}{_t.BORDER}{'─' * max(1, block_w - lang_need + 1)}╮{_t.RESET}"
         if lang_label and block_w >= lang_need
-        else f"{_t.BORDER}╭{'─' * block_w}{_t.RESET}"
+        else f"{_t.BORDER}╭{'─' * block_w}╮{_t.RESET}"
     )
     rendered = [top, *(row for raw in code_lines for row in _code_line_layout(raw, lang, block_w))]
     if closed:
-        rendered.append(f"{_t.BORDER}╰{'─' * block_w}{_t.RESET}")
+        rendered.append(f"{_t.BORDER}╰{'─' * block_w}╯{_t.RESET}")
     return rendered
 
 
@@ -279,20 +281,25 @@ def render_markdownish(input_text: str, width: int | None = None) -> str:
     for idx, line in enumerate(lines):
         if idx < skip_until:
             continue
-        if line.startswith("```"):
-            cursor, closed = idx + 1, False
-            while cursor < len(lines):
-                if lines[cursor].startswith("```"):
-                    closed, cursor = True, cursor + 1
-                    break
-                cursor += 1
-            result.extend(
-                _render_code_block(
-                    lines[idx + 1 : cursor - (1 if closed else 0)], line[3:].strip(), width, closed=closed
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            fence_len = len(stripped) - len(stripped.lstrip("`"))
+            info = stripped[fence_len:]
+            if "`" not in info:
+                cursor, closed = idx + 1, False
+                while cursor < len(lines):
+                    cand = lines[cursor].strip()
+                    if cand.startswith("`" * fence_len) and not cand.strip("`"):
+                        closed, cursor = True, cursor + 1
+                        break
+                    cursor += 1
+                result.extend(
+                    _render_code_block(
+                        lines[idx + 1 : cursor - (1 if closed else 0)], info.strip(), width, closed=closed
+                    )
                 )
-            )
-            skip_until = cursor
-            continue
+                skip_until = cursor
+                continue
         if line.strip() in ("---", "***", "___"):
             rule_w = min(36, max(12, width - 4)) if width is not None else 24
             result.append(f"{_t.BORDER_DIM}{'─' * rule_w}{_t.RESET}")

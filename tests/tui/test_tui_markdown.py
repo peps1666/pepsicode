@@ -160,3 +160,16 @@ def test_fenced_code_blocks_have_lightweight_syntax_highlighting_and_uniform_wid
         # Keyword inside string (`"def if 42"`) stays green string, not magenta/cyan keyword
         return_row = next(line for line in data["lines"] if "42" in line)
         assert f'{colors["green"]}"def if 42"' in return_row
+
+
+def test_fenced_code_blocks_render_closed_rounded_box_and_indented_fences():
+    from pepsicode.tui.chrome import string_display_width
+
+    snippet = "  ```\nprotocol, config (无内部依赖)\ncli → 全部内部 crate\n  ```"
+    plain_lines = strip_ansi(render_markdownish(snippet, width=60)).splitlines()
+    assert len(plain_lines) == 4
+    assert plain_lines[0].startswith("╭") and plain_lines[0].endswith("╮")
+    assert all(line.startswith("│") and line.endswith("│") for line in plain_lines[1:-1])
+    assert plain_lines[-1].startswith("╰") and plain_lines[-1].endswith("╯")
+    widths = [string_display_width(line) for line in plain_lines]
+    assert len(set(widths)) == 1 and widths[0] <= 60
