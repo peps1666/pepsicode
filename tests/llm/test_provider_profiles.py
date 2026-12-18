@@ -239,8 +239,59 @@ def test_provider_settings_ignore_claude_model_and_generic_credentials(tmp_path,
 def test_only_four_provider_types_and_invalid_config_rejected():
     with pytest.raises(ValueError, match="支持的服务商"):
         configure_providers({}, {"providers": {"foreign": {"apiKey": "x"}}}, {})
+    with pytest.raises(ValueError, match="支持的服务商"):
+        configure_providers({}, {"providers": {"custom-": {"apiKey": "x", "baseUrl": "https://a.example"}}}, {})
+    with pytest.raises(ValueError, match="支持的服务商"):
+        configure_providers({}, {"providers": {"custom-bad id": {"apiKey": "x", "baseUrl": "https://a.example"}}}, {})
     with pytest.raises(ValueError, match="maxOutputTokens"):
         configure_providers({}, {"providers": {"qwen": {"maxOutputTokens": -1}}}, {})
+
+
+def test_multiple_custom_providers_configure_catalog_and_switch(monkeypatch):
+    for variable in ("PEPSI_CODE_PROVIDER", "PEPSI_CODE_MODEL", "PEPSI_CODE_REASONING_EFFORT"):
+        monkeypatch.delenv(variable, raising=False)
+    runtime = {}
+    settings = {
+        "provider": "custom",
+        "providers": {
+            "custom": {
+                "name": "网关一",
+                "baseUrl": "https://gw1.example/anthropic",
+                "apiKey": "key-one",
+                "modelsUrl": False,
+                "models": ["m1"],
+                "model": "m1",
+            },
+            "custom-2": {
+                "name": "网关二",
+                "baseUrl": "https://gw2.example/anthropic",
+                "apiKey": "key-two",
+                "authType": "api_key",
+                "modelsUrl": False,
+                "models": ["m2"],
+                "model": "m2",
+            },
+            "custom-openrouter": {
+                "baseUrl": "https://gw3.example/anthropic",
+                "apiKeyEnv": "MISSING_CUSTOM_ENV_KEY",
+            },
+        },
+    }
+    configure_providers(runtime, settings, {})
+    catalog = provider_catalog(runtime)
+    custom_entries = [item for item in catalog if item["custom"]]
+    assert [(item["id"], item["name"], item["configured"], item["baseUrl"]) for item in custom_entries] == [
+        ("custom", "网关一", True, "https://gw1.example/anthropic"),
+        ("custom-2", "网关二", True, "https://gw2.example/anthropic"),
+        ("custom-openrouter", "custom-openrouter", False, "https://gw3.example/anthropic"),
+    ]
+    assert provider_runtime(runtime, "custom-2")["apiKey"] == "key-two"
+    with pytest.raises(ValueError, match="独立 API Key"):
+        provider_runtime(runtime, "custom-openrouter")
+    apply_model_settings(runtime, "m2", "default", provider="custom-2")
+    assert runtime["provider"] == "custom-2" and runtime["apiKey"] == "key-two"
+    apply_model_settings(runtime, "m1", "default", provider="custom")
+    assert runtime["provider"] == "custom" and runtime["apiKey"] == "key-one"
 
 
 def test_output_environment_override_applies_across_providers(monkeypatch):
@@ -284,19 +335,21 @@ def test_output_effort_profile_does_not_send_unsupported_thinking_switch(four_pr
     assert "thinking" not in body
 
 
-def test_plan_mode_blocks_terminal_and_desktop_provider_changes(four_providers, tmp_path):
+def test_plan_mode_allows_terminal_and_desktop_provider_changes_without_exiting_plan(four_providers, tmp_path):
     runtime, _, _ = four_providers
     permissions = PermissionManager(str(tmp_path))
     permissions.enter_plan_mode()
     permissions.ensure_local_command_allowed("/provider")
     permissions.ensure_local_command_allowed("/provider list")
-    with pytest.raises(RuntimeError, match="Plan mode"):
-        permissions.ensure_local_command_allowed("/provider kimi same-api-id")
+    permissions.ensure_local_command_allowed("/provider kimi same-api-id")
+    permissions.ensure_local_command_allowed("/provider add")
+    refresh_model_catalog(provider_runtime(runtime, "kimi"))
     session = ClientSession(str(tmp_path))
     session.runtime, session.model, session.permissions = (
         runtime,
         AnthropicModelAdapter(runtime, ToolRegistry([])),
         permissions,
     )
-    with pytest.raises(RuntimeError, match="Plan mode"):
-        session.update_model({"provider": "kimi", "model": "same-api-id"})
+    updated = session.update_model({"provider": "kimi", "model": "same-api-id"})
+    assert updated["provider"] == "kimi" and updated["model"] == "same-api-id"
+    assert permissions.is_plan_mode is True

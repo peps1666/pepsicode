@@ -202,11 +202,12 @@ Worker 的 `ready` 先显示为结果待核验；Worker 明确报告 `failed`/`b
 
 输入 `/plan` 或 `/plan <任务>` 后，pepsicode 进入只读规划状态：
 
-- 只允许只读工具、`ask_user`、`exit_plan_mode` 以及有效工具集只读的子代理。
-- 仅当前 `.pepsi-code/plans/` 中的计划文件允许写入。
+- 只允许只读工具、规划与会话辅助工具（`ask_user`、`exit_plan_mode`、`load_skill`、`todo_write`、`task_state`、`execution_status` 的只读查看与观察），以及有效工具集只读的子代理。
+- 仅当前 `.pepsi-code/plans/` 中的计划文件允许写入；禁止修改或删除其他工作区文件、启动本地命令、写入持久记忆或解除恢复阻塞（`reconcile`）。
+- 会话与模型控制命令（`/model`、`/effort`、`/provider` 含新增与保存、`/resume`）可在 Plan 模式下直接使用，无需切回 Build 模式。
 - 模型调研并写出计划，通过审批后才会自动开始执行。
 - Hooks v2 的 `command` 动作无条件禁用。
-- `/hooks trust` 等会写入持久状态的入口也会被拒绝。
+- `/skills install`、`/hooks trust`、`/transcript-save` 以及 `/worktree create|enter|exit|cleanup` 等会改动工作区或安全边界的入口仍会被拒绝。
 
 这意味着 Hook 可以为规划补充提醒或模型上下文，但不能借 Hook 运行命令绕过 Plan 边界。
 

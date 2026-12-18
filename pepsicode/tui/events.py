@@ -176,7 +176,10 @@ def _handle_settings_picker_event(
             opt = picker.options[picker.selected]
             if picker.kind == "provider":
                 if opt.value == "__add__":
-                    state.settings_picker, state.provider_wizard = None, create_provider_wizard("custom")
+                    state.settings_picker, state.provider_wizard = (
+                        None,
+                        create_provider_wizard("custom", create_new=True),
+                    )
                 else:
                     try:
                         candidate = provider_runtime(args.runtime or {"model": "mock"}, opt.value)
@@ -184,7 +187,15 @@ def _handle_settings_picker_event(
                         updated = create_settings_picker(candidate, "model", return_input=picker.return_input)
                         updated.persist, state.settings_picker = picker.persist, updated
                     except ValueError:
-                        state.settings_picker, state.provider_wizard = None, create_provider_wizard(opt.value)
+                        existing_profile = (args.runtime or {}).get("_providerRuntimes", {}).get(opt.value)
+                        state.settings_picker, state.provider_wizard = (
+                            None,
+                            create_provider_wizard(
+                                opt.value,
+                                create_new=opt.value == "custom" and existing_profile is None,
+                                existing_profile=existing_profile,
+                            ),
+                        )
             else:
                 model = opt.value if picker.kind == "model" else args.runtime["model"]
                 effort = (

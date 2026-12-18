@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+from collections.abc import Iterable
 from typing import Any, cast
 
 PROVIDERS = {
@@ -17,6 +19,39 @@ PROVIDERS = {
     "custom": {"name": "自定义厂商", "baseUrl": "", "keyEnv": ""},
 }
 DEFAULT_PROVIDER = "deepseek"
+CUSTOM_PROVIDER_ID_RE = re.compile(r"^custom(?:-[a-z0-9][a-z0-9_-]{0,47})?$")
+
+
+def is_custom_provider(identifier: Any) -> bool:
+    return isinstance(identifier, str) and bool(CUSTOM_PROVIDER_ID_RE.fullmatch(identifier))
+
+
+def is_builtin_provider(identifier: Any) -> bool:
+    return isinstance(identifier, str) and identifier in PROVIDERS and identifier != "custom"
+
+
+def is_supported_provider(identifier: Any) -> bool:
+    return is_builtin_provider(identifier) or is_custom_provider(identifier)
+
+
+def allocate_custom_provider_id(existing: Iterable[str]) -> str:
+    """Return 'custom' for the first custom provider, or the next unused 'custom-N' ID."""
+    taken = set(existing)
+    custom_ids = [item for item in taken if is_custom_provider(item)]
+    if not custom_ids:
+        return "custom"
+    highest = 1
+    for item in custom_ids:
+        if item.startswith("custom-"):
+            suffix = item[len("custom-") :]
+            if suffix.isascii() and suffix.isdecimal():
+                highest = max(highest, int(suffix))
+    index = highest + 1
+    while f"custom-{index}" in taken:
+        index += 1
+    return f"custom-{index}"
+
+
 CONNECTION_KEYS = {
     "provider",
     "providerName",
@@ -60,9 +95,9 @@ def configure_providers(runtime: dict, settings: dict, env: dict) -> None:
             raise ValueError("PEPSI_CODE_MAX_OUTPUT_TOKENS 必须为正整数")
     profiles = {}
     for identifier, entry in entries.items():
-        if identifier not in PROVIDERS or not isinstance(entry, dict):
-            raise ValueError("支持的服务商为 deepseek、kimi、glm、qwen、custom；每项配置必须为对象")
-        preset = PROVIDERS[identifier]
+        if not is_supported_provider(identifier) or not isinstance(entry, dict):
+            raise ValueError("支持的服务商为 deepseek、kimi、glm、qwen、custom（含 custom-*）；每项配置必须为对象")
+        preset = PROVIDERS.get(identifier, PROVIDERS["custom"])
         key_env, token_env = entry.get("apiKeyEnv", preset["keyEnv"]), entry.get("authTokenEnv", "")
         if not isinstance(key_env, str):
             raise ValueError(f"{identifier}.apiKeyEnv 必须为环境变量名")
@@ -73,7 +108,7 @@ def configure_providers(runtime: dict, settings: dict, env: dict) -> None:
             raise ValueError(f"{identifier} 的凭据必须为字符串")
         profile = {
             "provider": identifier,
-            "providerName": entry.get("name") or preset["name"],
+            "providerName": entry.get("name") or (preset["name"] if identifier in PROVIDERS else identifier),
             "authType": entry.get("authType", "bearer"),
             "baseUrl": entry.get("baseUrl") or preset["baseUrl"],
             "apiKey": key or None,
@@ -115,18 +150,33 @@ def configure_providers(runtime: dict, settings: dict, env: dict) -> None:
     runtime.update(selected, _providerRuntimes=profiles)
 
 
+def _catalog_entry(identifier: str, profile: dict[str, Any] | None, *, custom: bool) -> dict[str, Any]:
+    preset = PROVIDERS.get(identifier, PROVIDERS["custom"])
+    data = profile or {}
+    models_url = data.get("modelsUrl")
+    return {
+        "id": identifier,
+        "name": data.get("providerName") or (preset["name"] if identifier in PROVIDERS else identifier),
+        "configured": bool(data.get("apiKey") or data.get("authToken")),
+        "baseUrl": data.get("baseUrl") or preset["baseUrl"],
+        "authType": data.get("authType") or "bearer",
+        "modelsUrl": False if models_url is False else (models_url or ""),
+        "custom": custom,
+    }
+
+
 def provider_catalog(runtime: dict) -> list[dict[str, Any]]:
+    """Every built-in preset, plus every configured custom provider."""
     profiles = runtime.get("_providerRuntimes", {})
-    return [
-        {
-            "id": pid,
-            "name": (prof := profiles.get(pid) or {}).get("providerName") or preset["name"],
-            "configured": bool(prof.get("apiKey") or prof.get("authToken")),
-            "baseUrl": preset["baseUrl"],
-        }
-        for pid, preset in PROVIDERS.items()
-        if not (pid == "custom" and profiles.get(pid) is None)
+    entries = [
+        _catalog_entry(identifier, profiles.get(identifier), custom=False)
+        for identifier in PROVIDERS
+        if identifier != "custom"
     ]
+    for identifier, profile in profiles.items():
+        if is_custom_provider(identifier) and isinstance(profile, dict):
+            entries.append(_catalog_entry(identifier, profile, custom=True))
+    return entries
 
 
 def provider_runtime(runtime: dict, provider: str | None = None) -> dict:
@@ -138,7 +188,8 @@ def provider_runtime(runtime: dict, provider: str | None = None) -> dict:
     if profile is None and provider not in PROVIDERS:
         raise ValueError(f"服务商 {provider!r} 尚未配置")
     if profile is None or (not profile.get("apiKey") and not profile.get("authToken")):
-        raise ValueError(f"请先配置 {PROVIDERS[provider]['name']} 的独立 API Key")
+        name = (profile or {}).get("providerName") or PROVIDERS.get(provider, {}).get("name") or provider
+        raise ValueError(f"请先配置 {name} 的独立 API Key")
     return cast(dict[Any, Any], profile)
 
 

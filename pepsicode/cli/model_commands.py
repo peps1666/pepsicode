@@ -76,7 +76,7 @@ def handle_model_command(
         persist = args[-1] == "--save"
         vals = args[:-1] if persist else args
         if len(vals) not in {1, 2}:
-            return "usage: /provider <deepseek|kimi|glm|qwen|custom> [model-id] [--save]; /provider add 打开配置引导"
+            return "usage: /provider <deepseek|kimi|glm|qwen|custom|custom-*> [model-id] [--save]; /provider add 打开配置引导"
         try:
             cand = provider_runtime(runtime, vals[0])
             refresh_model_catalog(cand)

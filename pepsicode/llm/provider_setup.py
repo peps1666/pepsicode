@@ -7,7 +7,12 @@ from urllib.parse import urljoin, urlsplit
 from pepsicode.config import read_settings_file, save_mini_code_settings
 from pepsicode.llm.model_discovery import refresh_model_catalog
 from pepsicode.llm.model_settings import apply_model_settings, model_catalog, validate_model_settings
-from pepsicode.llm.providers import PROVIDERS, commit_provider
+from pepsicode.llm.providers import (
+    CONNECTION_KEYS,
+    allocate_custom_provider_id,
+    commit_provider,
+    is_supported_provider,
+)
 
 
 def validate_setup_field(field: str, value: str) -> str:
@@ -41,8 +46,16 @@ def validate_setup_field(field: str, value: str) -> str:
 
 def build_setup_candidate(draft: dict) -> dict:
     identifier = draft.get("provider", "custom")
-    if identifier not in PROVIDERS:
+    if not is_supported_provider(identifier):
         raise ValueError("请选择支持的服务商或自定义厂商")
+    if "createNew" in draft:
+        create_new = draft["createNew"]
+        if not isinstance(create_new, bool):
+            raise ValueError("createNew 必须为布尔值")
+        if create_new and identifier != "custom":
+            raise ValueError("仅新增自定义厂商时支持 createNew")
+    else:
+        create_new = identifier == "custom"
     fields = {f: validate_setup_field(f, draft.get(f, "")) for f in ("name", "baseUrl", "apiKey")}
     auth = validate_setup_field("authType", draft.get("authType", "bearer"))
     models_url = draft.get("modelsUrl", "")
@@ -54,6 +67,7 @@ def build_setup_candidate(draft: dict) -> dict:
                 raise ValueError("模型列表地址必须与 API 地址同源")
     return {
         "provider": identifier,
+        "_createNew": create_new,
         "providerName": fields["name"],
         "baseUrl": fields["baseUrl"],
         "authType": auth,
@@ -92,11 +106,19 @@ def save_provider_setup(runtime: dict, draft: dict, candidate: dict) -> dict:
     validate_model_settings(candidate, model, "default")
     clean = build_setup_candidate(draft)
     if any(
-        clean[k] != candidate[k] for k in ("provider", "providerName", "baseUrl", "apiKey", "authType", "modelsUrl")
+        clean[k] != candidate.get(k)
+        for k in ("provider", "_createNew", "providerName", "baseUrl", "apiKey", "authType", "modelsUrl")
     ):
         raise ValueError("连接配置已变化，请先重新读取模型列表")
-    identifier = candidate["provider"]
     existing = read_settings_file(config.PEPSI_CODE_SETTINGS_PATH)
+    existing_providers = existing.get("providers", {})
+    if not isinstance(existing_providers, dict):
+        existing_providers = {}
+    if candidate.get("_createNew"):
+        taken = set(existing_providers) | set(runtime.get("_providerRuntimes", {}))
+        identifier = allocate_custom_provider_id(taken)
+    else:
+        identifier = candidate["provider"]
     entry = {
         "name": candidate["providerName"],
         "baseUrl": candidate["baseUrl"],
@@ -108,15 +130,15 @@ def save_provider_setup(runtime: dict, draft: dict, candidate: dict) -> dict:
     }
     save_mini_code_settings(
         {
-            "providers": {**existing.get("providers", {}), identifier: entry},
+            "providers": {**existing_providers, identifier: entry},
             "provider": identifier,
             "model": model,
             "reasoningEffort": "default",
         }
     )
     profiles = runtime.setdefault("_providerRuntimes", {})
-    candidate = {**candidate, "models": entry.get("models", [])}
+    candidate = {**candidate, "provider": identifier, "models": entry.get("models", [])}
     commit_provider(runtime, candidate)
-    profiles[identifier] = candidate
     apply_model_settings(runtime, model, "default")
+    profiles[identifier] = {key: runtime[key] for key in CONNECTION_KEYS if key in runtime}
     return runtime

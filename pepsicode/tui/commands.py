@@ -463,7 +463,7 @@ def _handle_input(
         except RuntimeError as error:
             return reply(str(error))
     if input_text == "/provider add":
-        state.settings_picker, state.provider_wizard = None, create_provider_wizard("custom")
+        state.settings_picker, state.provider_wizard = None, create_provider_wizard("custom", create_new=True)
         state.input, state.cursor_offset = "", 0
         rerender()
         return False
@@ -473,8 +473,13 @@ def _handle_input(
         try:
             provider_runtime(args.runtime or {"model": "mock"}, ident)
         except ValueError:
-            if ident in PROVIDERS:
-                state.provider_wizard = create_provider_wizard(ident)
+            existing_profile = (args.runtime or {}).get("_providerRuntimes", {}).get(ident)
+            if ident in PROVIDERS or existing_profile is not None:
+                state.provider_wizard = create_provider_wizard(
+                    ident,
+                    create_new=ident == "custom" and existing_profile is None,
+                    existing_profile=existing_profile,
+                )
                 state.input, state.cursor_offset = "", 0
                 rerender()
                 return False

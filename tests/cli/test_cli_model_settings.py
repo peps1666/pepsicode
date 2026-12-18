@@ -226,15 +226,22 @@ def test_busy_and_mock_terminal_cannot_switch(terminal):
     assert args.runtime.get("reasoningEffort", "default") == "default"
 
 
-def test_plan_mode_allows_queries_but_blocks_settings(terminal):
+def test_plan_mode_allows_model_and_effort_changes_without_exiting_plan(terminal, tmp_path, monkeypatch):
+    import pepsicode.config as config
+
+    monkeypatch.setattr(config, "PEPSI_CODE_DIR", tmp_path)
+    monkeypatch.setattr(config, "PEPSI_CODE_SETTINGS_PATH", tmp_path / "settings.json")
     args, _ = terminal
     args.permissions.mode = PermissionMode.PLAN
     assert "deepseek-v4-pro" in command(args, "/model list")
     assert "allowed levels" in command(args, "/effort")
     assert "current model" in command(args, "/model")
-    for text in ["/model deepseek-v4-pro", "/effort max", "/effort\tmax", "/effort max --save"]:
-        assert "Plan mode denied" in command(args, text)
-    assert args.runtime["model"] == "deepseek-flash"
+    assert "model: deepseek-v4-pro" in command(args, "/model deepseek-v4-pro")
+    assert args.runtime["model"] == "deepseek-v4-pro"
+    assert "reasoning effort: max" in command(args, "/effort max --save")
+    assert args.runtime["reasoningEffort"] == "max"
+    assert json.loads((tmp_path / "settings.json").read_text())["reasoningEffort"] == "max"
+    assert args.permissions.is_plan_mode is True
 
 
 def test_status_uses_live_session_configuration(terminal):
