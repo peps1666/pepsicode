@@ -43,14 +43,21 @@ export function appendError(messages: ChatMessage[], content: unknown): ChatMess
 
 export function settleStreaming(messages: ChatMessage[], status: "cancelled" | "interrupted"): ChatMessage[] {
   let next = messages;
+  const now = Date.now();
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
     if (!message.isStreaming) continue;
     if (next === messages) next = messages.slice();
+    const durationMs =
+      message.role === "thinking" && typeof message.durationMs !== "number" && message.startedAt
+        ? Math.max(0, now - message.startedAt)
+        : message.durationMs;
     next[index] = {
       ...message,
       isStreaming: false,
-      ...(message.role === "thinking" ? { thinkingStatus: status } : {}),
+      ...(message.role === "thinking"
+        ? { thinkingStatus: status, ...(typeof durationMs === "number" ? { durationMs } : {}) }
+        : {}),
     };
   }
   return next;
@@ -89,6 +96,7 @@ export function hydrateSessionHistory(value: unknown): ChatMessage[] {
         callId: item.call_id,
         startedAt: item.started_at,
         durationMs: item.duration_ms,
+        estimatedTokens: typeof item.estimated_tokens === "number" ? item.estimated_tokens : undefined,
         toolStatus: item.status,
         exitCode: item.exit_code,
         activityKind: item.activity_kind,
@@ -161,10 +169,23 @@ export function applyThinkingDelta(messages: ChatMessage[], id: string, text: st
   return index < 0 ? messages : updateMessage(messages, index, { content: messages[index].content + text });
 }
 
-export function applyThinkingEnd(messages: ChatMessage[], id: string, status: string): ChatMessage[] {
-  return updateMessage(messages, findStreamingThought(messages, id), {
+export function applyThinkingEnd(
+  messages: ChatMessage[],
+  id: string,
+  status: string,
+  meta?: { durationMs?: number; estimatedTokens?: number },
+): ChatMessage[] {
+  const index = findStreamingThought(messages, id);
+  if (index < 0) return messages;
+  const current = messages[index];
+  const durationMs = typeof meta?.durationMs === "number"
+    ? meta.durationMs
+    : current.startedAt ? Math.max(0, Date.now() - current.startedAt) : current.durationMs;
+  return updateMessage(messages, index, {
     isStreaming: false,
     thinkingStatus: status === "cancelled" || status === "interrupted" ? status : "completed",
+    ...(typeof durationMs === "number" ? { durationMs } : {}),
+    ...(typeof meta?.estimatedTokens === "number" ? { estimatedTokens: meta.estimatedTokens } : {}),
   });
 }
 

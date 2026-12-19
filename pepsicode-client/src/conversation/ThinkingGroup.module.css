@@ -5,8 +5,9 @@
 .header {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   width: fit-content;
+  min-width: 0;
   max-width: 100%;
   min-height: 32px;
   padding: 4px 8px;
@@ -24,8 +25,11 @@
 .chevronOpen { transform: rotate(90deg); }
 .indicator { width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; background: var(--dsw-alias-label-tertiary); }
 .indicatorActive { background: var(--dsw-alias-state-business-primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-business-primary) 10%, transparent); }
-.title { color: var(--dsw-alias-label-secondary); font-weight: 500; white-space: nowrap; }
-.summary { font-size: 11px; overflow-wrap: anywhere; }
+.title { color: var(--dsw-alias-label-secondary); font-weight: 500; white-space: nowrap; flex-shrink: 0; }
+.summary { min-width: 0; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sep { font-size: 11px; color: var(--dsw-alias-label-tertiary); opacity: 0.65; flex-shrink: 0; }
+.metrics { font-size: 11px; color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0; }
 .hasFailures { color: var(--dsw-alias-state-error-primary); }
 .content { margin: 4px 0 4px 2px; padding: 0 0 0 12px; border-left: 1px solid var(--dsw-alias-border-l2); }
 @media (prefers-reduced-motion: reduce) { .chevron { transition: none; } }
+@media (max-width: 560px) { .metrics, .sep { display: none; } }

@@ -145,7 +145,11 @@ class _TurnLoopState:
 
 def _append_thinking_blocks(current_messages: list[ChatMessage], step: AgentStep) -> None:
     if blocks := getattr(step, "thinkingBlocks", None):
-        current_messages.append({"role": "assistant_thinking", "blocks": blocks})
+        entry: ChatMessage = {"role": "assistant_thinking", "blocks": blocks}
+        if meta := getattr(step, "thinkingMeta", None):
+            if any(isinstance(item, dict) and item for item in meta):
+                entry["thinkingMeta"] = meta
+        current_messages.append(entry)
 
 
 def _handle_assistant_step(

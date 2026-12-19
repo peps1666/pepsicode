@@ -19,6 +19,9 @@ class TranscriptEntry:
     toolSummary: str | None = None
     callId: str | None = None
     traceId: str | None = None
+    startedAt: float | None = None
+    durationMs: int | None = None
+    outputTokens: int | None = None
 
 
 _entry_pool: list[TranscriptEntry] = []
@@ -37,6 +40,9 @@ def _create_transcript_entry(
     toolSummary: str | None = None,
     callId: str | None = None,
     traceId: str | None = None,
+    startedAt: float | None = None,
+    durationMs: int | None = None,
+    outputTokens: int | None = None,
 ) -> TranscriptEntry:
     vals = locals()
     if _entry_pool:

@@ -77,14 +77,31 @@ def serialize_session_history(messages: list[dict[str, Any]]) -> list[dict[str, 
         if msg.get("internal") or (role := msg.get("role")) == "system":
             continue
         if role == "assistant_thinking":
-            history.extend(
-                {"role": "thinking", "content": c}
-                for b in msg.get("blocks", [])
-                if isinstance(b, dict)
-                and b.get("type") == "thinking"
-                and isinstance(c := b.get("thinking"), str)
-                and c.strip()
-            )
+            raw_meta = msg.get("thinkingMeta")
+            meta_list = raw_meta if isinstance(raw_meta, list) else []
+            for idx, b in enumerate(msg.get("blocks", [])):
+                if (
+                    isinstance(b, dict)
+                    and b.get("type") == "thinking"
+                    and isinstance(c := b.get("thinking"), str)
+                    and c.strip()
+                ):
+                    meta = meta_list[idx] if idx < len(meta_list) and isinstance(meta_list[idx], dict) else {}
+                    history.append(
+                        {
+                            "role": "thinking",
+                            "content": c,
+                            **{
+                                w: meta[k]
+                                for k, w in (
+                                    ("startedAt", "started_at"),
+                                    ("durationMs", "duration_ms"),
+                                    ("estimatedTokens", "estimated_tokens"),
+                                )
+                                if type(meta.get(k)) is int
+                            },
+                        }
+                    )
         elif role in {"user", "assistant"}:
             content = str(
                 msg.get("displayContent", msg.get("content", "")) if role == "user" else msg.get("content", "")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable, Generator
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
@@ -10,6 +11,7 @@ from typing import Any, cast
 
 from pepsicode.cancellation import raise_if_cancelled
 from pepsicode.context.context_manager import ContextManager
+from pepsicode.core.thinking_stats import estimate_tokens
 from pepsicode.llm.assistant_text import AssistantTextStream, parse_assistant_text
 from pepsicode.types import (
     AgentStep,
@@ -45,11 +47,15 @@ def _accumulate_stream_tokens(
     *,
     on_token: Callable[[StreamToken], None] | None = None,
     thinking_blocks: list[dict[str, Any]] | None = None,
+    thinking_meta: list[dict[str, Any]] | None = None,
 ) -> tuple[str, list[dict[str, Any]] | None]:
     text_parts: list[str] = []
     tool_calls: list[dict] = []
     current_tool: dict | None = None
     current_json = ""
+    thinking_start_mono: float | None = None
+    thinking_start_wall: int | None = None
+    thinking_chunks: list[str] = []
     visible = AssistantTextStream()
 
     def flush_visible() -> None:
@@ -67,8 +73,30 @@ def _accumulate_stream_tokens(
             if on_token is not None:
                 on_token(token)
             if token.type == "thinking":
+                if token.content:
+                    if thinking_start_mono is None:
+                        thinking_start_mono = time.monotonic()
+                        thinking_start_wall = int(time.time() * 1000)
+                    thinking_chunks.append(token.content)
                 if token.thinking_block is not None and thinking_blocks is not None:
                     thinking_blocks.append(token.thinking_block)
+                    if thinking_meta is not None:
+                        meta: dict[str, Any] = {}
+                        if token.thinking_block.get("type") == "thinking":
+                            if thinking_start_mono is not None and thinking_start_wall is not None:
+                                meta["startedAt"] = thinking_start_wall
+                                meta["durationMs"] = max(0, int(round((time.monotonic() - thinking_start_mono) * 1000)))
+                            block_text = token.thinking_block.get("thinking")
+                            text_for_est = "".join(thinking_chunks) or (
+                                block_text if isinstance(block_text, str) else ""
+                            )
+                            est = estimate_tokens(text_for_est)
+                            if est > 0:
+                                meta["estimatedTokens"] = est
+                        thinking_meta.append(meta)
+                    thinking_start_mono = None
+                    thinking_start_wall = None
+                    thinking_chunks = []
             elif token.type == "tool_use":
                 if token.tool_name is not None:
                     if current_tool is not None and current_json:
@@ -103,6 +131,7 @@ def _fetch_stream_step(
     accumulate: Callable = _accumulate_stream_tokens,
 ) -> _FetchedStep:
     thinking_blocks: list[dict[str, Any]] = []
+    thinking_meta: list[dict[str, Any]] = []
     block_types: list[str] = []
     stop_reason: str | None = None
 
@@ -141,7 +170,15 @@ def _fetch_stream_step(
 
     stream = model.next_stream(prepared_messages)
     with closing(stream) if hasattr(stream, "close") else nullcontext(stream):
-        raw_text, parsed_calls = accumulate(stream, on_token=on_stream_token, thinking_blocks=thinking_blocks)
+        if accumulate is _accumulate_stream_tokens:
+            raw_text, parsed_calls = accumulate(
+                stream,
+                on_token=on_stream_token,
+                thinking_blocks=thinking_blocks,
+                thinking_meta=thinking_meta,
+            )
+        else:
+            raw_text, parsed_calls = accumulate(stream, on_token=on_stream_token, thinking_blocks=thinking_blocks)
     for flag, kind in ((thinking_blocks, "thinking"), (raw_text, "text"), (parsed_calls, "tool_use")):
         if flag:
             mark(kind)
@@ -158,6 +195,7 @@ def _fetch_stream_step(
             content=parsed_text,
             contentKind="progress" if parsed_text.strip() else None,
             thinkingBlocks=cast(list[ProviderThinkingBlock], thinking_blocks),
+            thinkingMeta=thinking_meta,
             diagnostics=diag,
         )
         if parsed_calls
@@ -166,6 +204,7 @@ def _fetch_stream_step(
             content=parsed_text,
             kind=text_kind,
             thinkingBlocks=cast(list[ProviderThinkingBlock], thinking_blocks),
+            thinkingMeta=thinking_meta,
             diagnostics=diag,
         )
     )

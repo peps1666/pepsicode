@@ -118,6 +118,7 @@ class _StreamLayout:
     ends: list[int] = field(default_factory=list)
     headers: dict[int, int] = field(default_factory=dict)
     subagent_rows: dict[int, str] = field(default_factory=dict)
+    thinking_stage_rows: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     def __len__(self) -> int:
         return self.ends[-1] if self.ends else 0
@@ -214,6 +215,9 @@ class ScreenState:
     expanded_activity_groups: set[int] = field(default_factory=set)
     activity_header_rows: dict[int, int] = field(default_factory=dict)
     activity_anchor: tuple[int, int] | None = None
+    expanded_thinking_stages: set[tuple[int, int]] = field(default_factory=set)
+    thinking_stage_rows: dict[int, tuple[int, int]] = field(default_factory=dict)
+    thinking_stage_anchor: tuple[tuple[int, int], int] | None = None
     agent_panel_offset: int = 0
     agent_panel_selected_id: str | None = None
     agent_panel_detail_scroll: int = 0
@@ -274,7 +278,10 @@ def _snapshot_session(args: TtyAppArgs, state: ScreenState) -> None:
         live = session.messages if state.is_busy and session.tree else args.messages
         with state.stream_lock:
             _flush_stream_fragments(state)
-            transcript = [{k: getattr(e, k) for k in TranscriptEntry.__slots__} for e in state.transcript]
+            transcript = [
+                {k: (None if k == "startedAt" else getattr(e, k)) for k in TranscriptEntry.__slots__}
+                for e in state.transcript
+            ]
         session.messages = [dict(m) for m in live]
         session.verification_state = snapshot_verification_state(args.tools, args.runtime)
         session.transcript_entries, session.history = transcript, list(state.history)
@@ -381,7 +388,14 @@ def _push_transcript_entry(state: ScreenState, **kwargs: Any) -> int:
 
 
 def _restore_transcript_entry(data: dict[str, Any]) -> TranscriptEntry:
-    return TranscriptEntry(**{k: v for k, v in data.items() if k != "imagePreviews"})
+    entry = TranscriptEntry(**{k: v for k, v in data.items() if k != "imagePreviews"})
+    if entry.kind == "thinking":
+        # Process-local monotonic timestamps cannot survive a restart, and a restored
+        # thought is never actively streaming.
+        entry.startedAt = None
+        if entry.status == "running":
+            entry.status = None
+    return entry
 
 
 def _restore_model_settings(args: TtyAppArgs, session: SessionData) -> None:
@@ -431,7 +445,8 @@ def _restore_session_into_state(args: TtyAppArgs, state: ScreenState, session: S
     _sync_transcript_index(state)
     state.next_entry_id = max((e.id for e in state.transcript), default=0) + 1
     state.expanded_activity_groups.clear()
-    state.activity_anchor = state.resume_picker_sessions = None
+    state.expanded_thinking_stages.clear()
+    state.activity_anchor = state.thinking_stage_anchor = state.resume_picker_sessions = None
     state.transcript_scroll_offset = state.transcript_total_lines = state.resume_picker_index = state.cursor_offset = 0
     state.user_scrolled_away, state.input, state.status = False, "", f"Resumed session {session.session_id[:8]}"
 

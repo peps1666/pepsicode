@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 
-export function useAgentClock(active: boolean): number {
+export function useAgentClock(active: boolean, intervalMs = 1000): number {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!active) return;
     setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
+    const timer = setInterval(() => setNow(Date.now()), intervalMs);
     return () => clearInterval(timer);
-  }, [active]);
+  }, [active, intervalMs]);
   return now;
 }

@@ -27,6 +27,7 @@ class ChatMessage(TypedDict, total=False):
     entryId: str
     internal: bool
     blocks: list[ProviderThinkingBlock]
+    thinkingMeta: list[dict[str, Any]]
     toolUseId: str
     toolName: str
     input: Any
@@ -67,6 +68,7 @@ class AgentStep:
     calls: list[ToolCall] = field(default_factory=list)
     contentKind: Literal["progress"] | None = None
     thinkingBlocks: list[ProviderThinkingBlock] = field(default_factory=list)
+    thinkingMeta: list[dict[str, Any]] = field(default_factory=list)
     diagnostics: StepDiagnostics | None = None
 
 

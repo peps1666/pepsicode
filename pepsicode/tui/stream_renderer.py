@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Iterator
 from copy import deepcopy
 from functools import lru_cache
@@ -10,6 +11,12 @@ from typing import Any
 
 from pepsicode.agents.status import SUBAGENT_TOOLS, extract_trace_id, is_agent_active
 from pepsicode.core.session import SessionMetadata
+from pepsicode.core.thinking_stats import (
+    estimate_tokens,
+    format_thinking_metrics,
+    format_token_count,
+    split_thinking_stages,
+)
 from pepsicode.llm.assistant_text import parse_assistant_text
 from pepsicode.llm.model_settings import model_display_name
 from pepsicode.tui import chrome as _c
@@ -659,17 +666,64 @@ def _finished_activity_groups(
 def _render_activity_header(group: list[TranscriptEntry], expanded: bool, cols: int) -> str:
     tools = sum(e.kind == "tool" for e in group)
     thoughts, failed = len(group) - tools, sum(e.status == "error" for e in group)
-    parts = ([f"{tools} tool{'s' if tools != 1 else ''}"] if tools else []) + (
+    base_parts = ([f"{tools} tool{'s' if tools != 1 else ''}"] if tools else []) + (
         [f"{thoughts} thought{'s' if thoughts != 1 else ''}"] if thoughts else []
     )
-    summary = f" {_c.TEXT_FAINT}·{_c.RESET} ".join(f"{_c.SUBTLE}{p}{_c.RESET}" for p in parts)
-    if failed:
-        summary += f" {_c.TEXT_FAINT}·{_c.RESET} {_c.BRIGHT_RED}{failed} failed{_c.RESET}"
-    hint = f"click/ctrl+o to {'collapse' if expanded else 'expand'}"
-    return _c.truncate_plain(
-        f"  {_c.BRAND_LIME}{'▾' if expanded else '▸'}{_c.RESET} {_c.BRIGHT_WHITE}{_c.BOLD}Activity{_c.RESET}  {summary}  {_c.TEXT_FAINT}{hint}{_c.RESET}",
-        cols,
-    )
+    thinking_entries = [e for e in group if e.kind == "thinking"]
+    full_metrics = ""
+    compact_metrics = ""
+    if thinking_entries:
+        all_timed = all(e.durationMs is not None for e in thinking_entries)
+        total_ms = sum(e.durationMs or 0 for e in thinking_entries) if all_timed else 0
+        exact_tokens = [e.outputTokens for e in thinking_entries if e.outputTokens is not None]
+        if exact_tokens and len(exact_tokens) == len(thinking_entries):
+            total_tok, estimated = sum(exact_tokens), False
+        else:
+            total_tok = sum(
+                e.outputTokens if e.outputTokens is not None else estimate_tokens(e.body or "")
+                for e in thinking_entries
+            )
+            estimated = True
+        elapsed = (total_ms / 1000.0) if all_timed and total_ms > 0 else None
+        full_metrics = format_thinking_metrics(
+            tokens=total_tok,
+            elapsed_seconds=elapsed,
+            estimated=estimated,
+            include_speed=True,
+        )
+        compact_metrics = format_thinking_metrics(
+            tokens=total_tok,
+            elapsed_seconds=elapsed,
+            estimated=estimated,
+            include_speed=False,
+        )
+    long_hint = f"click/ctrl+o to {'collapse' if expanded else 'expand'}"
+    short_hint = "ctrl+o"
+
+    def build_line(metrics_text: str, hint_text: str) -> str:
+        parts = [*base_parts, *([metrics_text] if metrics_text else [])]
+        summary = f" {_c.TEXT_FAINT}·{_c.RESET} ".join(f"{_c.SUBTLE}{p}{_c.RESET}" for p in parts)
+        if failed:
+            summary += f" {_c.TEXT_FAINT}·{_c.RESET} {_c.BRIGHT_RED}{failed} failed{_c.RESET}"
+        return f"  {_c.BRAND_LIME}{'▾' if expanded else '▸'}{_c.RESET} {_c.BRIGHT_WHITE}{_c.BOLD}Activity{_c.RESET}  {summary}  {_c.TEXT_FAINT}{hint_text}{_c.RESET}"
+
+    candidates: list[tuple[str, str]] = [
+        (full_metrics, long_hint),
+        (compact_metrics, long_hint),
+        (compact_metrics, short_hint),
+        ("", short_hint),
+    ]
+    seen: set[tuple[str, str]] = set()
+    last = ""
+    for m_txt, h_txt in candidates:
+        if (m_txt, h_txt) in seen:
+            continue
+        seen.add((m_txt, h_txt))
+        line = build_line(m_txt, h_txt)
+        last = line
+        if _c.string_display_width(line) <= cols:
+            return line
+    return _c.truncate_plain(last, cols)
 
 
 def _build_stream_transcript_lines(
@@ -679,11 +733,22 @@ def _build_stream_transcript_lines(
     expanded_groups: set[int] | frozenset[int] = frozenset(),
     streaming_entry_id: int | None = None,
     header_lines: dict[int, int] | None = None,
+    expanded_thinking_stages: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
+    thinking_stage_rows: dict[int, tuple[int, int]] | None = None,
 ) -> list[str]:
     rendered: list[str] = []
-    for group_id, _, block in _stream_transcript_blocks(entries, cols, expanded_groups, streaming_entry_id):
+    for group_id, entry, block, stage_offsets in _stream_transcript_blocks(
+        entries,
+        cols,
+        expanded_groups,
+        streaming_entry_id,
+        expanded_thinking_stages=expanded_thinking_stages,
+    ):
         if group_id is not None and header_lines is not None:
             header_lines[len(rendered)] = group_id
+        if entry is not None and stage_offsets and thinking_stage_rows is not None:
+            for rel_idx, stage_idx in stage_offsets:
+                thinking_stage_rows[len(rendered) + rel_idx] = (entry.id, stage_idx)
         rendered.extend(block)
     return rendered
 
@@ -699,12 +764,20 @@ def _layout_stream_transcript(
             if row.get("parent_call_id"):
                 by_call.setdefault(row["parent_call_id"], row["trace_id"])
     total = 0
-    for group_id, entry, block in _stream_transcript_blocks(
-        state.transcript, cols, state.expanded_activity_groups, state.streaming_entry_id, agent_hint=allow_agent_links
+    for group_id, entry, block, stage_offsets in _stream_transcript_blocks(
+        state.transcript,
+        cols,
+        state.expanded_activity_groups,
+        state.streaming_entry_id,
+        agent_hint=allow_agent_links,
+        expanded_thinking_stages=state.expanded_thinking_stages,
     ):
         if group_id is not None:
             layout.headers[total] = group_id
         if block:
+            if entry is not None and stage_offsets:
+                for rel_idx, stage_idx in stage_offsets:
+                    layout.thinking_stage_rows[total + rel_idx] = (entry.id, stage_idx)
             if allow_agent_links and entry is not None and entry.toolName in SUBAGENT_TOOLS:
                 trace_id = entry.traceId or by_call.get(entry.callId or "")
                 if not trace_id and entry.status != "running":
@@ -739,9 +812,13 @@ def _stream_transcript_blocks(
     streaming_entry_id: int | None,
     *,
     agent_hint: bool = False,
-) -> Iterator[tuple[int | None, TranscriptEntry | None, list[str]]]:
-    def entry_lines(entry: TranscriptEntry) -> list[str]:
-        return _stream_entry_lines(entry, cols, streaming_entry_id, agent_hint=agent_hint)
+    expanded_thinking_stages: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset(),
+) -> Iterator[tuple[int | None, TranscriptEntry | None, list[str], tuple[tuple[int, int], ...]]]:
+    def entry_block(entry: TranscriptEntry) -> tuple[list[str], tuple[tuple[int, int], ...]]:
+        if entry.kind == "thinking":
+            stages_open = tuple(sorted(idx for eid, idx in expanded_thinking_stages if eid == entry.id))
+            return _stream_thinking_block(entry, cols, stages_open)
+        return _stream_entry_lines(entry, cols, streaming_entry_id, agent_hint=agent_hint), ()
 
     run: list[TranscriptEntry] = []
     for activity, items in groupby(entries, key=lambda e: e.kind in ("progress", "thinking", "tool")):
@@ -757,23 +834,120 @@ def _stream_transcript_blocks(
                 ):
                     gid = run[0].id
                     expanded = gid in expanded_groups
-                    yield gid, None, [_render_activity_header(run, expanded, cols), ""]
+                    yield gid, None, [_render_activity_header(run, expanded, cols), ""], ()
                     for item in run:
                         if expanded:
-                            yield None, item, entry_lines(item)
+                            blk, offsets = entry_block(item)
+                            yield None, item, blk, offsets
                         elif item.toolName in SUBAGENT_TOOLS:
-                            yield None, item, entry_lines(item)[:1]
+                            blk, _ = entry_block(item)
+                            yield None, item, blk[:1], ()
                 else:
-                    yield from ((None, item, entry_lines(item)) for item in run)
+                    for item in run:
+                        blk, offsets = entry_block(item)
+                        yield None, item, blk, offsets
                 run = []
-            yield None, entry, entry_lines(entry)
-    yield from ((None, item, entry_lines(item)) for item in run)
+            blk, offsets = entry_block(entry)
+            yield None, entry, blk, offsets
+    for item in run:
+        blk, offsets = entry_block(item)
+        yield None, item, blk, offsets
+
+
+def _stream_thinking_block(
+    entry: TranscriptEntry,
+    cols: int,
+    expanded_stages: tuple[int, ...],
+) -> tuple[list[str], tuple[tuple[int, int], ...]]:
+    active = entry.status == "running"
+    elapsed_sec: float | None = None
+    if entry.durationMs is not None:
+        elapsed_sec = entry.durationMs / 1000.0
+    elif active and entry.startedAt is not None:
+        elapsed_sec = round(max(0.0, time.monotonic() - entry.startedAt) * 2) / 2.0
+    return (_render_active_thinking_block if active else _render_cached_thinking_block)(
+        cols,
+        entry.body,
+        entry.status,
+        elapsed_sec,
+        entry.outputTokens,
+        expanded_stages,
+    )
+
+
+def _render_thinking_block(
+    cols: int,
+    body: str,
+    status: str | None,
+    elapsed_seconds: float | None,
+    output_tokens: int | None,
+    expanded_stages: tuple[int, ...],
+) -> tuple[list[str], tuple[tuple[int, int], ...]]:
+    label = "Thinking…" if status == "running" else "Thought"
+    raw_text = body or ""
+    tok_count = output_tokens if output_tokens is not None else estimate_tokens(raw_text)
+    metrics = format_thinking_metrics(
+        tokens=tok_count,
+        elapsed_seconds=elapsed_seconds,
+        estimated=output_tokens is None,
+    )
+    stages = split_thinking_stages(raw_text, max_title_chars=max(24, cols - 10))
+    expandable_count = sum(1 for st in stages if st.content)
+    stage_count_label = f"{len(stages)} stages" if len(stages) > 1 else ""
+    head_base = f"  {app.ACCENT}✻{_c.RESET} {_c.SUBTLE}{_c.ITALIC}{label}{_c.RESET}"
+    meta_parts = [p for p in (metrics, stage_count_label) if p]
+    meta_str = f" {_c.TEXT_FAINT}·{_c.RESET} ".join(f"{_c.SUBTLE}{p}{_c.RESET}" for p in meta_parts)
+    head_with_hint = (
+        f"{head_base}  {meta_str}  {_c.TEXT_FAINT}click stage to inspect{_c.RESET}"
+        if meta_str and expandable_count > 0
+        else (f"{head_base}  {meta_str}" if meta_str else head_base)
+    )
+    head_plain = f"{head_base}  {meta_str}" if meta_str else head_base
+    head = head_with_hint if _c.string_display_width(head_with_hint) <= cols else _c.truncate_plain(head_plain, cols)
+
+    out = [head]
+    stage_offsets: list[tuple[int, int]] = []
+    expanded_set = set(expanded_stages)
+    body_wrap_w = max(2, cols - 8)
+    for st in stages:
+        is_expandable = bool(st.content)
+        is_expanded = is_expandable and st.index in expanded_set
+        is_live_tail = status == "running" and st.index == len(stages) - 1
+        if is_expandable:
+            arrow_color = _c.BRAND_LIME if (is_expanded or is_live_tail) else _c.BRAND_LIME_DIM
+            icon = f"{arrow_color}{'▾' if is_expanded else '▸'}{_c.RESET}"
+            stage_offsets.append((len(out), st.index))
+            suffix = f"  {_c.TEXT_FAINT}{format_token_count(st.tokens, estimated=True)}{_c.RESET}"
+            suffix_w = _c.string_display_width(suffix)
+            title_budget = max(8, cols - 6 - suffix_w)
+            shown_title = _c.truncate_plain(st.title, title_budget)
+            row = f"    {icon} {_c.TEXT if is_expanded else _c.SUBTLE}{shown_title}{_c.RESET}{suffix}"
+        else:
+            icon = f"{_c.BRAND_LIME_DIM}·{_c.RESET}"
+            shown_title = _c.truncate_plain(st.title, max(8, cols - 6))
+            row = f"    {icon} {_c.SUBTLE}{shown_title}{_c.RESET}"
+        out.append(_c.truncate_plain(row, cols))
+        if is_expanded:
+            for line in st.content.splitlines() or [""]:
+                for part in _c.wrap_text(line, body_wrap_w).split("\n"):
+                    out.append(f"      {_c.BORDER}│{_c.RESET} {_c.SUBTLE}{_c.ITALIC}{part}{_c.RESET}")
+    return out + [""], tuple(stage_offsets)
+
+
+_render_cached_thinking_block = lru_cache(maxsize=4096)(_render_thinking_block)
+_render_active_thinking_block = lru_cache(maxsize=4)(_render_thinking_block)
 
 
 def _stream_entry_lines(
-    entry: TranscriptEntry, cols: int, streaming_entry_id: int | None, *, agent_hint: bool = False
+    entry: TranscriptEntry,
+    cols: int,
+    streaming_entry_id: int | None,
+    *,
+    agent_hint: bool = False,
 ) -> list[str]:
-    active = entry.id == streaming_entry_id or (entry.kind == "thinking" and entry.status == "running")
+    if entry.kind == "thinking":
+        return _stream_thinking_block(entry, cols, ())[0]
+    active = entry.id == streaming_entry_id
     return (_render_active_stream_entry if active else _render_cached_stream_entry)(
         cols,
         entry.kind,
@@ -826,13 +1000,7 @@ def _render_stream_entry(
                 out.append(f"  {prefix if p_idx == 0 else '  '}{_c.SUBTLE}{part}{_c.RESET}")
         return out + [""]
     if kind == "thinking":
-        label = "Thinking…" if status == "running" else "Thought"
-        out = [f"  {app.ACCENT}✻{_c.RESET} {_c.SUBTLE}{_c.ITALIC}{label}{_c.RESET}"]
-        for line in (body or "").splitlines() or [""]:
-            out.extend(
-                f"    {_c.SUBTLE}{_c.ITALIC}{p}{_c.RESET}" for p in _c.wrap_text(line, max(2, cols - 6)).split("\n")
-            )
-        return out + [""]
+        return _render_thinking_block(cols, body, status, None, None, ())[0]
     if kind == "tool":
         entry = TranscriptEntry(0, kind, body, tool_name, status, collapsed, summary, phase, tool_summary)
         return render_tool_activity(entry, cols, agent_hint=agent_hint) + [""]
@@ -908,6 +1076,7 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
         {},
         [],
     )
+    state.thinking_stage_rows = {}
     state.composer_actions = []
     session_id = state.session.session_id if state.session else None
     if state.agent_panel_session != session_id:
@@ -1017,10 +1186,20 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
     ):
         state.transcript_selection, state.selection_drag_pos, state.selection_dragging = None, None, False
     anchor, state.activity_anchor = state.activity_anchor, None
+    stage_anchor, state.thinking_stage_anchor = state.thinking_stage_anchor, None
     anchor_line = next((ln for ln, grp in header_lines.items() if grp == anchor[0]), None) if anchor else None
+    stage_anchor_line = (
+        next((ln for ln, key in rendered.thinking_stage_rows.items() if key == stage_anchor[0]), None)
+        if stage_anchor
+        else None
+    )
     if anchor and anchor_line is not None:
         state.transcript_scroll_offset = _anchored_scroll_offset(
             total, transcript_h, anchor_line, max(0, anchor[1] - header_h)
+        )
+    elif stage_anchor and stage_anchor_line is not None:
+        state.transcript_scroll_offset = _anchored_scroll_offset(
+            total, transcript_h, stage_anchor_line, max(0, stage_anchor[1] - header_h)
         )
     elif state.transcript_scroll_offset > 0 and text_cols == state.transcript_layout_cols:
         state.transcript_scroll_offset += total - state.transcript_total_lines
@@ -1033,6 +1212,11 @@ def _render_stream_screen(args: TtyAppArgs, state: ScreenState) -> None:
     window_rows = _stream_window_rows(total, state.transcript_scroll_offset, transcript_h)
     state.transcript_window_rows = window_rows
     state.activity_header_rows = {r + header_h: header_lines[i] for r, i in enumerate(window_rows) if i in header_lines}
+    state.thinking_stage_rows = {
+        r + header_h: rendered.thinking_stage_rows[i]
+        for r, i in enumerate(window_rows)
+        if i in rendered.thinking_stage_rows
+    }
     state.subagent_row_traces = {
         r + header_h: rendered.subagent_rows[i] for r, i in enumerate(window_rows) if i in rendered.subagent_rows
     }

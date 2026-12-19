@@ -170,6 +170,8 @@ def _start_agent_turn(
                 return
             if (entry := _merge_stream_fragments(state, state.thinking_entry_id)) is not None:
                 entry.status = None
+                if entry.startedAt is not None and entry.durationMs is None:
+                    entry.durationMs = max(0, int(round((app.time.monotonic() - entry.startedAt) * 1000)))
             state.thinking_entry_id = None
         state.session_changed.set()
         rerender()
@@ -183,7 +185,11 @@ def _start_agent_turn(
                 with state.stream_lock:
                     if state.thinking_entry_id is None:
                         state.thinking_entry_id = app._push_transcript_entry(
-                            state, kind="thinking", body=token.content, status="running"
+                            state,
+                            kind="thinking",
+                            body=token.content,
+                            status="running",
+                            startedAt=app.time.monotonic(),
                         )
                     else:
                         state.stream_fragments.setdefault(state.thinking_entry_id, []).append(token.content)
@@ -200,6 +206,7 @@ def _start_agent_turn(
             mark_and_render()
 
     def finish_assistant_message(content: str, *, is_error: bool) -> None:
+        finish_thinking()
         status = "error" if is_error else None
         with state.stream_lock:
             if state.streaming_entry_id is not None:
@@ -212,6 +219,7 @@ def _start_agent_turn(
         mark_and_render()
 
     def on_progress_message(content: str) -> None:
+        finish_thinking()
         with state.stream_lock:
             if state.streaming_entry_id is not None:
                 if (entry := _merge_stream_fragments(state, state.streaming_entry_id)) is not None:

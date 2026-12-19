@@ -57,7 +57,9 @@ export function buildTrajectory(messages: ChatMessage[], running: boolean, verif
         const retry = message.activityKind === "retry";
         const kind = retry ? "retry" : message.role === "thinking" ? "thinking" : message.role === "progress" ? "progress" : message.role === "user" ? "user" : "assistant";
         rows.push({ id, turn, kind, label: retry ? "模型请求重试" : kind === "thinking" ? "模型思考" : kind === "progress" ? "执行进度" : kind === "user" ? "用户输入" : "模型回复",
-          summary: message.content.replace(/\s+/g, " ").trim() || "正在生成回复…", output: message.content, retry: message.retry, startedAt: message.retry?.started_at,
+          summary: message.content.replace(/\s+/g, " ").trim() || "正在生成回复…", output: message.content, retry: message.retry,
+          startedAt: message.retry?.started_at ?? (kind === "thinking" ? message.startedAt : undefined),
+          durationMs: kind === "thinking" ? message.durationMs : undefined,
           status: message.isError ? "failed" : message.isStreaming ? "running" : message.thinkingStatus === "cancelled" || message.thinkingStatus === "interrupted" ? "cancelled" : retry ? "retry" : "completed" });
       }
     });

@@ -361,15 +361,21 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         }
         case "thinking/start": {
           if (typeof data.id !== "string") break;
+          // Use local wall clock for live elapsed ticks to avoid cross-host clock skew;
+          // thinking/end calibrates durationMs from the server's monotonic timer.
+          const now = Date.now();
           set(state => ({ messages: [...state.messages, {
             id: nextMsgId(), role: "thinking", content: "", thinkingId: data.id,
-            isStreaming: true, timestamp: Date.now(),
+            isStreaming: true, timestamp: now, startedAt: now,
           }] }));
           break;
         }
         case "thinking/end": {
           set(state => {
-            const messages = applyThinkingEnd(state.messages, data.id, data.status);
+            const messages = applyThinkingEnd(state.messages, data.id, data.status, {
+              durationMs: typeof data.durationMs === "number" ? data.durationMs : undefined,
+              estimatedTokens: typeof data.estimatedTokens === "number" ? data.estimatedTokens : undefined,
+            });
             return messages === state.messages ? state : { messages };
           });
           break;

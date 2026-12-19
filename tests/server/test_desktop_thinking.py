@@ -74,3 +74,43 @@ def test_history_only_projects_public_thinking_without_mutating_replay_blocks():
     assert [item["content"] for item in history] == ["Question", "First", "Second", "Answer"]
     assert all(secret not in str(history) for secret in ["SIGNATURE", "REDACTED", "INTERNAL"])
     assert messages == original
+
+
+def test_stream_thinking_metadata_survives_history_projection_without_mutating_signed_blocks():
+    from pepsicode.core.stream_accumulator import _accumulate_stream_tokens
+    from pepsicode.core.turn_response import _append_thinking_blocks
+    from pepsicode.types import AgentStep
+
+    signed_block = {"type": "thinking", "thinking": "先排查协议链路。", "signature": "SIGNED_SECRET"}
+    redacted_block = {"type": "redacted_thinking", "data": "REDACTED_SECRET"}
+
+    def tokens():
+        yield StreamToken(type="thinking", content="先排查")
+        yield StreamToken(type="thinking", content="协议链路。")
+        yield StreamToken(type="thinking", thinking_block=signed_block)
+        yield StreamToken(type="thinking", thinking_block=redacted_block)
+        yield StreamToken(type="text", content="完成。")
+        yield StreamToken(type="done")
+
+    blocks: list[dict] = []
+    meta: list[dict] = []
+    text, calls = _accumulate_stream_tokens(tokens(), thinking_blocks=blocks, thinking_meta=meta)
+    assert text == "完成。" and calls is None
+    assert blocks == [signed_block, redacted_block]
+    assert set(signed_block.keys()) == {"type", "thinking", "signature"}
+    assert len(meta) == 2 and meta[1] == {}
+
+    messages: list[dict] = []
+    _append_thinking_blocks(
+        messages, AgentStep(type="assistant", content=text, thinkingBlocks=blocks, thinkingMeta=meta)
+    )
+    messages.append({"role": "assistant", "content": text})
+
+    history = serialize_session_history(messages)
+    assert [item["role"] for item in history] == ["thinking", "assistant"]
+    thought = history[0]
+    assert thought["content"] == "先排查协议链路。"
+    assert isinstance(thought["started_at"], int)
+    assert isinstance(thought["duration_ms"], int)
+    assert thought["estimated_tokens"] > 0
+    assert "SIGNED_SECRET" not in str(history) and "REDACTED_SECRET" not in str(history)

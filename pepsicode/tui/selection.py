@@ -229,6 +229,8 @@ def _handle_selection_event(
                             state.agent_panel_selected_id, state.agent_panel_detail_scroll = trace_id, 0
                         elif (group_id := state.activity_header_rows.get(event.y)) is not None:
                             _toggle_activity_group(state, group_id, event.y)
+                        elif (stage_key := state.thinking_stage_rows.get(event.y)) is not None:
+                            _toggle_thinking_stage(state, stage_key, event.y)
         elif state.selection_dragging and renderer.selection is not None:
             renderer.selection.focus = cell
             if event.action == "drag":
@@ -247,6 +249,8 @@ def _handle_selection_event(
                             state.agent_panel_detail_scroll += action[1]
                     elif (group_id := state.activity_header_rows.get(event.y)) is not None:
                         _toggle_activity_group(state, group_id, event.y)
+                    elif (stage_key := state.thinking_stage_rows.get(event.y)) is not None:
+                        _toggle_thinking_stage(state, stage_key, event.y)
                     elif args is not None and (
                         composer_act := next(
                             (act for r, x0, x1, act in state.composer_actions if r == event.y and x0 <= event.x < x1),
@@ -300,3 +304,11 @@ def _toggle_activity_group(state: ScreenState, group_id: int, row: int | None = 
     else:
         state.expanded_activity_groups.add(group_id)
     state.activity_anchor = (group_id, row) if row is not None else None
+
+
+def _toggle_thinking_stage(state: ScreenState, stage_key: tuple[int, int], row: int | None = None) -> None:
+    if stage_key in state.expanded_thinking_stages:
+        state.expanded_thinking_stages.discard(stage_key)
+    else:
+        state.expanded_thinking_stages.add(stage_key)
+    state.thinking_stage_anchor = (stage_key, row) if row is not None else None

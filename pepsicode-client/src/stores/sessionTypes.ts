@@ -15,6 +15,7 @@ export interface ChatMessage {
   callId?: string;
   startedAt?: number;
   durationMs?: number;
+  estimatedTokens?: number;
   toolStatus?: string;
   exitCode?: number;
   activityKind?: "retry";
@@ -174,6 +175,7 @@ export interface SessionHistoryItem {
   call_id?: string;
   started_at?: number;
   duration_ms?: number;
+  estimated_tokens?: number;
   status?: string;
   exit_code?: number;
   activity_kind?: "retry";
